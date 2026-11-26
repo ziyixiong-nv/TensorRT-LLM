@@ -14,7 +14,6 @@
 #
 # SM107: CUTLASS enables the SM100 MMA, TMA, tcgen05 and register-reconfiguration paths for __CUDA_ARCH__ 1070,
 # and the JIT cache key hashes those two headers.
-# sm100_paged_mqa_logits: a masked page (block-table bits 31..30 = 01) writes -inf below the row's context length.
 # sm100_mqa_logits on SM107 (the host defines DG_SM107_MQA_LOGITS, as the JIT builds the SM100 family target): the
 # idle fourth specialized warp transposes the MX KV scale factors. The paged kernel takes the ReLU as the packed
 # `x + |x|`; the contiguous-KV kernel keeps `fmaxf`, splits each Q block's queries across the two math warpgroups
@@ -22,10 +21,10 @@
 # each Q block's MMAs from the MMA warp with warp-wide descriptor math and one elected lane.
 
 diff --git a/csrc/jit_kernels/impls/sm100_mqa_logits.hpp b/csrc/jit_kernels/impls/sm100_mqa_logits.hpp
-index e9b68a2..4704000 100644
+index cd2f319..a0f310e 100644
 --- a/csrc/jit_kernels/impls/sm100_mqa_logits.hpp
 +++ b/csrc/jit_kernels/impls/sm100_mqa_logits.hpp
-@@ -144,6 +144,11 @@
+@@ -144,6 +144,11 @@ static int get_mqa_logits_smem_size(const int& num_heads, const int& head_dim,
      return static_cast<int>(math::align(num_smem_bytes, swizzle_alignment));
  }
  
@@ -37,7 +36,7 @@ index e9b68a2..4704000 100644
  // Unified contiguous-KV runtime for FP8 / MXFP4 / MXFP8; FP8 reuses the unused `sf_q` descriptor slot
  static void sm100_mqa_logits(const torch::Tensor& q, const std::optional<torch::Tensor>& sf_q,
                               const torch::Tensor& kv, const torch::Tensor& sf_kv,
-@@ -223,7 +228,7 @@
+@@ -223,7 +228,7 @@ static void sm100_mqa_logits(const torch::Tensor& q, const std::optional<torch::
      DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
  
      // Compile
@@ -46,7 +45,7 @@ index e9b68a2..4704000 100644
  #include <deep_gemm/impls/sm100_mqa_logits.cuh>
  
  using namespace deep_gemm;
-@@ -361,7 +366,7 @@
+@@ -362,7 +367,7 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
      DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
  
      // Compile
@@ -68,7 +67,7 @@ index bb7d619..faeff58 100644
  #include <deep_jit/backend/cuda/backend.hpp>
  #include <deep_jit/utils/env.hpp>
  
-@@ -18,7 +20,9 @@
+@@ -18,7 +20,9 @@ inline void init_jit(const std::string& library_root_path) {
      const auto config = deep_jit::Config(
          library_root,
          "DG",
@@ -80,14 +79,13 @@ index bb7d619..faeff58 100644
          {"deep_gemm/"});
  
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
-index 0bcde60..7c1d9ae 100644
+index a1a89f5..1842515 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
-@@ -23,6 +23,16 @@
- // Both entries use the same q / sf_q / kv / sf_kv / weights TMA signature
+@@ -24,6 +24,16 @@
  
  namespace deep_gemm {
-+
+ 
 +// SM107 (Rubin) logits transpose the MX KV scale factors on the otherwise idle specialized warp. Paged logits take
 +// the ReLU as a packed `x + |x|`; contiguous-KV (prefill) logits keep `fmaxf`, issue each Q block's MMAs from one
 +// thread and split the block's queries across the math warpgroups. SM100 / SM103 keep the MMA-warp transpose and
@@ -97,20 +95,24 @@ index 0bcde60..7c1d9ae 100644
 +#else
 +constexpr bool kIsSM107MQALogits = false;
 +#endif
- 
++
  // Convert runtime valid-token count to `cute::Int` so token loops stay compile-time constant
  template <uint32_t kBlockQ, uint32_t kCandidate = kBlockQ, typename Fn>
-@@ -59,7 +69,8 @@
-           uint32_t kNumSMs,
-           uint32_t kNumSpecializedThreads, uint32_t kNumMathThreads,
-           typename qk_dtype_t, typename logits_dtype_t, typename reduce_dtype_t, typename MakeScheduler,
--          uint32_t kNumMathWarpGroups = kNumMathThreads / 128>
-+          uint32_t kNumMathWarpGroups = kNumMathThreads / 128, bool kSM107Variant = kIsSM107MQALogits,
-+          bool kPairedQueries = false>
- CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
-                                                logits_dtype_t* logits,
-                                                const cute::TmaDescriptor& tensor_map_q,
-@@ -113,11 +124,48 @@
+ CUTLASS_DEVICE void dispatch_num_block_tokens(const uint32_t& num_block_tokens, Fn&& fn) {
+@@ -69,6 +79,12 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
+                                                const cute::TmaDescriptor& tensor_map_weights,
+                                                const MakeScheduler& make_scheduler) {
+     constexpr bool kIsFP4 = cute::is_same_v<qk_dtype_t, cutlass::float_e2m1_t>;
++    // SM107: the paged entry (`kNumSMs == 0`) takes the packed ReLU; FP32 head reduction at 32 heads splits each
++    // contiguous-KV Q block's queries across the two math warpgroups
++    constexpr bool kSM107Variant = kIsSM107MQALogits and kNumSMs == 0;
++    constexpr bool kPairedQueries = kIsSM107MQALogits and kIsMXSF and kIsCompressedLogits and not kCleanLogits and
++                                    cute::is_same_v<reduce_dtype_t, float> and cute::is_same_v<logits_dtype_t, float> and
++                                    kNumHeads == 32 and BLOCK_Q == 4 and kNumMathWarpGroups == 2;
+ 
+     const auto sm_idx = blockIdx.x;
+     const auto warp_idx = cutlass::canonical_warp_idx_sync();
+@@ -113,11 +129,48 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
      extern __shared__ __align__(SharedStorage::kSwizzleAlignment) uint8_t smem_buffer[];
      auto& smem = *reinterpret_cast<SharedStorage*>(smem_buffer);
  
@@ -162,7 +164,7 @@ index 0bcde60..7c1d9ae 100644
  
      if (warp_idx == kSpecWarpStart + 1 and cute::elect_one_sync()) {
          #pragma unroll
-@@ -130,25 +178,48 @@
+@@ -130,26 +183,49 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
              smem.full_kv_barriers[i].init(1);
              smem.empty_kv_barriers[i].init(kIsMXSF ? 1 : kNumMathThreads);
          }
@@ -203,7 +205,7 @@ index 0bcde60..7c1d9ae 100644
  
      constexpr uint32_t kNumSpecializedRegisters = 56;
      constexpr uint32_t kNumMathRegisters = 224;
-+
+ 
 +    // Transpose 128 MX scale factors in shared memory into the UTCCP 4x32dp128bit layout (one warp)
 +    const auto utccp_required_smem_warp_transpose = [&](const uint32_t* smem_ptr) {
 +        DG_STATIC_ASSERT(kNumUTCCPAlignedElems == 128, "Invalid aligned elements");
@@ -214,10 +216,11 @@ index 0bcde60..7c1d9ae 100644
 +        __syncwarp();
 +        ptx::st_shared(smem_ptr + lane_idx * 4, values[0], values[1], values[2], values[3]);
 +    };
- 
++
      cudaGridDependencySynchronize();
  
-@@ -237,19 +308,126 @@
+     if (warp_idx == kSpecWarpStart) {
+@@ -237,20 +313,127 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                  __syncwarp();
              }
          }
@@ -341,7 +344,7 @@ index 0bcde60..7c1d9ae 100644
      } else if (warp_idx == kSpecWarpStart + 2) {
          cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
          DG_TRAP_ONLY_DEVICE_ASSERT(ptx::ld_shared(&smem.tmem_ptr_in_smem) == 0);
--
+ 
 -        auto utccp_required_smem_warp_transpose = [&](const uint32_t* smem_ptr) {
 -            DG_STATIC_ASSERT(kNumUTCCPAlignedElems == 128, "Invalid aligned elements");
 -            uint32_t values[4];
@@ -351,10 +354,11 @@ index 0bcde60..7c1d9ae 100644
 -            __syncwarp();
 -            ptx::st_shared(smem_ptr + lane_idx * 4, values[0], values[1], values[2], values[3]);
 -        };
- 
+-
          auto sf_desc = mma::sm100::make_sf_desc(nullptr);
  
-@@ -281,7 +459,10 @@
+         auto scheduler = make_scheduler(sm_idx);
+@@ -281,7 +464,10 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                  CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
                  smem.full_kv_barriers[kv_stage_idx].wait(kv_phase);
  
@@ -366,7 +370,7 @@ index 0bcde60..7c1d9ae 100644
                      #pragma unroll
                      for (uint32_t i = 0; i < kNumSFKV / kNumUTCCPAlignedElems; ++ i) {
                          auto smem_ptr = smem.smem_sf_kv[kv_stage_idx] + i * kNumUTCCPAlignedElems;
-@@ -304,7 +485,7 @@
+@@ -304,7 +490,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                          CUTE_TIE_DECL(tmem_pipeline.advance(), tmem_stage_idx, tmem_phase);
                          uint32_t tmem_addr = tmem_stage_idx * UMMA_N;
  
@@ -375,7 +379,7 @@ index 0bcde60..7c1d9ae 100644
                          ptx::tcgen05_after_thread_sync();
  
                          if constexpr (kIsMXSF) {
-@@ -341,7 +522,7 @@
+@@ -341,7 +527,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                              }
                          }
  
@@ -384,11 +388,10 @@ index 0bcde60..7c1d9ae 100644
                      }
                  }
                  __syncwarp();
-@@ -352,6 +533,24 @@
-         }
+@@ -353,6 +539,24 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
      } else if (warp_idx == kSpecWarpStart + 3) {
          cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
-+
+ 
 +        if constexpr (kTransposeSFOnIdleWarp) {
 +            // Runs up to `kNumKVStages` splits ahead of the MMA warp
 +            auto scheduler = make_scheduler(sm_idx);
@@ -406,14 +409,14 @@ index 0bcde60..7c1d9ae 100644
 +                }
 +            }
 +        }
- 
++
          if constexpr (kCleanLogits) {
              const auto cleaner = epilogue::LogitsCleaner<logits_dtype_t>(lane_idx);
-@@ -368,6 +567,104 @@
-                     cleaner.fill_row(row, coverage_end, logits_stride);
+ 
+@@ -369,6 +573,104 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                  }
              }
-+        }
+         }
 +    } else if (kPairedQueries and warp_idx < kSpecWarpStart) {
 +        if constexpr (kPairedQueries) {
 +            cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
@@ -511,30 +514,11 @@ index 0bcde60..7c1d9ae 100644
 +            cutlass::arch::NamedBarrier(kNumMathThreads, 0).sync();
 +            if (warp_idx == 0)
 +                free_tmem();
-         }
++        }
      } else if (warp_idx < kSpecWarpStart) {
          cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
-@@ -417,8 +714,19 @@
-                     }
-                 }
  
-+                // Paged: the rows' own context lengths bound the -inf columns of masked pages
-+                uint32_t row_context[kNumValidTokens];
-+                if constexpr (decltype(scheduler)::kIsPaged) {
-+                    #pragma unroll
-+                    for (uint32_t i = 0; i < kNumValidTokens; ++ i)
-+                        row_context[i] = scheduler.get_row_context_len(scheduler.get_logits_row(q_block_idx, i));
-+                }
-+
-                 for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
-                     auto kv_offset = scheduler.get_logits_col(kv_base, kv_split_idx, math_thread_idx);
-+                    bool masked_page = false;
-+                    if constexpr (decltype(scheduler)::kIsPaged)
-+                        masked_page = scheduler.is_masked_page(kv_offset / decltype(scheduler)::kPageKV);
- 
-                     // FP8 consumes the KV pipeline directly to read per-KV scales;
-                     // MXFP4 / MXFP8 folds its scale into the MX SF UMMA, no extra scale
-@@ -432,7 +740,7 @@
+@@ -443,7 +745,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                      }
  
                      CUTE_TIE_DECL(tmem_pipeline.advance(kNumMathWarpGroups), tmem_stage_idx, tmem_phase);
@@ -543,7 +527,7 @@ index 0bcde60..7c1d9ae 100644
                      ptx::tcgen05_after_thread_sync();
  
                      // Release KV smem only after UMMA commits TMEM; earlier release races TMA overwrite
-@@ -465,7 +773,7 @@
+@@ -476,7 +778,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
  
                          if (i == kNumValidTokens - 1) {
                              ptx::tcgen05_before_thread_sync();
@@ -552,7 +536,7 @@ index 0bcde60..7c1d9ae 100644
                          }
  
                          reduce_dtype_t reduced;
-@@ -486,6 +794,25 @@
+@@ -497,6 +799,25 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
  
                              auto sum = __hadd2_rn(sum_0, sum_1);
                              reduced = __hadd_rn(sum.x, sum.y);
@@ -578,18 +562,7 @@ index 0bcde60..7c1d9ae 100644
                          } else {
                              auto sum_0 = make_float2(0, 0);
                              auto sum_1 = make_float2(0, 0);
-@@ -517,6 +844,10 @@
-                             const uint32_t len = seq_k_end[i] - seq_k_start[i];
-                             logits[q_offset + kv_offset] = rel_kv < len ? result : kNegInf;
-                         } else {
-+                            if constexpr (decltype(scheduler)::kIsPaged) {
-+                                if (masked_page and kv_offset < row_context[i])
-+                                    result = kNegInf;
-+                            }
-                             logits[q_offset + kv_offset] = result;
-                         }
-                     }
-@@ -534,7 +865,7 @@
+@@ -549,7 +870,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
  
          cutlass::arch::NamedBarrier(kNumMathThreads, 0).sync();
          if (warp_idx == 0)
@@ -598,64 +571,6 @@ index 0bcde60..7c1d9ae 100644
      }
  }
  
-@@ -565,11 +896,16 @@
-             sm_idx, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, schedule_meta);
-     };
- 
-+    // SM107 FP32 head reduction at 32 heads splits each Q block's queries across the two math warpgroups
-+    constexpr bool kPairedQueries = kIsSM107MQALogits and kIsMXSF and kIsCompressedLogits and not kCleanLogits and
-+                                    cute::is_same_v<reduce_dtype_t, float> and cute::is_same_v<logits_dtype_t, float> and
-+                                    kNumHeads == 32 and BLOCK_Q == 4 and kNumMathWarpGroups == 2;
-+
-     sm100_mqa_logits_core_impl<kNumHeads, kHeadDim, kIsMXSF, kIsCompressedLogits, kCleanLogits,
-                                BLOCK_Q, SPLIT_KV,
-                                kNumQStages, kNumKVStages, kNumSMs,
-                                kNumSpecializedThreads, kNumMathThreads, qk_dtype_t, logits_dtype_t,
--                               reduce_dtype_t, decltype(make_scheduler), kNumMathWarpGroups>(
-+                               reduce_dtype_t, decltype(make_scheduler), kNumMathWarpGroups, false, kPairedQueries>(
-         logits_stride, logits,
-         tensor_map_q, tensor_map_sf_q, tensor_map_kv, tensor_map_sf_kv, tensor_map_weights,
-         make_scheduler);
-diff --git a/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh b/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh
-index 8306c78..80ee750 100644
---- a/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh
-+++ b/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh
-@@ -360,11 +360,34 @@
-         return (kv_split_base + kv_split_idx) * SPLIT_KV;
-     }
- 
-+    // A block-table entry whose bits 31..30 are 01 is a masked page: the low 30 bits are the page to load,
-+    // and its logits below the row's own context length are written as -inf.
-+    static constexpr uint32_t kMaskedPageFlag = 1u << 30;
-+
-+    CUTLASS_DEVICE static bool is_masked_entry(const uint32_t& entry) {
-+        return (entry >> 30) == 1u;
-+    }
-+
-     CUTLASS_DEVICE uint32_t get_kv_page_coord_by_page_offset(const uint32_t& page_offset) const {
-         if (page_offset >= cur_request_num_kv_pages)
-             return 0;
-         const auto block_table_offset = cur_block_table_row * static_cast<uint64_t>(block_table_stride);
--        return block_table[block_table_offset + page_offset];
-+        const auto entry = block_table[block_table_offset + page_offset];
-+        return is_masked_entry(entry) ? entry & (kMaskedPageFlag - 1) : entry;
-+    }
-+
-+    CUTLASS_DEVICE bool is_masked_page(const uint32_t& page_offset) const {
-+        if (page_offset >= cur_request_num_kv_pages)
-+            return false;
-+        const auto block_table_offset = cur_block_table_row * static_cast<uint64_t>(block_table_stride);
-+        return is_masked_entry(block_table[block_table_offset + page_offset]);
-+    }
-+
-+    // A logits row's own context length (2D / varlen context lengths); 0 masks nothing otherwise
-+    CUTLASS_DEVICE uint32_t get_row_context_len(const uint32_t& token_row) const {
-+        if constexpr (kIsContextLens2D or kIsVarlen)
-+            return context_lens[token_row];
-+        return 0;
-     }
- 
-     CUTLASS_DEVICE uint32_t get_logits_row(const uint32_t&, const uint32_t& token_idx) const {
 diff --git a/third-party/cutlass/include/cutlass/arch/config.h b/third-party/cutlass/include/cutlass/arch/config.h
 index 873e643..0a3f321 100644
 --- a/third-party/cutlass/include/cutlass/arch/config.h
