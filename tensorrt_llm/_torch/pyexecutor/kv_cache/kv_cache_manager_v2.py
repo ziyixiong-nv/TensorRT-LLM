@@ -6947,9 +6947,6 @@ class KVCacheManagerV2(BaseResourceManager):
             if not kv_cache.resume(self._stream.cuda_stream):
                 return False
             self._restore_page_index_bufs(req.py_request_id, kv_cache)
-            if self._keep_growth_block:
-                # A resumed cache gives no slack back; dropping it only leaves capacity higher.
-                self._kept_growth_slack.pop(req.py_request_id, None)
 
         if self._lean_step is True and req.py_beam_width == 1:
             return self._grow_generation_lean(req, kv_cache)
