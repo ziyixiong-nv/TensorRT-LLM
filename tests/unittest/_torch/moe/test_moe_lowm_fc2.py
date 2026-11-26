@@ -11,9 +11,9 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 
-pytestmark = pytest.mark.skipif(not is_blackwell_datacenter(), reason="needs SM 10.0 / 10.3")
+pytestmark = pytest.mark.skipif(not is_sm_100f(), reason="needs the SM100 family")
 
 _TILE = 8
 
@@ -134,13 +134,13 @@ def _bitwise_tactics(runner, m, shape):
         if t[0] == _TILE and cute_fc2_reproduces(runner.get_gemm2_kernel_options(t[0], t[1]))
     ]
     assert tactics, "no tile-8 tactic whose FC2 cubin the CuTe FC2 reproduces"
-    return tactics
+    return list({runner.get_gemm2_kernel_name(*t): t for t in tactics}.values())
 
 
 def test_fc2_cubin_selection_is_structural():
-    """The CuTe FC2 takes the tile-8 FC2 cubins with M128 N8 K64 MMAs on one CTA per tile, whatever their tile K,
-    stages, unrolling or scheduler, and no split-K or other MMA shape or dtype; decided from the cubin's options as
-    the C++ runner reports them, not from its name."""
+    """The CuTe FC2 takes the tile-8 FC2 cubins with M128 N8 K64 MMAs (SM107: also K128) on one CTA per tile,
+    whatever their tile K, stages, unrolling or scheduler, and no split-K or other MMA shape or dtype; decided from
+    the cubin's options as the C++ runner reports them, not from its name."""
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import cute_fc2_reproduces
 
     def options(**over):
@@ -166,7 +166,7 @@ def test_fc2_cubin_selection_is_structural():
     assert cute_fc2_reproduces(options(tileK="512"))
     assert not cute_fc2_reproduces(options(clusterDimZ="2", numSlicesForSplitK="2"))
     assert not cute_fc2_reproduces(options(numSlicesForSplitK="2"))
-    assert not cute_fc2_reproduces(options(mmaK="128"))
+    assert cute_fc2_reproduces(options(mmaK="128")) == (get_sm_version() == 107)
     assert not cute_fc2_reproduces(options(tileN="16", mmaN="16"))
     assert not cute_fc2_reproduces(options(dtypeA="E4m3"))
     assert not cute_fc2_reproduces({})
@@ -214,7 +214,8 @@ def test_fc2_cubin_options_match_the_cubin_names():
                     and (m_old["out"], m_old["ab"], m_old["acc"])
                     == ("Bfloat16", "E2m1E2m1", "Fp32")
                     and m_old["tile"] == "128x8"
-                    and m_old["mma"] == "128x8x64"
+                    and m_old["mma"]
+                    in (("128x8x64", "128x8x128") if get_sm_version() == 107 else ("128x8x64",))
                     and m_old["cluster"] == "1x1x1"
                     and m_old["split"] is None
                 )
@@ -234,6 +235,7 @@ def test_fc2_cubin_options_match_the_cubin_names():
 def test_fc1_only_then_cute_fc2_is_bitwise(m, shape, kind):
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import (
         fc1_only_args,
+        fc2_cubin_mma_k,
         fc2_cubin_tile_k,
         run_cute_fc2,
     )
@@ -251,6 +253,7 @@ def test_fc1_only_then_cute_fc2_is_bitwise(m, shape, kind):
             fc2_args,
             None,
             cubin_tile_k=fc2_cubin_tile_k(runner, 0, tactic),
+            cubin_mma_k=fc2_cubin_mma_k(runner, 0, tactic),
         )
         torch.cuda.synchronize()
         _assert_same_expert_rows(got, ref)
@@ -316,7 +319,9 @@ def test_runner_forward_dispatch(decode_tuning, monkeypatch):
     ref = FP4BlockScaleMoERunner(*args).forward(inputs, tactic=tactic)
     called = []
     orig = decode_moe.run_cute_fc2
-    monkeypatch.setattr(decode_moe, "run_cute_fc2", lambda *a: called.append(1) or orig(*a))
+    monkeypatch.setattr(
+        decode_moe, "run_cute_fc2", lambda *a, **kw: called.append(1) or orig(*a, **kw)
+    )
     got = FP4BlockScaleMoERunner(*args, decode_tuning=decode_tuning).forward(inputs, tactic=tactic)
     torch.cuda.synchronize()
     assert bool(called) == decode_tuning
@@ -487,7 +492,17 @@ def _assert_same_table_rows(got, ref, table_kwargs, num_tokens, top_k):
     assert torch.equal(got_rows.view(torch.int16), want_rows.view(torch.int16))
 
 
-@pytest.mark.parametrize("num_tokens,inter,local_offset", [(6, 576, 0)])
+@pytest.mark.parametrize(
+    "num_tokens,inter,local_offset",
+    [
+        (m, 576, offset)
+        for m in (1, 2, 3, 6, 8, 9, 10, 12, 16, 17)
+        for offset in (0, _DSV41_EP_RANK.local)
+    ]
+    + [(6, 1152, 0), (16, 1152, _DSV41_EP_RANK.local), (36, 576, 0)]
+    if get_sm_version() == 107
+    else [(6, 576, 0)],
+)
 @torch.inference_mode()
 def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, monkeypatch):
     """A model that declares ``MoEDecodeOptions.cute_fc2_rows`` (DeepSeek-V4.1): FP4BlockScaleMoERunner calls on the
@@ -514,7 +529,7 @@ def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, 
     monkeypatch.setattr(
         decode_moe, "run_cute_fc2", lambda *a, **kw: calls.append(1) or run_cute_fc2(*a, **kw)
     )
-    for tactic in _bitwise_tactics(cute.get_runner(), num_tokens, shape)[:3]:
+    for tactic in _bitwise_tactics(cute.get_runner(), num_tokens, shape):
         tactic = list(tactic)
         expected = cubin.forward(inputs, tactic=tactic, **table_kwargs)
         assert not calls
@@ -576,6 +591,8 @@ def test_mx_cute_fc2_matches_the_fc2_cubin(inter, monkeypatch):
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import MxE4m3MxE2m1BlockScaleMoERunner
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
+    if get_sm_version() == 107:
+        pytest.skip("SM107's MXFP4 x MXFP8 FC2 does not take the CuTe FC2")
     m, shape = 6, _MX._replace(inter=inter)
     inputs = _mx_inputs(m, shape)
 

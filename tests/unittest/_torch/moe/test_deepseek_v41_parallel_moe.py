@@ -98,7 +98,11 @@ def _local_mpi_topology() -> tuple[int, int]:
 
 @pytest.fixture(scope="module")
 def parallel_moe_executor(request: pytest.FixtureRequest) -> Iterator[MPIPoolExecutor | None]:
-    world_size = request.param
+    # The parameter: the world size, or (world size, SM versions the test runs on).
+    world_size, sm_versions = (
+        request.param if isinstance(request.param, tuple) else (request.param, (100, 103))
+    )
+    sm_reason = f"DS-V4.1 MoE regression requires SM version in {sm_versions}"
     if mpi_world_size() > 1:
         if mpi_world_size() != world_size:
             pytest.skip(f"Requires MPI world size {world_size}, got {mpi_world_size()}")
@@ -108,8 +112,8 @@ def parallel_moe_executor(request: pytest.FixtureRequest) -> Iterator[MPIPoolExe
             reason = f"Requires {local_size} visible CUDA GPUs per node"
         else:
             torch.cuda.set_device(local_rank)
-            if get_sm_version() not in (100, 103):
-                reason = "DS-V4.1 MXFP4/MXFP8 regression requires Blackwell SM100/SM103"
+            if get_sm_version() not in sm_versions:
+                reason = sm_reason
         reasons = mpi_comm().allgather(reason)
         if any(reasons):
             pytest.skip(f"MPI GPU requirements not met: {reasons}")
@@ -121,8 +125,8 @@ def parallel_moe_executor(request: pytest.FixtureRequest) -> Iterator[MPIPoolExe
         return
     if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} visible CUDA GPUs")
-    if get_sm_version() not in (100, 103):
-        pytest.skip("DS-V4.1 MXFP4/MXFP8 regression requires Blackwell SM100/SM103")
+    if get_sm_version() not in sm_versions:
+        pytest.skip(sm_reason)
     if world_size == 1:
         with pytest.MonkeyPatch.context() as settings:
             settings.setenv("TRTLLM_FORCE_COMM_METHOD", "ALLGATHER")

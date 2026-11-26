@@ -29,7 +29,7 @@ import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 
 from .decode_front import max_num_tiles
 from .kernel_inputs import get_data_or_none, to_trtllm_gen_act_type
@@ -43,6 +43,11 @@ if TYPE_CHECKING:
 
 #: Most tokens of a CuTe FC2 call (the kernel walks the runner's tile tables and has no token bound of its own).
 MAX_TOKENS = 128
+#: On SM107 the CuTe FC2 also beats the thin-K cubins (K <= 576: attention-TP4 experts) up to 64 tokens.
+SM107_THIN_K_MAX_TOKENS = 64
+_SM107_THIN_K = 576
+#: The MMA K of SM107's NVFP4 FC2 cubins, which ``moe_lowm_fc2`` reproduces with ``mma_k``.
+SM107_MMA_K = 128
 #: The runner's token tile whose FC2 cubins the CuTe FC2 reproduces.
 TILE_N = 8
 #: Most SMs ``ENGINE``'s persistent grid leaves free for work another stream runs beside it
@@ -81,8 +86,11 @@ _CUTE_FC2_MX_OPTIONS = {**_CUTE_FC2_OPTIONS, "dtypeA": "MxE2m1", "dtypeB": "MxE4
 
 def cute_fc2_reproduces(gemm2_kernel_options: Mapping[str, str], mx: bool = False) -> bool:
     """Whether ``moe_lowm_fc2`` reproduces the FC2 cubin of these options (the runner's
-    ``get_gemm2_kernel_options(tile, config)``) bit for bit; ``mx``: the MXFP4 x MXFP8 runner's."""
+    ``get_gemm2_kernel_options(tile, config)``) bit for bit; ``mx``: the MXFP4 x MXFP8 runner's. On SM107 the NVFP4
+    cubins of K128 MMAs (``SM107_MMA_K``) count too."""
     expected = _CUTE_FC2_MX_OPTIONS if mx else _CUTE_FC2_OPTIONS
+    if not mx and get_sm_version() == 107 and gemm2_kernel_options.get("mmaK") == str(SM107_MMA_K):
+        expected = {**expected, "mmaK": str(SM107_MMA_K)}
     return all(gemm2_kernel_options.get(key) == value for key, value in expected.items())
 
 
@@ -92,20 +100,40 @@ class DecodeKernel(enum.Enum):
     ENGINE = 2
 
 
-#: (mx, act type, tile, config) -> the tile K of that tactic's FC2 cubin where ``moe_lowm_fc2`` reproduces it, else
-#: None. The C++ runners are shared per format and act type (``get_runner``), so the key names the cubin.
-_FC2_REPRODUCED: Dict[Tuple[bool, int, int, int], Optional[int]] = {}
+#: (mx, act type, tile, config) -> (tile K, ``mma_k`` with 0 for the SM100 MMA K) of that tactic's FC2 cubin where
+#: ``moe_lowm_fc2`` reproduces it, else None. The C++ runners are shared per format and act type (``get_runner``), so
+#: the key names the cubin.
+_FC2_REPRODUCED: Dict[Tuple[bool, int, int, int], Optional[Tuple[int, int]]] = {}
+
+
+def _fc2_cubin(
+    kernel_runner: torch.ScriptObject, act_type: int, tactic: List[int], mx: bool = False
+) -> Optional[Tuple[int, int]]:
+    key = (mx, int(act_type), int(tactic[0]), int(tactic[1]))
+    if key not in _FC2_REPRODUCED:
+        options = kernel_runner.get_gemm2_kernel_options(key[2], key[3])
+        cubin = None
+        if cute_fc2_reproduces(options, mx):
+            mma_k = SM107_MMA_K if options["mmaK"] == str(SM107_MMA_K) else 0
+            cubin = (int(options["tileK"]), mma_k)
+        _FC2_REPRODUCED[key] = cubin
+    return _FC2_REPRODUCED[key]
 
 
 def fc2_cubin_tile_k(
     kernel_runner: torch.ScriptObject, act_type: int, tactic: List[int], mx: bool = False
 ) -> Optional[int]:
     """The tile K of the tactic's FC2 cubin where ``moe_lowm_fc2`` reproduces it, else None."""
-    key = (mx, int(act_type), int(tactic[0]), int(tactic[1]))
-    if key not in _FC2_REPRODUCED:
-        options = kernel_runner.get_gemm2_kernel_options(key[2], key[3])
-        _FC2_REPRODUCED[key] = int(options["tileK"]) if cute_fc2_reproduces(options, mx) else None
-    return _FC2_REPRODUCED[key]
+    cubin = _fc2_cubin(kernel_runner, act_type, tactic, mx)
+    return None if cubin is None else cubin[0]
+
+
+def fc2_cubin_mma_k(
+    kernel_runner: torch.ScriptObject, act_type: int, tactic: List[int], mx: bool = False
+) -> int:
+    """The ``mma_k`` with which ``moe_lowm_fc2`` reproduces the tactic's FC2 cubin (0: the SM100 MMA K)."""
+    cubin = _fc2_cubin(kernel_runner, act_type, tactic, mx)
+    return 0 if cubin is None else cubin[1]
 
 
 def cute_fc2_tile_k(
@@ -318,12 +346,17 @@ def cute_fc2_opt_in(
     valid_intermediate_size: Optional[int] = None,
 ) -> Optional[int]:
     """:func:`cute_fc2_tile_k` for a model's ``MoEDecodeOptions.cute_fc2_rows`` (``rows``): un-finalized attention-TP
-    calls of up to that many tokens on SM 10.0 / 10.3, without FC2 bias or output tensor."""
+    calls of up to that many tokens on the SM100 family (SM107: NVFP4 only, thin-K experts up to
+    ``SM107_THIN_K_MAX_TOKENS``), without FC2 bias or output tensor."""
     _LAST_FC2.ptr, _LAST_FC2.node = 0, None
     if rows <= 0 or use_dp or do_finalize or output is not None or args.gemm2_bias is not None:
         return None
-    if not is_blackwell_datacenter():
+    # SM107's MXFP4 x MXFP8 FC2 is not validated against the CuTe kernel.
+    if not is_sm_100f() or (mx and get_sm_version() == 107):
         return None
+    max_tokens = rows
+    if not mx and get_sm_version() == 107 and intermediate_size <= _SM107_THIN_K:
+        max_tokens = max(rows, SM107_THIN_K_MAX_TOKENS)
     return cute_fc2_tile_k(
         kernel_runner,
         act_type,
@@ -331,7 +364,7 @@ def cute_fc2_opt_in(
         args,
         top_k,
         intermediate_size,
-        max_tokens=rows,
+        max_tokens=max_tokens,
         mx=mx,
         valid_hidden_size=valid_hidden_size,
         valid_intermediate_size=valid_intermediate_size,
@@ -460,9 +493,11 @@ def run_cute_fc2(
     mx: bool = False,
     valid_intermediate_size: Optional[int] = None,
     record: bool = False,
+    cubin_mma_k: int = 0,
 ) -> List[torch.Tensor]:
     """``CUTE_FC2`` on the FC1-only runner's outputs, bit for bit the FC2 cubin of tile K ``cubin_tile_k`` (None: the
-    kernel's); returns the runner's ``do_finalize=False`` triple. ``record``: the rows :func:`precedes` vouches for."""
+    kernel's) and MMA K ``cubin_mma_k`` (:func:`fc2_cubin_mma_k`); returns the runner's ``do_finalize=False`` triple.
+    ``record``: the rows :func:`precedes` vouches for."""
     from tensorrt_llm._torch.kernels.blackwell.moe_lowm_fc2 import moe_lowm_fc2
 
     (
@@ -491,6 +526,7 @@ def run_cute_fc2(
         cubin_k_tile=cubin_tile_k,
         mx=mx,
         k_valid=valid_intermediate_size,
+        mma_k=cubin_mma_k,
     )
     if record:
         state = _capture_state()

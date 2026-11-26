@@ -95,6 +95,43 @@ def test_fused_route_quant_ties_nans_and_zero_groups():
     _assert_equal(_fused(routing, logits, x, global_scale, torch.float32), expected)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="Route+quant is a programmatic dependent of the router partials on SM107",
+)
+@pytest.mark.parametrize("num_tokens", [65, 80, 126])
+@torch.inference_mode()
+def test_pdl_router_partials_route_as_their_sum(num_tokens):
+    """Router K-chunk partials (the PDL kernel up to 80 rows, cuBLAS above) match FP32 chunk
+    products, and route+quant launched as their dependent routes on their in-order sum, bit for bit."""
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import router_logit_partials
+
+    _, bias, x, global_scale = _inputs(num_tokens, seed=2)
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    weight = torch.randn(NUM_EXPERTS, HIDDEN, device="cuda", generator=generator) * 0.02
+    weight = weight.bfloat16()
+    partials = router_logit_partials(x, weight)
+    assert partials.programmatic
+    splits = partials.parts.shape[0]
+    chunk = HIDDEN // splits
+    reference = torch.stack(
+        [
+            x[:, s * chunk : (s + 1) * chunk].float()
+            @ weight[:, s * chunk : (s + 1) * chunk].float().T
+            for s in range(splits)
+        ]
+    )
+    torch.testing.assert_close(
+        partials.parts, reference, rtol=1e-4, atol=1e-4 * reference.abs().max().item()
+    )
+    logits = partials.parts[0]
+    for s in range(1, splits):
+        logits = logits + partials.parts[s]
+    routing = _routing(bias)
+    expected = _unfused(routing, logits, x, global_scale, torch.float32)
+    _assert_equal(_fused(routing, partials, x, global_scale, torch.float32), expected)
+
+
 def _expected_tables(ids: torch.Tensor, tile: int):
     """Each expert's padded rows, the CTA experts and the CTA row limits, in expert order."""
     counts = torch.bincount(ids.flatten().long(), minlength=NUM_EXPERTS).tolist()
@@ -144,21 +181,26 @@ def _route_with_tables(logits, bias, x, global_scale, weights_dtype=torch.bfloat
     )
 
 
+# Up to 8 tokens one CTA writes the tables; above, the last of a CTA per token.
+@pytest.mark.parametrize("num_tokens", [8, 36])
 @torch.inference_mode()
-def test_routing_tables_replay_in_a_cuda_graph():
-    logits, bias, x, global_scale = _clustered_inputs(8, seed=4)
+def test_routing_tables_replay_in_a_cuda_graph(num_tokens):
+    logits, bias, x, global_scale = _clustered_inputs(num_tokens, seed=4)
     _route_with_tables(logits, bias, x, global_scale)  # Compile before capture.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         *outputs, tables = _route_with_tables(logits, bias, x, global_scale)
-    logits.copy_(torch.randn_like(logits) * 4)
-    graph.replay()
-    _assert_equal(outputs, _fused(_routing(bias), logits, x, global_scale, torch.bfloat16))
-    _assert_trtllm_gen_layout(outputs[0], tables)
+    # Replayed twice: the late tables' arrival counter re-arms itself.
+    for seed in (5, 6):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        logits.copy_(torch.randn(logits.shape, device="cuda", generator=generator) * 4)
+        graph.replay()
+        _assert_equal(outputs, _fused(_routing(bias), logits, x, global_scale, torch.bfloat16))
+        _assert_trtllm_gen_layout(outputs[0], tables)
 
 
 @pytest.mark.parametrize("do_finalize", [True, False])
-@pytest.mark.parametrize("num_tokens", [1, 8])
+@pytest.mark.parametrize("num_tokens", [1, 8, 18, 64])
 @torch.inference_mode()
 def test_moe_with_routing_tables_is_bitwise_to_its_own_routing(num_tokens, do_finalize):
     from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import ROUTING_TABLE_TILES
@@ -241,8 +283,8 @@ def test_one_cluster_route_matches_the_cute_kernel(scope, num_tokens, monkeypatc
         dsv4_route_nvfp4_quant,
     )
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the one-cluster route kernel targets SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("the one-cluster route kernel targets SM100/SM103/SM107")
     kwargs, local_start = {}, 0
     if scope.startswith("ep_rank"):
         local_start = int(scope[-1]) * (NUM_EXPERTS // 2)

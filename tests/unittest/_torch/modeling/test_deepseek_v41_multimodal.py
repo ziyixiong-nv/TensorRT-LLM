@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.configs.deepseek_v41 import DeepseekV41VisionConfig
@@ -205,6 +206,29 @@ def test_complete_vision_and_aligner_match_reference(
             assert parameter.dtype == torch.float32
             torch.testing.assert_close(parameter, norm_weights[name], rtol=0, atol=0)
     assert model(patches.bfloat16(), 4, 5).dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 vision attention backends",
+)
+def test_vision_encoder_on_sm107_matches_math_attention() -> None:
+    """The encoder (released widths, two layers) runs on SM107, where cuDNN attention has no
+    execution plan, and matches the math-backend attention."""
+    torch.manual_seed(29)
+    config = DeepseekV41VisionConfig(num_hidden_layers=2)
+    model = DeepseekV41VisionModel(config).cuda().bfloat16().eval()
+    n_h, n_w = 16, 16
+    patch = config.patch_size
+    patches = torch.randn(n_h * n_w, 3, patch, patch, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        actual = model(patches, n_h, n_w)
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = model(patches, n_h, n_w)
+    print(
+        f"max abs diff vs math attention: {(actual.float() - expected.float()).abs().max().item():.4g}"
+    )
+    torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
 
 
 def test_wrapper_encodes_image_spans_and_tracks_active_positions(

@@ -2521,6 +2521,17 @@ def test_fused_hc_lagged_matches_eager_composition(
     for got, ref in zip(lagged[:3], (pre_ref, post_ref, comb_ref)):
         torch.testing.assert_close(got, ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(lagged[3].float(), li_ref.float(), rtol=2e-2, atol=2e-2)
+    if num_tokens == _CTX_ROWS and hidden_size == V41_REAL_HIDDEN_SIZE:
+        # An Engram layer's attention boundary: the MXFP8 input from the same launch.
+        *outputs, quantized = module.pre_mapping_lagged(
+            residual_ref, pre_ext, norm_weight=norm_w, norm_eps=norm_eps, mxfp8=True
+        )
+        for got, want in zip(outputs, lagged):
+            assert torch.equal(got, want)
+        if quantized is not None:
+            ref_values, ref_scales = torch.ops.trtllm.mxfp8_quantize(lagged[3], True)
+            assert torch.equal(quantized[0].view(torch.uint8), ref_values.view(torch.uint8))
+            assert torch.equal(quantized[1].view(-1), ref_scales.view(-1))
     if hidden_size == V41_REAL_HIDDEN_SIZE and num_tokens in (_MID_ROWS, _HI_ROWS, _CTX_ROWS):
         args = (x_prev, residual_prev, post_prev, comb_prev, pre_ext)
         _check_delivered_boundary(module, args, norm_w, monkeypatch, ffn=num_tokens == _CTX_ROWS)
@@ -2855,20 +2866,119 @@ def test_post_collapse_norm(quant):
 
 
 @skip_pre_blackwell
-def test_split_boundary_side_stream_in_cuda_graph() -> None:
+@pytest.mark.parametrize("waves", [1.5, 3.0])
+def test_post_collapse_norm_staged_above_one_wave(waves: float, monkeypatch) -> None:
+    """Above one wave of SMs the SM107 critical half stages its residual in shared memory: the
+    residual matches the register kernel bit for bit, the layer input within one BF16 ulp (another
+    sum-of-squares partition), and its quantized copies are the native quantizers' of its own
+    layer input."""
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() != 107:
+        pytest.skip("the staged critical half runs on SM107")
+    torch.manual_seed(3)
+    hidden = V41_REAL_HIDDEN_SIZE
+    rows = int(waves * mhc_lowm._sm_count())
+    x, res, post, comb, pre, weight = _split_inputs(rows)
+    args = (x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+    assert mhc_lowm._staged(rows, hidden)
+    out_res, li, (q, sf) = mhc_post_collapse_norm(*args, mxfp8=True)
+    scale = torch.tensor([37.25], device="cuda")
+    _, li4, (q4, sf4) = mhc_post_collapse_norm(*args, nvfp4_scale=scale)
+    same_res, li_c = mhc_post_collapse_norm(
+        None, out_res, None, None, pre, weight, V41_RMS_NORM_EPS
+    )
+    monkeypatch.setattr(mhc_lowm, "_staged", lambda m, h: False)
+    ref_res, ref_li = mhc_post_collapse_norm(*args)
+    assert torch.equal(out_res, ref_res)
+    for got, what in ((li, "layer_input"), (li4, "nvfp4 layer_input"), (li_c, "collapse only")):
+        _assert_bf16_within_one_ulp(got, ref_li, what)
+    assert same_res.data_ptr() == out_res.data_ptr()
+    ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(li, True)
+    index = _mxfp8_scale_index(rows, hidden)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8).view(q.shape))
+    assert torch.equal(sf[index], ref_sf.view(torch.uint8).reshape(-1)[index])
+    ref_q4, ref_sf4 = torch.ops.trtllm.fp4_quantize(li4, scale, 16, False, False)
+    assert torch.equal(q4.view(torch.uint8), ref_q4.view(torch.uint8).view(q4.shape))
+    index = torch.arange(rows * hidden // 16, device="cuda")
+    assert torch.equal(sf4[index], ref_sf4.view(torch.uint8).reshape(-1)[index])
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("nvfp4", [False, True])
+@pytest.mark.parametrize("rows", [6, 204, 330])
+def test_split_boundary_fp8_1x128_copy(rows: int, nvfp4: bool) -> None:
+    """The split FFN boundary's FP8 1x128 copy for an FP8 shared expert is
+    ``fp8_quantize_1x128_packed_ue8m0`` of its own layer input byte for byte (values, and the
+    packed MN-major scales with their layout), next to a BF16 or an NVFP4 layer input, eager and
+    replayed in a CUDA graph; the other outputs keep their bits."""
+    torch.manual_seed(4)
+    hidden = V41_REAL_HIDDEN_SIZE
+    x, res, post, comb, pre, weight = _split_inputs(rows)
+    # 128-element blocks of norm weights across the FP8 range, zero and denormal outputs included.
+    scales = torch.tensor([1.0, 0.0, 1e-38, 1e-30, 3e-5, 1e4], device="cuda")
+    blocks = torch.arange(hidden // 128, device="cuda") % len(scales)
+    weight = (weight.view(-1, 128).float() * scales[blocks, None]).to(torch.bfloat16).view(-1)
+    hc = _build_mhc(hidden)
+    nvfp4_scale = torch.tensor([37.25], device="cuda") if nvfp4 else None
+    args = (x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
+    plain = hc.split_hc_lagged(*args, nvfp4_scale=nvfp4_scale)
+
+    def split():
+        return hc.split_hc_lagged(*args, nvfp4_scale=nvfp4_scale, fp8_1x128=True)
+
+    def check(out):
+        assert torch.equal(out[0], plain[0])
+        if nvfp4:
+            layer_input, copy = out[4], out[4].fp8_1x128
+            assert len(out) == len(plain)
+            assert torch.equal(layer_input.fp4_tensor, plain[4].fp4_tensor)
+            assert torch.equal(layer_input.scaling_factor, plain[4].scaling_factor)
+            rows_bf16 = layer_input.unquantized_hidden_states
+            assert torch.equal(rows_bf16, plain[4].unquantized_hidden_states)
+        else:
+            rows_bf16, copy = out[4], out[6]
+            assert len(out) == len(plain) + 1 and torch.equal(rows_bf16, plain[4])
+        values, packed = copy
+        ref_values, ref_packed = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(rows_bf16, False)
+        assert torch.equal(values.view(torch.uint8), ref_values.view(torch.uint8))
+        assert packed.shape == ref_packed.shape and packed.stride() == ref_packed.stride()
+        assert torch.equal(packed.t().contiguous(), ref_packed.t().contiguous())
+
+    check(split())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = split()
+    graph.replay()
+    torch.cuda.synchronize()
+    check(captured)
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("rows", [6, 180])
+def test_split_boundary_side_stream_in_cuda_graph(rows: int) -> None:
     """Coefficients on a side stream, joined through the returned event, replay the eager split
     boundary under graph capture; they come from the BF16 residual like ``hc_coeffs`` and keep the
-    bits of the full collapse."""
+    bits of the full collapse (its values, summed in another order, from 65 rows on SM107)."""
+    from tensorrt_llm._utils import get_sm_version
+
     torch.manual_seed(2)
-    hc = _build_mhc(V41_REAL_HIDDEN_SIZE)
-    x, res, post, comb, pre, weight = _split_inputs(6)
+    # SM107 takes these coefficients from the single-pass boundary's stream kernels above 64 rows.
+    reordered = rows > 64 and get_sm_version() == 107
+    hc = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=reordered)
+    x, res, post, comb, pre, weight = _split_inputs(rows)
     expected = hc.split_hc_lagged(x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
-    for got, want, tol in zip(expected[1:4], hc.hc_coeffs(expected[0]), (1e-5, 1e-5, 1e-4)):
+    tols = (1e-5, 1e-5, 1e-4)
+    for got, want, tol in zip(expected[1:4], hc.hc_coeffs(expected[0]), tols):
         torch.testing.assert_close(got, want, rtol=1e-3, atol=tol)
-    # The coefficient half collapses a zero stand-in: the full collapse's coefficients, bit for bit.
+    # The coefficient half collapses a zero stand-in: the full collapse's coefficients.
     full = hc.pre_mapping_lagged(expected[0], torch.ones_like(pre))
-    for got, want in zip(expected[1:4], full[:3]):
-        assert torch.equal(got, want)
+    for got, want, tol in zip(expected[1:4], full[:3], tols):
+        if reordered:
+            torch.testing.assert_close(got, want, rtol=1e-3, atol=tol)
+        else:
+            assert torch.equal(got, want)
     side = torch.cuda.Stream()
     events = (torch.cuda.Event(), torch.cuda.Event())
 
@@ -3114,13 +3224,91 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
 
 @skip_pre_blackwell
 @requires_cuda
-@pytest.mark.parametrize("num_tokens", [960])
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("rows", [1, 6, 8])
+def test_split_boundary_replicated_coefficients_row_kernel(
+    rows: int, pdl: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On SM107 the row-per-CTA mixer GEMM gives the FMA GEMM's coefficients bit for bit, eagerly and
+    replayed on the coefficient stream into the next boundary."""
+    import tensorrt_llm._torch.modules.mhc.mhc_row_gemm as mhc_row_gemm
+
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=7)
+    module.replicated = True
+    if not module._row_coefficients_ready(rows):
+        pytest.skip("the row-per-CTA mixer GEMM serves SM107 only")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", pdl)
+    torch.manual_seed(rows)
+    x, res, post, comb, pre, weight = _split_inputs(rows)
+    # The kernel compiles and serves this shape (a fallback would compare the FMA GEMM with itself).
+    assert mhc_row_gemm.mhc_gemm_rms_row(res.reshape(rows, -1), module.fn) is not None
+    x_next = torch.randn_like(x)
+
+    def chain(coeff_stream=None, events=None):
+        out = module.split_hc_lagged(
+            x,
+            res,
+            post,
+            comb,
+            pre,
+            weight,
+            V41_RMS_NORM_EPS,
+            coeff_stream=coeff_stream,
+            events=events and events[0],
+        )
+        if out[5] is not None:
+            torch.cuda.current_stream().wait_event(out[5])
+        nxt = module.split_hc_lagged(
+            x_next,
+            out[0],
+            out[2],
+            out[3],
+            out[1],
+            weight,
+            V41_RMS_NORM_EPS,
+            coeff_stream=coeff_stream,
+            events=events and events[1],
+        )
+        if nxt[5] is not None:
+            torch.cuda.current_stream().wait_event(nxt[5])
+        return out[:5] + nxt[:5]
+
+    with monkeypatch.context() as fma:
+        # The FMA GEMM the row-per-CTA kernel falls back to is the reference.
+        fma.setattr(mhc_row_gemm, "mhc_gemm_rms_row", lambda *args, **kwargs: None)
+        expected = chain()
+    for got, want in zip(chain(), expected):
+        assert torch.equal(got, want)
+
+    side = torch.cuda.Stream()
+    events = [(torch.cuda.Event(), torch.cuda.Event()) for _ in range(2)]
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        chain(side, events)
+    torch.cuda.current_stream().wait_stream(capture_stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = chain(side, events)
+    # A launch or wait that did not cover the boundaries' and coefficients' writes reads NaNs.
+    for t in out:
+        t.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(out, expected):
+        assert torch.equal(got, want)
+
+
+@skip_pre_blackwell
+@requires_cuda
+# 210 and 704 rows: the mid and high DEP decode steps, which split on SM107.
+@pytest.mark.parametrize("num_tokens", [210, 704, 960])
 def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) -> None:
-    """Above 64 rows the split boundary's coefficient half is one CuTe DSL launch with the stream
-    boundary's coefficients, up to the FP32 summation order on tcgen05 (from 512 rows on
-    SM100/SM103); the whole split boundary matches the fused one (residual bit-exact, layer_input
-    within one BF16 ulp, its MXFP8 copy the native quantizer's), and its collapse-only form matches
-    the stream boundary."""
+    """Above 64 rows the split boundary's coefficient half (the CuTe DSL coefficient kernels, two
+    launches on SM107) gives the stream boundary's coefficients up to the FP32 summation order on
+    tcgen05 (from 512 rows on SM100/SM103); the whole split boundary matches the fused one (residual
+    bit-exact, layer_input within one BF16 ulp, its MXFP8 copy the native quantizer's), and its
+    collapse-only form matches the stream boundary."""
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     kernel = hyper_connection._boundary_kernel(torch.device("cuda"), V41_REAL_HIDDEN_SIZE)
     if not module.coefficient_kernel_ready(num_tokens):
@@ -3177,6 +3365,89 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
     assert torch.equal(values.view(torch.uint8), ref_values.view(torch.uint8))
     assert torch.equal(scales.view(-1)[index], ref_scales.view(-1)[index])
     for got, want in zip(entry[1:4], split[1:4]):
+        assert torch.equal(got, want)
+
+
+@skip_pre_blackwell
+@requires_cuda
+# 204 and 636 rows: the mid and high DEP decode steps; 1024: SM107's largest split boundary.
+@pytest.mark.parametrize("rows", [65, 204, 636, 1024])
+# wide: MhcCoefficientMixKernel + MhcCoefficientFinalizeKernel (SM107's default), else MhcCoefficientKernel.
+@pytest.mark.parametrize("wide", [True, False])
+def test_split_boundary_sm107_coefficient_kernels(rows: int, wide: bool, monkeypatch) -> None:
+    """On SM107 a split boundary's coefficient half above 64 rows is one ``mhc_coefficients`` call
+    on the side stream (the CuTe DSL coefficient kernels), bit for bit the stream and finalize
+    kernels' coefficients of the same residual, eager and replayed from a CUDA graph."""
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() != 107:
+        pytest.skip("SM107 split boundaries")
+    kernel = hyper_connection._boundary_kernel(torch.device("cuda"), V41_REAL_HIDDEN_SIZE)
+    if kernel is None:
+        pytest.skip("needs the CuTe DSL mHC kernels")
+    monkeypatch.setattr(kernel, "_wide_coefficients", lambda _: wide)
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=5, single_pass=True)
+    torch.manual_seed(rows)
+    x, res, post, comb, pre, weight = _split_inputs(rows)
+    side = torch.cuda.Stream()
+    events = (torch.cuda.Event(), torch.cuda.Event())
+
+    def run():
+        out = module.split_hc_lagged(
+            x, res, post, comb, pre, weight, V41_RMS_NORM_EPS, coeff_stream=side, events=events
+        )
+        torch.cuda.current_stream().wait_event(out[5])
+        return out
+
+    calls = []
+
+    def recording(name):
+        launch = getattr(kernel, name)
+
+        def call(*args, **kwargs):
+            calls.append(name)
+            return launch(*args, **kwargs)
+
+        return call
+
+    for name in ("mhc_coefficients", "mhc_boundary"):
+        monkeypatch.setattr(kernel, name, recording(name))
+    eager = run()
+    torch.cuda.synchronize()
+    # The coefficient half is mhc_coefficients; mhc_boundary would run the stream + finalize pair.
+    assert calls == ["mhc_coefficients"], calls
+    monkeypatch.setattr(kernel, "MAX_TOKENS", 0)
+    stream = kernel.mhc_boundary(
+        None,
+        eager[0],
+        None,
+        None,
+        pre.view(rows, -1),
+        module._boundary_weight,
+        module.scale,
+        module.base,
+        weight,
+        module.norm_eps,
+        module.eps,
+        module.sinkhorn_eps,
+        module.post_mult_value,
+        V41_RMS_NORM_EPS,
+        module.sinkhorn_iters,
+    )
+    for got, want in zip(eager[1:4], stream[1:4]):
+        assert torch.equal(got.reshape(want.shape), want)
+
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        run()
+    torch.cuda.current_stream().wait_stream(capture_stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(out[:5], eager[:5]):
         assert torch.equal(got, want)
 
 
@@ -3243,9 +3514,11 @@ def test_lag_changes_the_block_output():
 
 @skip_pre_blackwell
 @requires_cuda
-def test_split_boundary_unreduced_moe_output() -> None:
+@pytest.mark.parametrize("topk", [6, 1])
+def test_split_boundary_unreduced_moe_output(topk: int) -> None:
     """A split boundary fed MegaMoE's un-reduced output equals the one fed its ``finalize()``, bit
-    for bit, with its MXFP8 copy."""
+    for bit, with its MXFP8 copy; with one row (a summed routed output beside a separate shared
+    expert's), the one fed their BF16 sum."""
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoeUnreduced
 
     rows = 200
@@ -3253,13 +3526,14 @@ def test_split_boundary_unreduced_moe_output() -> None:
     torch.manual_seed(rows)
     _, res, post, comb, pre, weight = _split_inputs(rows)
     hidden = V41_REAL_HIDDEN_SIZE
-    expert_rows = torch.randn(rows, 6, hidden, device="cuda").to(torch.bfloat16)
+    expert_rows = torch.randn(rows, topk, hidden, device="cuda").to(torch.bfloat16)
     expert_rows[0, :, :8] = -0.0
     shared = torch.randn(rows, hidden, device="cuda").to(torch.bfloat16)
     unreduced = MegaMoeUnreduced(expert_rows, shared)
     args = (res, post, comb, pre, weight, V41_RMS_NORM_EPS)
     got = module.split_hc_lagged(unreduced, *args, mxfp8=True)
-    want = module.split_hc_lagged(unreduced.finalize(), *args, mxfp8=True)
+    summed = unreduced.finalize() if topk > 1 else shared + expert_rows[:, 0]
+    want = module.split_hc_lagged(summed, *args, mxfp8=True)
     for a, b in zip(got[:5], want[:5]):
         assert torch.equal(a, b)
     assert torch.equal(got[6][0].view(torch.uint8), want[6][0].view(torch.uint8))

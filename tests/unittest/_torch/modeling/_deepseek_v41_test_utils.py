@@ -80,9 +80,8 @@ def _apply_swa_floor(metadata, floors: torch.Tensor) -> None:
         metadata.csa2_swa_indices[layer] = indices.masked_fill(logical < floors[:, None], -1)
 
 
-@pytest.fixture(params=["auto", "fp8"])
-def cache_config(request, monkeypatch):
-    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+def replay_model_config(kv_cache_dtype):
+    """The tiny V4.1 config with the released Top-K role pattern and a KV cache dtype."""
     model_config, sparse = _tiny_v41_model_config()
     # Keep the released role pattern with a smaller owner index: layer 5 owns
     # global KV/candidates; layer 6 reuses Top-K; layer 7 rescores candidates.
@@ -92,11 +91,17 @@ def cache_config(request, monkeypatch):
     text.candidate_block_size = 8
     # Candidate consumers score with DeepGEMM sparse MQA logits over 32 index heads.
     text.index_n_heads = 32
-    model_config.extra_attrs["kv_cache_dtype"] = request.param
+    model_config.extra_attrs["kv_cache_dtype"] = kv_cache_dtype
     model_config.quant_config = QuantConfig(
-        kv_cache_quant_algo="FP8" if request.param == "fp8" else None
+        kv_cache_quant_algo="FP8" if kv_cache_dtype == "fp8" else None
     )
-    return model_config, sparse, request.param
+    return model_config, sparse, kv_cache_dtype
+
+
+@pytest.fixture(params=["auto", "fp8"])
+def cache_config(request, monkeypatch):
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+    return replay_model_config(request.param)
 
 
 @pytest.fixture

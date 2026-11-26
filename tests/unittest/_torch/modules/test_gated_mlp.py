@@ -426,3 +426,208 @@ def test_fp8_block_scale_mlp_small_m_matches_deep_gemm(rows, backend):
     expected = mlp(x)
     graph.replay()
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="needs SM100/SM103/SM107",
+)
+@pytest.mark.parametrize("rows", [144, 180])
+@torch.inference_mode()
+def test_fp8_block_scale_mlp_fused_swiglu_quant_matches_unfused(rows, monkeypatch):
+    """A DeepGEMM FP8 shared-expert MLP that feeds its down projection SwiGLU fused with the FP8
+    quantization matches SwiGLU then quantization bit for bit, eager and in a CUDA graph."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    torch.manual_seed(0)
+    hidden, intermediate = 5120, 2304
+    config = ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128)
+    )
+    mlp = GatedMLP(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=config,
+    ).cuda()
+
+    def block_scaled(out_features, in_features):
+        weight = torch.randn(out_features, in_features) * in_features**-0.5
+        blocks = weight.view(out_features // 128, 128, in_features // 128, 128)
+        scale = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax((1, 3)) / 448)))
+        quantized = (blocks / scale[:, None, :, None]).to(torch.float8_e4m3fn)
+        return {"weight": quantized.view(out_features, in_features), "weight_scale_inv": scale}
+
+    mlp.gate_up_proj.load_weights(
+        [block_scaled(intermediate, hidden), block_scaled(intermediate, hidden)]
+    )
+    mlp.down_proj.load_weights([block_scaled(hidden, intermediate)])
+    for linear in (mlp.gate_up_proj, mlp.down_proj):
+        linear.post_load_weights()
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    assert mlp._can_fuse_swiglu_fp8_quant()
+    assert not mlp.down_proj.prefers_bf16_swiglu_input(mlp.gate_up_proj(x), mlp.swiglu_limit)
+
+    fused = mlp(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mlp(x)
+    graph.replay()
+    monkeypatch.setattr(mlp, "_can_fuse_swiglu_fp8_quant", lambda: False)
+    unfused = mlp(x)
+    torch.testing.assert_close(fused, unfused, rtol=0, atol=0)
+    torch.testing.assert_close(captured, unfused, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="needs SM100/SM103/SM107",
+)
+@pytest.mark.parametrize("rows", [4098, 8192])
+@torch.inference_mode()
+def test_fp8_block_scale_mlp_gate_up_swiglu_epilogue_matches_unfused(rows, monkeypatch):
+    """A shared expert fed pre-quantized FP8 rows that applies SwiGLU and the FP8 quantization in
+    the gate/up GEMM's epilogue matches the GEMM, SwiGLU and quantization kernels bit for bit,
+    eager and in a CUDA graph (odd and even 128-row block counts)."""
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import fp8_gate_up_swiglu_available
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    if not fp8_gate_up_swiglu_available():
+        pytest.skip("DeepGEMM without the SwiGLU epilogue")
+    torch.manual_seed(0)
+    hidden, intermediate = 5120, 2304
+    config = ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128)
+    )
+    mlp = GatedMLP(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=config,
+        swiglu_limit=10.0,
+    ).cuda()
+
+    def block_scaled(out_features, in_features):
+        weight = torch.randn(out_features, in_features) * in_features**-0.5
+        blocks = weight.view(out_features // 128, 128, in_features // 128, 128)
+        scale = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax((1, 3)) / 448)))
+        quantized = (blocks / scale[:, None, :, None]).to(torch.float8_e4m3fn)
+        return {"weight": quantized.view(out_features, in_features), "weight_scale_inv": scale}
+
+    mlp.gate_up_proj.load_weights(
+        [block_scaled(intermediate, hidden), block_scaled(intermediate, hidden)]
+    )
+    mlp.down_proj.load_weights([block_scaled(hidden, intermediate)])
+    for linear in (mlp.gate_up_proj, mlp.down_proj):
+        linear.post_load_weights()
+    # Wide enough that the SwiGLU clamp engages.
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda") * 8
+    x_fp8 = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
+    assert mlp._can_fuse_gate_up_swiglu_fp8(x_fp8)
+
+    fused = mlp(x_fp8)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mlp(x_fp8)
+    graph.replay()
+    monkeypatch.setattr(mlp, "_can_fuse_gate_up_swiglu_fp8", lambda _: False)
+    unfused = mlp(x_fp8)
+    torch.testing.assert_close(fused, unfused, rtol=0, atol=0)
+    torch.testing.assert_close(captured, unfused, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="needs SM107",
+)
+@pytest.mark.parametrize("rows", [8192, 12289])
+@torch.inference_mode()
+def test_fp8_block_scale_mlp_k64_prefill_matches_deep_gemm(rows, monkeypatch):
+    """SM107 K64 shared expert on prefill FP8 rows: the SwiGLU epilogue matches the tile's BF16 GEMM + silu kernel bit
+    for bit, a CUDA graph replays it exactly, the down GEMM on the plain prefill tile gives the same bits, and the
+    output matches the DeepGEMM path up to the K grouping."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        cute_dsl_mxfp8_shared_expert_gemm_rubin,
+    )
+    from tensorrt_llm._torch.kernels.fused_ops.ue8m0_scale_layout import packed_1x128_to_r128c4
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    torch.manual_seed(0)
+    hidden, intermediate, limit = 5120, 2304, 10.0
+    config = ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128)
+    )
+    mlp = GatedMLP(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=config,
+        swiglu_limit=limit,
+        use_k64_prefill_fp8=True,
+    ).cuda()
+
+    def block_scaled(out_features, in_features):
+        weight = torch.randn(out_features, in_features) * in_features**-0.5
+        blocks = weight.view(out_features // 128, 128, in_features // 128, 128)
+        scale = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax((1, 3)) / 448)))
+        quantized = (blocks / scale[:, None, :, None]).to(torch.float8_e4m3fn)
+        return {"weight": quantized.view(out_features, in_features), "weight_scale_inv": scale}
+
+    mlp.gate_up_proj.load_weights(
+        [block_scaled(intermediate, hidden), block_scaled(intermediate, hidden)]
+    )
+    mlp.down_proj.load_weights([block_scaled(hidden, intermediate)])
+    for linear in (mlp.gate_up_proj, mlp.down_proj):
+        linear.post_load_weights()
+    # Wide enough that the SwiGLU clamp engages.
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda") * 8
+    x_fp8 = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
+    assert mlp._can_run_k64_prefill_fp8(x_fp8)
+
+    h2, h2_scale = mlp._k64_gate_up_swiglu_fp8(x_fp8)
+    gate_up = cute_dsl_mxfp8_shared_expert_gemm_rubin(
+        x_fp8[0],
+        mlp.gate_up_proj.weight,
+        packed_1x128_to_r128c4(x_fp8[1], rows, hidden),
+        mlp.gate_up_proj.weight_scale_r128c4,
+    )
+    ref, ref_scale = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
+        gate_up, limit, True
+    )
+    assert torch.equal(h2.view(torch.uint8), ref.view(torch.uint8))
+    assert torch.equal(h2_scale, ref_scale)
+
+    out = mlp(x_fp8)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mlp(x_fp8)
+    graph.replay()
+    torch.testing.assert_close(captured, out, rtol=0, atol=0)
+    # The down GEMM on the plain prefill tile gives the same bits.
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
+
+    prefill_gemm, calls = cute_dsl_custom_ops.cute_dsl_mxfp8_prefill_gemm_rubin, []
+    monkeypatch.setattr(
+        cute_dsl_custom_ops,
+        "cute_dsl_mxfp8_prefill_gemm_rubin",
+        lambda *args: calls.append(args[0].shape[0]) or prefill_gemm(*args),
+    )
+    monkeypatch.setenv("TRTLLM_CUTEDSL_SE_DOWN_PREFILL_TILE", "1")
+    torch.testing.assert_close(mlp(x_fp8), out, rtol=0, atol=0)
+    assert calls == [rows]
+    monkeypatch.delenv("TRTLLM_CUTEDSL_SE_DOWN_PREFILL_TILE")
+    monkeypatch.setattr(mlp, "_can_run_k64_prefill_fp8", lambda _: False)
+    deep_gemm = mlp(x_fp8)
+    assert torch.isfinite(out).all()
+    rel = (out.float() - deep_gemm.float()).norm() / deep_gemm.float().norm()
+    assert rel < 1e-2

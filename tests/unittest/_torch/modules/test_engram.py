@@ -344,6 +344,20 @@ def _check_host_numa(tensor: torch.Tensor) -> None:
     assert properties.location.id == numa_node
 
 
+_E2M1_VALUES = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+
+
+def _table_elements(
+    table: engram_module.ShardedFp8MultiHeadEmbedding,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP32 values and E4M3 bytes of the table's elements; E2M1 pairs are low nibble first."""
+    if not table.mxfp4:
+        return table.weight.float(), table.weight.view(torch.uint8)
+    pairs = table.weight.view(torch.uint8)
+    values = _E2M1_VALUES[torch.stack([pairs & 0xF, pairs >> 4], dim=-1).flatten(1).long()]
+    return values, values.to(torch.float8_e4m3fn).view(torch.uint8)
+
+
 def _sharded_lookup_reference(
     table: engram_module.ShardedFp8MultiHeadEmbedding, indices: torch.Tensor
 ) -> torch.Tensor:
@@ -354,20 +368,36 @@ def _sharded_lookup_reference(
         owned = (index >= table.vocab_start_idx) & (index < table.vocab_end_idx)
         index = torch.where(owned, index - table.vocab_start_idx, 0)
     scale = torch.exp2(table.scale.view(torch.uint8).float() - 127)
-    rows = table.weight.float() * scale.repeat_interleave(table.block_size, dim=1)
+    rows = _table_elements(table)[0] * scale.repeat_interleave(table.block_size, dim=1)
     values = rows[index]
     if not table.shard_heads:
         values = torch.where(owned[..., None], values, 0)
     return values.to(table.dtype)
 
 
+def _packed_lookup_reference(
+    table: engram_module.ShardedFp8MultiHeadEmbedding, indices: torch.Tensor
+) -> torch.Tensor:
+    """Each token's owned heads' E4M3 bytes, then their UE8M0 codes (head shards)."""
+    heads = slice(table.head_start, table.head_start + table.num_local_heads)
+    index = indices[:, heads].cpu() + table.offsets.cpu()
+    codes = table.scale.view(torch.uint8)[index]
+    return torch.cat([_table_elements(table)[1][index].flatten(1), codes.flatten(1)], dim=1)
+
+
 def _host_table(
-    buckets: list[int], tp_size: int, tp_rank: int, device: int = 0, *, check_numa: bool = True
+    buckets: list[int],
+    tp_size: int,
+    tp_rank: int,
+    device: int = 0,
+    *,
+    check_numa: bool = True,
+    mxfp4: bool = False,
 ) -> engram_module.ShardedFp8MultiHeadEmbedding:
     """Build, move and fill a table whose weight and scale shards stay in host memory."""
     with torch.device(f"cuda:{device}"):
         table = engram_module.ShardedFp8MultiHeadEmbedding(
-            buckets, 128, dtype=torch.bfloat16, tp_size=tp_size, tp_rank=tp_rank
+            buckets, 128, dtype=torch.bfloat16, tp_size=tp_size, tp_rank=tp_rank, mxfp4=mxfp4
         )
     pointers = (table.weight.data_ptr(), table.scale.data_ptr())
     table.cuda(device)
@@ -376,10 +406,14 @@ def _host_table(
         _check_host_numa(table.weight)
         _check_host_numa(table.scale)
     rows = sum(buckets)
+    if mxfp4:
+        weight = torch.randint(0, 256, (rows, 64), dtype=torch.uint8)
+    else:
+        weight = torch.randn(rows, 128).to(torch.float8_e4m3fn)
     table.load_weights(
         [
             {
-                "weight": torch.randn(rows, 128).to(torch.float8_e4m3fn),
+                "weight": weight,
                 "scale": torch.randint(120, 135, (rows, 4), dtype=torch.uint8).view(
                     torch.float8_e8m0fnu
                 ),
@@ -395,17 +429,21 @@ def _host_table(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="UVA lookup requires CUDA")
+@pytest.mark.parametrize("mxfp4", [False, True], ids=["fp8", "mxfp4"])
 @pytest.mark.parametrize(
     "num_heads,tp_size,tp_rank",
     [(4, 2, 1), (3, 2, 1)],
     ids=["head_shard-background", "row_shard-background"],
 )
 @torch.no_grad()
-def test_sharded_fp8_lookup_host_tables(num_heads: int, tp_size: int, tp_rank: int) -> None:
-    """Host tables map on the GPU's host NUMA node and look up exactly."""
+def test_sharded_fp8_lookup_host_tables(
+    num_heads: int, tp_size: int, tp_rank: int, mxfp4: bool
+) -> None:
+    """Host tables (E4M3, or MXFP4 E2M1 pairs) map on the GPU's host NUMA node and look up exactly,
+    dequantized and, for head shards, as packed E4M3 rows."""
     torch.manual_seed(7)
     buckets = [16411 + 6 * head for head in range(num_heads)]
-    table = _host_table(buckets, tp_size, tp_rank)
+    table = _host_table(buckets, tp_size, tp_rank, mxfp4=mxfp4)
     assert table.shard_heads == (tp_size > 1 and num_heads % tp_size == 0)
     indices = torch.stack([torch.randint(0, n, (517,)) for n in buckets], dim=1).cuda()
     actual = table(indices, background=True)
@@ -413,6 +451,13 @@ def test_sharded_fp8_lookup_host_tables(num_heads: int, tp_size: int, tp_rank: i
     expected = _sharded_lookup_reference(table, indices)
     assert expected.count_nonzero() > 0
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    if table.shard_heads:
+        packed = table.forward_packed(
+            indices, None, table.empty_packed(indices.shape[0], indices.device)
+        )
+        torch.cuda.synchronize()
+        expected_packed = _packed_lookup_reference(table, indices)
+        assert torch.equal(packed[:, : expected_packed.shape[1]].cpu(), expected_packed)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="UVA lookup requires CUDA")

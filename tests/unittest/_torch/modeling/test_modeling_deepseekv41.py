@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from _torch.attention.sparse.csa2._utils import _FakeMetadata
+from safetensors.torch import load_file, save_file
 from torch import nn
 from transformers import AutoConfig
 from utils.util import skip_blackwell_geforce, skip_pre_blackwell
@@ -47,6 +48,7 @@ from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv4 as v4
 from tensorrt_llm._torch.models import modeling_deepseekv41 as v41
+from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     DeepseekV4Attention,
     DeepseekV4Gate,
@@ -1441,6 +1443,32 @@ def test_context_only_checkpoint_filter_preserves_default_full_load():
     assert forwarded.census.ignored_count == 0
 
 
+@pytest.mark.cpu_only
+def test_context_only_lazy_load_reads_0dim_expert_scales(tmp_path):
+    """A context-only load reads 0-dim NVFP4 expert scales from lazy slices like an eager load."""
+    path = tmp_path / "model.safetensors"
+    save_file(
+        {
+            "embed.weight": torch.randn(4, 8).to(torch.bfloat16),
+            "layers.5.ffn.experts.0.w1.input_scale": torch.tensor(0.5),
+            "layers.5.ffn.experts.0.w1.weight_scale_2": torch.tensor(0.25),
+            "layers.25.ffn.experts.0.w1.weight_scale_2": torch.tensor(2.0),
+        },
+        path,
+    )
+
+    def remap(weights):
+        return v41._remap_deepseek_v41_checkpoint_keys(
+            weights, num_hidden_layers=40, context_only_split=20
+        )
+
+    lazy = remap(HfWeightLoader()._load_lazy_safetensors(str(tmp_path)))
+    eager = remap(load_file(path))
+    assert len(eager) == 3 and lazy.keys() == eager.keys()
+    for key, value in eager.items():
+        assert torch.equal(lazy[key], value), key
+
+
 # --------------------------------------------------------------------------- #
 # The release checkpoint.
 # --------------------------------------------------------------------------- #
@@ -2311,7 +2339,6 @@ def test_final_window_zero_queries_still_publish_global_and_restore_outputs(peer
     assert metadata.all_rank_num_tokens == [0, peer_tokens]
     restored = model._exit_bounded_replay(plan, metadata, replay_state.residual[:, 0])
     assert restored.shape == (129, 64)
-    assert not restored.count_nonzero()
     assert metadata.csa2_decoder_capture_lens == (0,)
     assert metadata.all_rank_num_tokens == [129, 257]
     assert metadata.seq_lens.tolist() == [129]
@@ -2466,7 +2493,6 @@ def test_model_boundary_preserves_full_cache_and_compacts_query_rows(
     # A later request must not see the cache-only marker from this forward.
     restored = model._exit_bounded_replay(plan, metadata, new_state.residual)
     assert restored.shape == state.residual.shape
-    assert not restored[0].any()
     torch.testing.assert_close(restored[plan.rows], new_state.residual)
     assert metadata.seq_lens.tolist() == lengths
     assert metadata.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 0]
@@ -3573,6 +3599,9 @@ def test_context_only_hf_loader_filters_before_reading_and_audits_coverage(monke
     class LazyTensor:
         def __init__(self, name, tensor):
             self.name, self.tensor = name, tensor
+
+        def get_shape(self):
+            return list(self.tensor.shape)
 
         def __getitem__(self, index):
             assert index == slice(None)

@@ -635,12 +635,11 @@ def dense_or_native_mxfp8_gemm(
         from tensorrt_llm._torch.modules.linear import _mxfp8_prefill_gemm_sm107
 
         projected = _mxfp8_prefill_gemm_sm107(
+            linear,
             activation,
             scales,
             linear.weight,
             linear.weight_scale,
-            linear._mxfp8_alpha,
-            linear.dtype,
             out=out if usable_out else None,
         )
         if projected is not None:

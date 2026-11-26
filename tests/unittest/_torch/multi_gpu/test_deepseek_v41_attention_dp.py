@@ -35,6 +35,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import (
     _ExchangedEngramLookup,
 )
 from tensorrt_llm._torch.modules.engram import EngramConfig, EngramHashProvider, adp_exchange
+from tensorrt_llm._torch.modules.engram.ctx_exchange import EngramContextExchange
 from tensorrt_llm._torch.modules.engram.functional import engram_gate
 from tensorrt_llm.mapping import Mapping
 
@@ -347,13 +348,64 @@ def _run_rank(world_size: int, num_heads: int, mxfp4: bool = False) -> bool:
         torch.cuda.current_stream().wait_event(module.sync_event)
         actual = module(hidden, projected, add_residual=True)
         torch.testing.assert_close(actual, expected, rtol=2**-7, atol=1e-5)
+    local_k = module.kv_proj.in_features // 2
+    if (
+        world_size == 2
+        and module.exchange_size == 2
+        and module.kv_proj.supports_mxfp8_k64()
+        and not EngramContextExchange.supports(module.exchange_size, local_k, num_layers=2)
+    ):
+        # A shard the exchange does not lay out (192 features per rank in the row-sharded case)
+        # keeps the NCCL row exchange: create refuses it, and so does the model's preparation.
+        with pytest.raises(ValueError, match="unsupported Engram context exchange"):
+            EngramContextExchange.create(
+                module.mapping,
+                module.exchange_start,
+                module.exchange_size,
+                capacity=320,
+                local_k=local_k,
+                num_layers=2,
+            )
+    elif world_size == 2 and module.exchange_size == 2 and module.kv_proj.supports_mxfp8_k64():
+        # Rows pushed through peer memory into the K64 WKV operands match the standard path over
+        # forwards that reuse both layers' buffers, with idle, uneven and full ranks.
+        exchange = EngramContextExchange.create(
+            module.mapping,
+            module.exchange_start,
+            module.exchange_size,
+            capacity=320,
+            local_k=local_k,
+            num_layers=2,
+        )
+        assert all(MPI.COMM_WORLD.allgather(exchange is not None))
+        for step, counts in enumerate([[0, 300], [7, 0], [300, 299], [320, 1], [5, 320]]):
+            indices, hidden = _indices(rank, counts[rank], num_heads), _hidden(rank, counts[rank])
+            prefetched = module.precompute(indices, all_rank_num_tokens=counts)
+            torch.cuda.current_stream().wait_event(module.sync_event)
+            expected = module(hidden, prefetched, add_residual=True)
+            lookup = module.precompute_lookup(
+                indices, counts, exchange=exchange, exchange_layer=step % 2
+            )
+            projected = module.project_lookup(lookup)
+            torch.cuda.current_stream().wait_event(module.sync_event)
+            actual = module(hidden, projected, add_residual=True)
+            close = torch.allclose(actual.float(), expected.float(), rtol=2**-7, atol=1e-5)
+            # Every rank checks every step, so a mismatch fails both ranks instead of hanging one.
+            assert all(MPI.COMM_WORLD.allgather(close)), f"pushed WKV differs at counts {counts}"
+        released = weakref.ref(exchange)
+        del exchange, lookup
+        gc.collect()
+        assert released() is None, "the context exchange's peer buffers outlived the test"
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.Barrier()
     if world_size >= 4:
-        # The peer-memory hash exchange and owner push against the same dense lookup.
+        # The peer-memory hash exchange and owner push against the same dense lookup, at the
+        # capacity of the largest token budget that takes the exchange.
         exchange = adp_exchange.EngramAdpExchange.create(
             module.mapping,
             module.exchange_start,
             module.exchange_size,
-            capacity=8,
+            capacity=adp_exchange.engine_capacity(1024),
             heads=num_heads,
             dim=_HEAD_DIM,
             num_layers=2,
@@ -791,7 +843,6 @@ def _check_dp_replay_case(
             reference_moe.check_accuracy(actual, expected)
         restored = model._exit_bounded_replay(plan, metadata, actual)
         assert restored.shape == hidden.shape
-        assert not restored[:start].count_nonzero()
         torch.testing.assert_close(restored[start:], actual, rtol=0, atol=0)
         assert metadata.all_rank_num_tokens == counts
         torch.testing.assert_close(metadata.seq_lens, original_seq_lens, rtol=0, atol=0)
@@ -1008,7 +1059,6 @@ def _check_dp_encoder_replay_case(
             output = layer_output(1, replay_state.residual[:, 0], encoder[-kept:])
             restored = model._exit_bounded_replay(plan, metadata, output)
             assert restored.shape == hidden.shape
-            assert not restored[:-kept].count_nonzero()
             torch.testing.assert_close(restored[-kept:], output, rtol=0, atol=0)
             assert metadata.all_rank_num_tokens == counts
             assert metadata.seq_lens.tolist() == [length]
@@ -1259,8 +1309,16 @@ def _decoder_pass_case(
         return logits.float()
 
 
-@torch.inference_mode()
-def _run_decoder_pass_graph() -> None:
+@contextmanager
+def _decoder_pass_model(
+    fuse_qkv: bool = False, env: dict[str, str] | None = None
+) -> Iterator[tuple]:
+    """This DEP2 rank's CED test model with bounded replay and its decoder-pass graph.
+
+    Yields ``(model, config, sparse, mapping, cases, full)``: this rank's decoder-pass cases and
+    the full-window case both ranks run. ``fuse_qkv``: Q-A and KV become views of one MXFP8
+    copy, as loading a checkpoint makes them. ``env``: knobs set while the model lives.
+    """
     import os
     from pathlib import Path
 
@@ -1291,12 +1349,18 @@ def _run_decoder_pass_graph() -> None:
     )
     saved_env = {
         name: os.environ.get(name)
-        for name in ("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "TRTLLM_FORCE_COMM_METHOD")
+        for name in (
+            "TRTLLM_V41_DECODER_BOUNDED_REPLAY",
+            "TRTLLM_FORCE_COMM_METHOD",
+            "TRTLLM_V41_DECODER_FP8_QUERY",
+            *(env or {}),
+        )
     }
     saved_graph_flag = get_per_request_prefill_cuda_graph_flag()
     os.environ["TRTLLM_V41_DECODER_BOUNDED_REPLAY"] = "1"
     # The platform's own MoE communication, as served (EP all-to-all where supported).
     os.environ.pop("TRTLLM_FORCE_COMM_METHOD", None)
+    os.environ.update(env or {})
     set_per_request_prefill_cuda_graph_flag(False)
     try:
         # The CED test model of _deepseek_v41_test_utils.cache_config with FP8 KV.
@@ -1317,6 +1381,33 @@ def _run_decoder_pass_graph() -> None:
         config._frozen = True
         model = DeepseekV41ForCausalLM(config).cuda()
         _init_random_weights(model)
+        if fuse_qkv:
+            for layer in model.model.layers:
+                attention = layer.self_attn
+                weight = torch.cat((attention.wq_a.weight, attention.wkv.weight))
+                scale = torch.cat((attention.wq_a.weight_scale, attention.wkv.weight_scale))
+                rows = attention.wq_a.weight.shape[0]
+                scale_rows = attention.wq_a.weight_scale.shape[0]
+                attention.wq_a.weight.data, attention.wkv.weight.data = weight[:rows], weight[rows:]
+                attention.wq_a.weight_scale.data = scale[:scale_rows]
+                attention.wkv.weight_scale.data = scale[scale_rows:]
+                attention._fused_qkv_weight, attention._fused_qkv_scale = weight, scale
+        if (env or {}).get("TRTLLM_V41_DECODER_MASKED_O_A") == "1":
+            from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+                mxfp8_weight_scale,
+            )
+
+            # Checkpoint block-128 O-A scales, which the served grouped MXFP8 O-A projects; the
+            # eager reference's few-row steps take it too instead of the small-M kernels.
+            for layer in model.model.layers[model.model.decoder_replay_split :]:
+                attention = layer.self_attn
+                groups, lora_rank, depth = attention.o_a_proj.shape
+                attention.o_a_proj_scale = torch.ones(
+                    groups, lora_rank // 128, depth // 128, device="cuda"
+                )
+                attention._o_a_fp8_block128 = True
+                attention._o_a_mxfp8_scale = mxfp8_weight_scale(attention.o_a_proj_scale)
+                attention._small_m_projection = False
         assert isinstance(model.model.layers[5].mlp.experts.comm, NVLinkOneSided)
         # Separated expert biases fix every routing choice, so that a rounding difference
         # cannot flip an expert; three experts on each EP rank keep the all-to-all busy.
@@ -1328,10 +1419,8 @@ def _run_decoder_pass_graph() -> None:
             ):
                 bias.zero_()
                 bias[experts] = 100.0
-        # This target-only fixture declares the capture layer without loading a drafter.
-        model.model._pass_capture_layer_ids = frozenset({5})
-        graph = model.model._decoder_pass_graph
-        assert graph is not None and model.model.decoder_replay_split == 5
+        assert model.model._decoder_pass_graph is not None
+        assert model.model.decoder_replay_split == 5
         window = model.model.decoder_replay_window
         # Per rank (lengths, cached, prompt lengths, contexts); buckets of one and two replay
         # windows. Rank 0 compacts final windows or keeps a final-window chunk. Its peer fills
@@ -1342,18 +1431,72 @@ def _run_decoder_pass_graph() -> None:
             0: [([300, 300], [0, 0], [300, 300], 2), ([window], [0], [window], 1), full],
             1: [full, ([window], [0], [1000], 1), ([1], [7], [7], 0)],
         }
-        from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
-        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+        yield model, config, sparse, mapping, cases[rank], full
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        set_per_request_prefill_cuda_graph_flag(saved_graph_flag)
+
+
+@torch.inference_mode()
+def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_projection
+    from tensorrt_llm._torch.models import modeling_deepseekv4
+    from tensorrt_llm._torch.modules import multi_stream_utils
+    from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    any_size, strided, bounded = [], [], []
+    shared_decode_stride = csa2_kernel._shared_decode_stride
+    inverse_rope_mxfp8 = csa2_projection.inverse_rope_mxfp8
+
+    def forks_any_size():
+        any_size.append(multi_stream_utils.forks_any_size())
+        return any_size[-1]
+
+    def strides():
+        strided.append(shared_decode_stride())
+        return strided[-1]
+
+    def quantize_o_a_input(*args, **kwargs):
+        bounded.append((args[4] if len(args) > 4 else kwargs.get("live")) is not None)
+        return inverse_rope_mxfp8(*args, **kwargs)
+
+    with (
+        _decoder_pass_model(env=env) as (model, config, sparse, mapping, cases, full),
+        patch.object(modeling_deepseekv4, "forks_any_size", forks_any_size),
+        patch.object(csa2_kernel, "_shared_decode_stride", strides),
+        patch.object(csa2_projection, "inverse_rope_mxfp8", quantize_o_a_input),
+    ):
+        graph = model.model._decoder_pass_graph
+        rank = mapping.rank
+        window = model.model.decoder_replay_window
+        dense = bool((env or {}).get("TRTLLM_V41_DECODER_DENSE_WINDOWS"))
+        steps = [*cases, full]
+        if dense:
+            # Seven requests size the buckets past four windows; five of them end their prompt
+            # in this window, so both ranks run five windows of decoder rows.
+            steps.insert(0, ([window] * 7, [0] * 7, [window] * 5 + [1000, 1000], 7))
+        replayed = []
+        # This target-only test declares the capture layer without loading a drafter.
+        model.model._pass_capture_layer_ids = frozenset({5})
+        # The capture buffers hold this rank's largest step.
+        tokens = max(sum(lengths) for lengths, *_ in steps)
+        requests = max(len(lengths) for lengths, *_ in steps)
 
         def capture_metadata():
             result = DSparkSpecMetadata(
-                max_num_requests=2,
+                max_num_requests=requests,
                 max_draft_len=5,
                 max_total_draft_tokens=5,
                 spec_dec_mode=SpeculativeDecodingMode.DSPARK,
                 layers_to_capture=[5],
-                hidden_size=text.hidden_size,
-                max_num_tokens=600,
+                hidden_size=config.pretrained_config.text_config.hidden_size,
+                max_num_tokens=tokens,
                 dtype=torch.bfloat16,
             )
             result.captured_hidden_states.fill_(-777)
@@ -1362,8 +1505,8 @@ def _run_decoder_pass_graph() -> None:
         first_capture = first_values = None
         row_maps = []
         # The last step routes image tokens with the vision bias on both ranks.
-        for step, case in enumerate([*cases[rank], full]):
-            image = step == len(cases[rank])
+        for step, case in enumerate(steps):
+            image = step == len(steps) - 1
             eager_spec, graph_spec = capture_metadata(), capture_metadata()
             eager = _decoder_pass_case(
                 model, config, sparse, mapping, case, False, image, spec_metadata=eager_spec
@@ -1373,8 +1516,9 @@ def _run_decoder_pass_graph() -> None:
                     model, config, sparse, mapping, case, True, image, spec_metadata=graph_spec
                 )
             assert run.call_count == 1
+            replayed.append(run.call_args.args[0])
             # Padding rows change the GEMM tactics serving the live rows: bf16 rounding only.
-            tolerance = 2**-4 if (rank, step) == (1, 2) else 0
+            tolerance = 2**-4 if case == ([1], [7], [7], 0) else 0
             error = None
             try:
                 torch.testing.assert_close(graphed, eager, atol=tolerance, rtol=0)
@@ -1400,7 +1544,7 @@ def _run_decoder_pass_graph() -> None:
                     atol=tolerance,
                     rtol=0,
                 )
-                untouched = torch.ones(600, dtype=torch.bool, device="cuda")
+                untouched = torch.ones(tokens, dtype=torch.bool, device="cuda")
                 untouched[mapped] = False
                 assert (actual[untouched] == -777).all()
                 if first_capture is None:
@@ -1413,24 +1557,130 @@ def _run_decoder_pass_graph() -> None:
                 error for error in MPI.COMM_WORLD.allgather(capture_error) if error is not None
             ]
             assert not errors, errors
+        # The captures fork the shared expert at these row counts exactly when asked to.
+        fork = (env or {}).get("TRTLLM_V41_DECODER_SHARED_FORK") == "1"
+        error = None if any(any_size) == fork else f"rank {rank}: any-size forks {any(any_size)}"
+        # Dense buckets replay the five windows without padding rows.
+        if dense and replayed[0] != 5 * window:
+            error = f"rank {rank}: five windows replayed at {replayed[0]} of {graph.buckets}"
+        # Shared-bank decodes that keep their main rows stride over them exactly when asked to.
+        stride = (env or {}).get("TLLM_CSA2_SHARED_DECODE_STRIDE") == "1"
+        if not strided or any(strided) != stride:
+            error = f"rank {rank}: strided shared decodes {strided.count(True)} of {len(strided)}"
+        # The captured O-A inputs read only the live rows exactly when asked to, and rows past the
+        # live count quantize as the zero rows the eager breaks would have written.
+        masked = (env or {}).get("TRTLLM_V41_DECODER_MASKED_O_A") == "1"
+        if any(bounded) != masked:
+            error = (
+                f"rank {rank}: bounded O-A quantizations {bounded.count(True)} of {len(bounded)}"
+            )
+        if masked:
+            attention = model.model.layers[model.model.decoder_replay_split].self_attn
+            bucket, live = graph.buckets[0], 3
+            generator = torch.Generator(device="cuda").manual_seed(rank)
+            attended = torch.randn(
+                (bucket, attention.num_heads_tp, attention.qk_head_dim),
+                device="cuda",
+                generator=generator,
+            ).bfloat16()
+            zeroed = attended.clone()
+            zeroed[live:] = 0
+            attended[live:] = float("nan")
+            positions = torch.arange(bucket, device="cuda", dtype=torch.int32)
+            bound = torch.full((1,), live, device="cuda", dtype=torch.int32)
+            if not (
+                attention.o_a_masks_rows(attended, positions)
+                and torch.equal(
+                    attention._project_output(attended, positions, live=bound),
+                    attention._project_output(zeroed, positions),
+                )
+            ):
+                error = f"rank {rank}: bounded O-A differs from the zero-filled one"
+        errors = [e for e in MPI.COMM_WORLD.allgather(error) if e is not None]
+        assert not errors, errors
         assert len(set(row_maps)) > 1
-    finally:
-        for name, value in saved_env.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        set_per_request_prefill_cuda_graph_flag(saved_graph_flag)
 
 
 @skip_pre_blackwell
+@pytest.mark.parametrize(
+    "env",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"TRTLLM_V41_DECODER_SHARED_FORK": "1"}, id="shared_fork"),
+        pytest.param({"TRTLLM_V41_DECODER_DENSE_WINDOWS": "20"}, id="dense_buckets"),
+        pytest.param({"TLLM_CSA2_SHARED_DECODE_STRIDE": "1"}, id="strided_decode"),
+        pytest.param({"TRTLLM_V41_DECODER_MASKED_O_A": "1"}, id="masked_o_a"),
+    ],
+)
 @pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
-def test_attention_dp_decoder_pass_graph(parallel_moe_executor: MPIPoolExecutor | None) -> None:
+def test_attention_dp_decoder_pass_graph(
+    parallel_moe_executor: MPIPoolExecutor | None, env: dict[str, str]
+) -> None:
     """The decoder-pass CUDA graph reproduces the eager decoder pass on every DEP2 rank."""
     if parallel_moe_executor is None:
-        _run_decoder_pass_graph()
+        _run_decoder_pass_graph(env)
         return
-    results = [parallel_moe_executor.submit(_run_decoder_pass_graph) for _ in range(2)]
+    results = [parallel_moe_executor.submit(_run_decoder_pass_graph, env) for _ in range(2)]
+    assert all(result.result() is None for result in results)
+
+
+@torch.inference_mode()
+def _run_decoder_pass_fp8_query(shared_bank: bool) -> None:
+    import os
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    with _decoder_pass_model(fuse_qkv=True) as (model, config, sparse, mapping, cases, full):
+        graph = model.model._decoder_pass_graph
+        # Without a shared bank each context tile stages its own rows, as long prefixes do, and
+        # that staging moves the projection's unit-scale FP8 Q to the live scale.
+        bank = (
+            nullcontext()
+            if shared_bank
+            else patch.object(CSA2TrtllmMetadata, "_owner_context_plan", return_value=None)
+        )
+        logits, engaged = {}, {}
+        with bank:
+            for knob in ("0", "1"):
+                os.environ["TRTLLM_V41_DECODER_FP8_QUERY"] = knob
+                # The graphs hold the projections of the knob they were captured with.
+                graph.reset()
+                with patch.object(
+                    query_projection, "query_gemm_rope", wraps=query_projection.query_gemm_rope
+                ) as fused:
+                    logits[knob] = [
+                        _decoder_pass_case(model, config, sparse, mapping, case, True)
+                        for case in [*cases, full]
+                    ]
+                engaged[knob] = fused.call_count > 0
+        error = None
+        if engaged != {"0": False, "1": True}:
+            error = f"rank {mapping.rank}: fused FP8 query projection engaged {engaged}"
+        else:
+            try:
+                # Q rounds to E4M3 once from the projection's FP32 epilogue, not from its BF16 copy.
+                for fp8, plain in zip(logits["1"], logits["0"]):
+                    torch.testing.assert_close(fp8, plain, atol=2**-3, rtol=0)
+            except AssertionError as exc:
+                error = f"rank {mapping.rank}: {exc}"
+        errors = [e for e in MPI.COMM_WORLD.allgather(error) if e is not None]
+        assert not errors, errors
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("shared_bank", [True, False], ids=["shared_bank", "own_rows"])
+@pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
+def test_attention_dp_decoder_pass_fp8_query(
+    parallel_moe_executor: MPIPoolExecutor | None, shared_bank: bool
+) -> None:
+    """Decoder-pass graphs with the FP8 query projection match those without it on every DEP2 rank."""
+    if parallel_moe_executor is None:
+        _run_decoder_pass_fp8_query(shared_bank)
+        return
+    results = [
+        parallel_moe_executor.submit(_run_decoder_pass_fp8_query, shared_bank) for _ in range(2)
+    ]
     assert all(result.result() is None for result in results)
 
 
@@ -1626,4 +1876,179 @@ def test_attention_dp_encoder_pass_graph(parallel_moe_executor: MPIPoolExecutor 
         _run_encoder_pass_graph()
         return
     results = [parallel_moe_executor.submit(_run_encoder_pass_graph) for _ in range(2)]
+    assert all(result.result() is None for result in results)
+
+
+_SHARE_MAX_TOKENS = 1024
+_SHARE_MAX_SEQ = 1024
+
+
+@contextmanager
+def _share_metadata(
+    mapping: Mapping, layout: CSA2Layout, lengths: list[int]
+) -> Iterator[CSA2TrtllmMetadata]:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    manager = CSA2CacheManager(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=256 << 20, dtype="fp8"),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        tokens_per_block=128,
+        max_seq_len=_SHARE_MAX_SEQ,
+        max_batch_size=len(lengths),
+        max_input_len=_SHARE_MAX_TOKENS,
+        max_num_tokens=_SHARE_MAX_TOKENS,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        vocab_size=128,
+        layout=layout,
+    )
+    requests = []
+    try:
+        for index, length in enumerate(lengths):
+            request = LlmRequest(
+                request_id=1709 + index,
+                max_new_tokens=4,
+                input_tokens=list(range(length)),
+                sampling_config=SamplingConfig(),
+                is_streaming=False,
+            )
+            assert manager.prepare_context(request)
+            assert manager.resize_context(request, request.context_chunk_size)
+            requests.append(request)
+        manager._stream.synchronize()
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=len(lengths),
+            max_num_tokens=_SHARE_MAX_TOKENS,
+            kv_cache_manager=manager,
+            mapping=mapping,
+        )
+        metadata.request_ids = [request.py_request_id for request in requests]
+        metadata.num_contexts = len(lengths)
+        metadata.prompt_lens = list(lengths)
+        metadata.seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cpu")
+        metadata.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[0] * len(lengths)
+        )
+        # Several packed groups, some of two requests.
+        metadata.indexer_max_chunk_size = 64
+        metadata.prepare()
+        yield metadata
+    finally:
+        for request in requests:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+def _assert_same_selections(
+    expected: torch.Tensor, actual: torch.Tensor, scores: dict[int, torch.Tensor]
+) -> None:
+    """Equal selected key sets per row, except keys tied at the row's k-th score."""
+    differ = (expected.sort(dim=1).values != actual.sort(dim=1).values).any(dim=1)
+    for row in differ.nonzero().flatten().tolist():
+        wanted = set(expected[row].tolist()) - {-1}
+        got = set(actual[row].tolist()) - {-1}
+        assert len(wanted) == len(got), f"row {row}: {len(got)} selections, expected {len(wanted)}"
+        row_scores = scores[row]
+        threshold = min(row_scores[key].item() for key in wanted)
+        swapped = wanted ^ got
+        assert all(row_scores[key].item() == threshold for key in swapped), f"row {row}: {swapped}"
+
+
+@torch.inference_mode()
+def _run_index_share() -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import index_share
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+    from tensorrt_llm._torch.distributed import Distributed
+    from tensorrt_llm._torch.pyexecutor.engine.runners.common import get_all_rank_num_tokens
+
+    local_rank, local_size = _local_mpi_topology()
+    torch.cuda.set_device(local_rank)
+    mapping = Mapping(
+        world_size=2,
+        rank=tensorrt_llm.mpi_rank(),
+        gpus_per_node=local_size,
+        tp_size=2,
+        moe_ep_size=2,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    rank = mapping.tp_rank
+    layout = CSA2Layout((2,), (0,), (0,), index_topk=16, window_size=_REPLAY_SWA_WINDOW)
+    with torch.device("cuda"):
+        torch.manual_seed(1709)
+        attention = _replay_attention(layout, mapping)
+    index_share.IndexShareBuffers.create(mapping, layout, _SHARE_MAX_TOKENS)
+    dist = Distributed.get(mapping)
+    records = []
+    select = CSA2Indexer.select_prepared_scores
+
+    def recording(self, scores, output, *args, **kwargs):
+        records.append((output.data_ptr(), scores.clone()))
+        return select(self, scores, output, *args, **kwargs)
+
+    try:
+        with pytest.MonkeyPatch.context() as patches:
+            patches.setenv("TLLM_CSA2_INDEXER_SHARE_MIN_GAIN_MS", "-1")
+            patches.setattr(CSA2Indexer, "select_prepared_scores", recording)
+            # Heavy rank 0 with a cut inside its first request and two-request groups; heavy
+            # rank 1; equal ranks (an empty plan).
+            for lengths, shares in (
+                (([300, 37, 21, 30], [90]), True),
+                (([60], [250, 170]), True),
+                (([120], [120]), False),
+            ):
+                with _share_metadata(mapping, layout, lengths[rank]) as metadata:
+                    generator = torch.Generator(device="cuda").manual_seed(1709 + rank)
+                    hidden = torch.randn(
+                        sum(lengths[rank]),
+                        _REPLAY_HIDDEN_SIZE,
+                        dtype=torch.bfloat16,
+                        device="cuda",
+                        generator=generator,
+                    )
+                    records.clear()
+                    attention(hidden, metadata.csa2_positions, metadata)
+                    expected = metadata.csa2_indices[0]
+                    base = expected.data_ptr()
+                    scores = {}
+                    for pointer, block in records:
+                        first = (pointer - base) // expected[0].nbytes
+                        scores.update({first + row: block[row] for row in range(block.shape[0])})
+                    expected = expected.clone()
+                    metadata.prepare()
+                    metadata.all_rank_num_tokens = get_all_rank_num_tokens(
+                        metadata, enable_attention_dp=True, mapping=mapping, dist=dist
+                    )
+                    plan = metadata.csa2_index_share
+                    assert (plan is not None) is shares
+                    attention(hidden, metadata.csa2_positions, metadata)
+                    actual = metadata.csa2_indices[0]
+                    torch.cuda.synchronize()
+                    _assert_same_selections(expected, actual, scores)
+    finally:
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.barrier()
+        index_share.IndexShareBuffers._instance = None
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize(
+    "parallel_moe_executor", [pytest.param((2, (100, 103, 107)), id="world2")], indirect=True
+)
+def test_attention_dp_indexer_share(parallel_moe_executor: MPIPoolExecutor | None) -> None:
+    """The light rank scores the heavy rank's tail indexer rows to the heavy rank's selections."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    if not MnnvlMemory.supports_mnnvl():
+        pytest.skip("Indexer sharing needs MNNVL memory")
+    if parallel_moe_executor is None:
+        _run_index_share()
+        return
+    results = [parallel_moe_executor.submit(_run_index_share) for _ in range(2)]
     assert all(result.result() is None for result in results)

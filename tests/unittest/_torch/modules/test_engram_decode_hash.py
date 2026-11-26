@@ -11,7 +11,7 @@ from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.modules.engram import EngramConfig, EngramHashProvider
 from tensorrt_llm._torch.modules.engram import engram as engram_module
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
@@ -529,7 +529,7 @@ def test_engram_decode_aliases_refresh_all_dummy_capture(providers, monkeypatch)
     torch.testing.assert_close(candidate._history, reference._history, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
+@pytest.mark.skipif(not is_sm_100f(), reason="Fused refresh on the SM100 family")
 @pytest.mark.parametrize(
     "tokens_per_request,real_requests,padding",
     [(4, 9, 7), (4, 300, 20)],
@@ -617,6 +617,9 @@ def test_engram_decode_padded_batches_take_the_fused_path(
             atol=0,
             rtol=0,
         )
-    # The fused refresh runs up to its row limit, the one-launch scatter beyond it.
-    fused = refresh if num_tokens <= engram_module.DECODE_REFRESH_MAX_ROWS else scatter
-    assert fused.call_count >= 4, (refresh.call_count, scatter.call_count)
+    # The fused refresh up to its row limit, the one-launch scatter beyond it; seeds scatter too.
+    if num_tokens <= engram_module.DECODE_REFRESH_MAX_ROWS:
+        launches = refresh.call_count
+    else:
+        launches = sum(call.args[0].numel() == num_tokens for call in scatter.call_args_list)
+    assert launches >= 4, (refresh.call_count, scatter.call_count)

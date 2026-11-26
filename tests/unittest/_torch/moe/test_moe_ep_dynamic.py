@@ -36,7 +36,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, 
 from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_one
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import AuxStreamType
-from tensorrt_llm._utils import is_blackwell_datacenter, mpi_rank, mpi_world_size
+from tensorrt_llm._utils import is_sm_100f, mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
@@ -215,12 +215,14 @@ def _run_dynamic_ep() -> None:
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_blackwell_datacenter(),
-    reason="dynamic expert parallelism runs on SM100/SM103",
+    not torch.cuda.is_available() or not is_sm_100f(),
+    reason="dynamic expert parallelism runs on SM100/SM103/SM107",
 )
 @pytest.mark.threadleak(enabled=False)
 @pytest.mark.parametrize(
-    "parallel_moe_executor", [pytest.param(4, id="tp4-moetp2-ep2")], indirect=True
+    "parallel_moe_executor",
+    [pytest.param((4, (100, 103, 107)), id="tp4-moetp2-ep2")],
+    indirect=True,
 )
 def test_moe_ep_dynamic_matches_static_split(parallel_moe_executor: MPIPoolExecutor | None) -> None:
     if parallel_moe_executor is None:

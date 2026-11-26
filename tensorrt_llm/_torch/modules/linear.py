@@ -241,6 +241,20 @@ def _fp8_block_scale_small_m_tuned(input: torch.Tensor, weight: torch.Tensor,
     return hit
 
 
+def _set_weight_scale_r128c4(module: Linear,
+                             weight_scale: torch.Tensor) -> None:
+    """Hold the K32 R128c4 UE8M0 copy of the weight's scales for the SM107 CuTe DSL prefill GEMMs (``module.
+    keep_k64_prefill_scales``), refreshed in place on reload: captured CUDA graphs keep reading the first buffer."""
+    current = getattr(module, "weight_scale_r128c4", None)
+    if (current is not None and current.shape == weight_scale.shape
+            and current.device == weight_scale.device):
+        current.copy_(weight_scale)
+    else:
+        module.register_buffer("weight_scale_r128c4",
+                               weight_scale,
+                               persistent=False)
+
+
 def _uses_fp8_small_m_gemm(module: Linear) -> bool:
     """Whether the model opted ``module`` into the small-M kernel race (``use_fp8_small_m_gemm``
     set before the weight transforms)."""
@@ -269,21 +283,36 @@ _MXFP8_PREFILL_MIN_ROWS_SM107 = 1024
 
 
 def _mxfp8_prefill_gemm_sm107(
-        module: Linear, act: torch.Tensor, act_scale: torch.Tensor,
+        module: Linear,
+        act: torch.Tensor,
+        act_scale: torch.Tensor,
         weight: torch.Tensor,
-        weight_scale: torch.Tensor) -> Optional[torch.Tensor]:
-    """``act @ weight.T`` of a prefill-sized MXFP8 GEMM on SM107's CuTe DSL GEMM when the model
-    opted ``module`` in (``use_sm107_mxfp8_prefill_gemm``), else None."""
+        weight_scale: torch.Tensor,
+        out: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
+    """``act @ weight.T`` of a prefill-sized MXFP8 GEMM on SM107's CuTe DSL GEMM or the opt-in cuBLASLt
+    route (into a contiguous ``out`` when given) when the model opted ``module`` in
+    (``use_sm107_mxfp8_prefill_gemm``), else None."""
     if (not getattr(module, "use_sm107_mxfp8_prefill_gemm", False)
             or not IS_CUTLASS_DSL_RUBIN_AVAILABLE or get_sm_version() != 107
             or is_torch_compiling()
             or act.shape[0] < _MXFP8_PREFILL_MIN_ROWS_SM107
             or module.dtype != torch.bfloat16):
         return None
+    from .mxfp8_cublaslt import maybe_cublaslt_mxfp8_gemm
+    output = maybe_cublaslt_mxfp8_gemm(act,
+                                       act_scale,
+                                       weight,
+                                       weight_scale,
+                                       module.dtype,
+                                       out=out,
+                                       tag="prefill")
+    if output is not None:
+        return output
     from ..custom_ops.cute_dsl_custom_ops import \
         cute_dsl_mxfp8_prefill_gemm_rubin
     return cute_dsl_mxfp8_prefill_gemm_rubin(act, weight, act_scale,
-                                             weight_scale, module._mxfp8_alpha)
+                                             weight_scale, module._mxfp8_alpha,
+                                             out)
 
 
 def _uses_marlin_nvfp4_backend(module) -> bool:
@@ -1598,6 +1627,19 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             if uses_cute_dsl_rubin:
                 output = torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
                     activation, weight, activation_scale, weight_scale)
+            elif (activation_scale.dtype == torch.uint8
+                  and weight is module.weight
+                  and getattr(module, "weight_scale_r128c4", None) is not None):
+                # R128c4 rows of the prefill shared expert's SwiGLU GEMM.
+                from ..custom_ops.cute_dsl_custom_ops import \
+                    cute_dsl_mxfp8_shared_expert_gemm_rubin
+                output = cute_dsl_mxfp8_shared_expert_gemm_rubin(
+                    activation, weight, activation_scale,
+                    module.weight_scale_r128c4)
+                if output is None:
+                    raise RuntimeError(
+                        "The shared expert's MXFP8 prefill tile does not fit "
+                        f"{tuple(activation.shape)} x {tuple(weight.shape)}")
             elif (activation_scale.dtype == torch.int32 and is_sm_100f()
                   and not module.disable_deep_gemm):
                 output = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
@@ -1857,6 +1899,12 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
                 # The small-M kernel reads the power-of-two 128x128 scales as FP32.
                 _set_weight_scale_block128(module, weight_scale)
+            if (use_deep_gemm_layout
+                    and getattr(module, "keep_k64_prefill_scales", False)):
+                _set_weight_scale_r128c4(
+                    module,
+                    transform_k128_scales_to_cutedsl_mxfp8_layout(
+                        weight_scale, mn=weight.shape[0], k=weight.shape[1]))
 
             if use_indexer_q_cutedsl_layout:
                 # Native SM100 MXF8 MMA consumes one scale per 32 K values.

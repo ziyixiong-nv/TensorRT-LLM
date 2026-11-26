@@ -20,6 +20,7 @@ from _deepseek_v41_test_utils import (
 from _deepseek_v41_test_utils import cache_config as shared_cache_config
 from _deepseek_v41_test_utils import model_and_config as global_model_and_config
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 
@@ -285,6 +286,90 @@ def test_full_context_outputs_preserve_full_prefill(model_and_config, monkeypatc
                 start = end
             outputs.append(torch.cat(result))
         torch.testing.assert_close(outputs[1], outputs[0], atol=0.02, rtol=0.02)
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("scratch", [False, True])
+def test_decoder_boundary_keeps_context_page_tables(model_and_config, monkeypatch, scratch):
+    """The decoder replay boundary reuses its forward's page tables: logits match converting them again."""
+    model, config, sparse, dtype = model_and_config
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
+    with (
+        torch.inference_mode(),
+        cache_case(config, sparse, dtype, [513, 257], [0, 0], 2, scratch=scratch) as case,
+        canonical_routing(),
+    ):
+        metadata, ids, _, buffers = case
+        manager = metadata.kv_cache_manager
+        enable_ced(model)
+        initial = [buffer.clone() for buffer in buffers]
+        reqs = [request(0, 513), request(1, 257)]
+        convert = manager.compute_batch_page_tables
+        outputs, reuses = [], []
+        for keep in (False, True):
+            for buffer, saved in zip(buffers, initial):
+                buffer.copy_(saved)
+
+            def compute(*args, **kwargs):
+                if not keep:
+                    manager._context_conversion_inputs = None
+                return convert(*args, **kwargs)
+
+            manager.take_page_table_stats()
+            with patch.object(manager, "compute_batch_page_tables", side_effect=compute):
+                logits = run(
+                    model, metadata, reqs, ids, [0, 0], [513, 257], 2, return_context_logits=True
+                )
+                outputs.append(logits.clone())
+            reuses.append(manager.take_page_table_stats()[0])
+        assert reuses[0] == 0 and reuses[1] >= 1
+        torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
+
+
+@skip_pre_blackwell
+def test_owner_switch_rebanks_context_tile(model_and_config):
+    """A KV-owner switch gives the eager context tile a new bank: logits match a new tile per owner."""
+    model, config, sparse, dtype = model_and_config
+    replace_bank = CSA2TrtllmMetadata._replace_shared_bank
+    with (
+        torch.inference_mode(),
+        cache_case(config, sparse, dtype, [513, 257], [0, 0], 2) as case,
+        canonical_routing(),
+    ):
+        metadata, ids, _, buffers = case
+        initial = [buffer.clone() for buffer in buffers]
+        reqs = [request(0, 513), request(1, 257)]
+        outputs, rebanks = [], []
+        for keep in (False, True):
+            for buffer, saved in zip(buffers, initial):
+                buffer.copy_(saved)
+            banks = []
+
+            def rebank(tile, rows):
+                banks.append(rows)
+                replace_bank(tile, rows)
+
+            with ExitStack() as stack:
+                if not keep:
+                    stack.enter_context(
+                        patch.object(CSA2TrtllmMetadata, "_rebankable", return_value=False)
+                    )
+                stack.enter_context(
+                    patch.object(
+                        CSA2TrtllmMetadata,
+                        "_replace_shared_bank",
+                        autospec=True,
+                        side_effect=rebank,
+                    )
+                )
+                logits = run(
+                    model, metadata, reqs, ids, [0, 0], [513, 257], 2, return_context_logits=True
+                )
+                outputs.append(logits.clone())
+            rebanks.append(len(banks))
+        # Layers 2-4 and 5-7 stage KV owners 2 and 5 in one context forward.
+        assert rebanks[0] == 0 and rebanks[1] >= 1
+        torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
 
 
 @skip_pre_blackwell
