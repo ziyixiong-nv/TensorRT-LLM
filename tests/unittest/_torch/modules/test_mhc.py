@@ -491,7 +491,9 @@ def test_mhc_pre_mapping_dg_splitk_matches_reference(
         layer_input_ref = (li * inv_rms).bfloat16() * kwargs["norm_weight"]
     torch.testing.assert_close(post_mix.view_as(post_ref), post_ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(comb_mix.view_as(comb_ref), comb_ref, rtol=1e-3, atol=5e-3)
-    torch.testing.assert_close(layer_input, layer_input_ref, rtol=1e-2, atol=1e-2)
+    # The reference rounds once more after normalizing, on top of the TF32 pre-mix difference.
+    tol = 2e-2 if fuse_norm else 1e-2
+    torch.testing.assert_close(layer_input, layer_input_ref, rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("n", [64, 128, 4096, 8192])
