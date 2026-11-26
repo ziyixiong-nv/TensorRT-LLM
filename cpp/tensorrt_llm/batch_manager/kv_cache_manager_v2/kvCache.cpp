@@ -338,7 +338,6 @@ void KvCache::_collectReuseCandidates(
                 {
                     status.complete = false;
                 }
-                mOptionalCandidates[lc].emplace_back(ordinal, page->hold());
             }
             if (status.complete)
             {
