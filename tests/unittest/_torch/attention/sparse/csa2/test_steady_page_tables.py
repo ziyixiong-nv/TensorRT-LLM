@@ -419,6 +419,7 @@ def _run_mixed_adp_preparation(rank: int, rendezvous: str) -> None:
                 enabled=True,
                 shared_static_tensors={},
                 take_agreed_replay_key=lambda _: None,
+                fusible_engram_hook=None,
             )
             preparer.attach_cuda_graph_runners(graph_runner, None)
             metadata = _metadata(manager).create_cuda_graph_metadata(
@@ -916,15 +917,21 @@ def test_full_conversions_order_shared_row_upload_across_streams(monkeypatch):
             patch.object(
                 cache_manager, "copy_host_to_device", wraps=cache_manager.copy_host_to_device
             ) as upload,
+            patch.object(
+                manager._batch_rows_upload, "copy_to", wraps=manager._batch_rows_upload.copy_to
+            ) as pinned_upload,
         ):
             operations.attach_mock(wait_event, "wait_event")
             operations.attach_mock(upload, "upload")
+            operations.attach_mock(pinned_upload, "pinned_upload")
             manager.compute_batch_page_tables([2, 1], 0)
+        # The row cache (the default) uploads the batch rows from its pinned buffer.
         handoff = [
-            name
+            "upload" if name == "pinned_upload" else name
             for name, args, _ in operations.mock_calls
             if (name == "wait_event" and args == (second, first_read_done))
             or (name == "upload" and args[1] == "batch_rows")
+            or name == "pinned_upload"
         ]
         torch.cuda.current_stream().wait_stream(first)
         torch.cuda.current_stream().wait_stream(second)

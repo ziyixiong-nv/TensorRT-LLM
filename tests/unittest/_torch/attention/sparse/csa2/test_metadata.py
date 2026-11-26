@@ -455,7 +455,9 @@ def test_chain_rewind_preserves_compressor_and_swa(start, accepted_drafts):
         unpack_rows,
     )
     from tensorrt_llm._torch.metadata import KVCacheParams
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import kept_generation_capacity
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        _kept_generation_capacity,
+    )
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.bindings import DataType, SamplingConfig
@@ -533,7 +535,7 @@ def test_chain_rewind_preserves_compressor_and_swa(start, accepted_drafts):
         manager.update_resources(scheduled, metadata, 2)
         accepted_end = start + 1 + accepted_drafts
         if manager._keep_growth_block:
-            assert cache.capacity == kept_generation_capacity(
+            assert cache.capacity == _kept_generation_capacity(
                 start + 5, 4 - accepted_drafts, 5, 128
             )
         else:
