@@ -620,6 +620,8 @@ def run_mp_gate(make_provider, engram, steady_attn=True, use_graph=True, b=37, p
             for request in side.requests:
                 request.max_beam_num_tokens += t - 1
     assert used == len(plan) - 1
+    # With packed arguments, every staging launch read them from the slab.
+    assert all(side.steady.staging_launches[1] == 0 for side in sides if side.steady.packed_args)
     return used
 
 
