@@ -53,6 +53,9 @@ def mirror_windows_from_pages(rings, slots, pools, tables, ends, valid):
     keep = (positions >= end - valid[slots].unsqueeze(1)) & (positions >= 0)
     columns = (positions.clamp(min=0) // page_size).clamp(max=tables.shape[1] - 1)
     pages = torch.where(keep, tables[slots.unsqueeze(1), columns].long(), 0)
+    # Unmapped (BAD_PAGE_INDEX) columns give zero rows, as in the one-launch ring fill.
+    keep &= pages >= 0
+    pages = pages.clamp(min=0)
     rows = positions.clamp(min=0) % page_size
     for stage, pool in enumerate(pools):
         rings[slots, stage] = torch.where(keep.unsqueeze(-1), pool[pages, rows], 0)
