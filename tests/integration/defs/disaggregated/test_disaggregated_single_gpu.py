@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 import os
 import pickle
 import sys
@@ -240,6 +241,16 @@ async def run_worker(kv_cache_config,
                 continue
             if requests == "GET_LAST_CACHED_TOKENS":
                 intercomm.send(last_cached_tokens, dest=0, tag=MPI_RESULT)
+                continue
+            if requests == "GET_PEAK_ACTIVE_REQUESTS":
+                stats = [
+                    s if isinstance(s, dict) else json.loads(s)
+                    for s in llm.get_stats(timeout=2)
+                ]
+                intercomm.send(max(
+                    (s.get("numActiveRequests", 0) for s in stats), default=0),
+                               dest=0,
+                               tag=MPI_RESULT)
                 continue
 
             request_metas = []
@@ -521,6 +532,176 @@ def test_disaggregated_gen_preemption_greedy_parity(generation_overlap):
                          True,
                          "What is the capital of Germany?",
                          gen_preemption=True)
+
+
+@skip_pre_hopper
+@pytest.mark.parametrize("generation_overlap", [False, True])
+def test_disaggregated_inflight_kv_loads_greedy_parity(generation_overlap):
+    """Generation requests sent together wait outside a decode batch of one and decode as when sent one at a time."""
+    model = model_path("Qwen3-0.6B")
+    prompts = [
+        "What is the capital of Germany?",
+        "What is the capital of France?",
+        "Name three primary colors.",
+        "How many legs does a spider have?",
+    ]
+    worker_pytorch_configs = [
+        dict(disable_overlap_scheduler=True,
+             max_batch_size=len(prompts),
+             max_num_tokens=256,
+             max_seq_len=64),
+        dict(disable_overlap_scheduler=not generation_overlap,
+             max_batch_size=1,
+             max_num_tokens=64,
+             max_seq_len=64,
+             enable_iter_perf_stats=True,
+             scheduler_config=SchedulerConfig(
+                 max_num_inflight_kv_loads=len(prompts) - 1)),
+    ]
+    worker_args = [
+        (KvCacheConfig(max_tokens=512, enable_block_reuse=False),
+         CacheTransceiverConfig(backend="DEFAULT"), pytorch_config, model, rank)
+        for rank, pytorch_config in enumerate(worker_pytorch_configs)
+    ]
+    port_name = mpi_publish_name()
+
+    with MPIPoolExecutor(max_workers=2,
+                         env={
+                             **single_host_ucx_env(), "UCX_MM_ERROR_HANDLING":
+                             "y"
+                         }) as executor:
+        futures = [
+            executor.submit(worker_entry_point, *worker_arg)
+            for worker_arg in worker_args
+        ]
+        intercomm = None
+        try:
+            intercomm = mpi_initialize_intercomm(port_name)
+            for _ in range(2):
+                intercomm.recv(tag=MPI_READY)
+            sampling_params = SamplingParams(max_tokens=16,
+                                             ignore_eos=True,
+                                             top_k=1)
+
+            def generation_requests():
+                # One context request at a time, so every prefill runs alone.
+                requests = []
+                for prompt in prompts:
+                    context = send_requests_to_worker(
+                        [(prompt, sampling_params,
+                          DisaggregatedParams(request_type="context_only"))], 0,
+                        intercomm)[0]
+                    disagg_params = context[0].disaggregated_params
+                    disagg_params.request_type = "generation_only"
+                    requests.append((prompt, sampling_params, disagg_params))
+                return requests
+
+            references = [
+                send_requests_to_worker([request], 1, intercomm)[0][0]
+                for request in generation_requests()
+            ]
+            # Drop the iteration stats of the one-at-a-time pass.
+            intercomm.send("GET_PEAK_ACTIVE_REQUESTS", dest=1, tag=MPI_REQUEST)
+            intercomm.recv(source=1, tag=MPI_RESULT)
+            # All generation requests arrive together at a worker that decodes one at a time.
+            outputs = send_requests_to_worker(generation_requests(), 1,
+                                              intercomm)
+            for output, reference in zip(outputs, references):
+                assert output[0].token_ids == reference.token_ids
+            # With the overlap scheduler a finishing request stays active one more step.
+            intercomm.send("GET_PEAK_ACTIVE_REQUESTS", dest=1, tag=MPI_REQUEST)
+            assert intercomm.recv(source=1,
+                                  tag=MPI_RESULT) > 1 + int(generation_overlap)
+        finally:
+            mpi_send_termination_request(intercomm)
+            for future in futures:
+                future.result()
+
+
+@skip_pre_hopper
+@pytest.mark.parametrize("knobs", [{}, {
+    "TLLM_STABLE_GEN_ROWS": "1"
+}, {
+    "TLLM_STABLE_GEN_ROWS": "1",
+    "TLLM_ADP_ADMIT_EVERY": "4",
+    "TLLM_ADP_ADMIT_HOLD_POP": "1"
+}],
+                         ids=["default", "sticky_rows", "cadence"])
+def test_disaggregated_adp_join_scheduling_greedy_parity(knobs):
+    """Generation requests sent together to an attention-DP worker decode as when sent one at a time.
+
+    By default, with sticky generation rows, and with joins and KV admissions on every fourth pass.
+    """
+    model = model_path("Qwen3-0.6B")
+    prompts = [
+        "What is the capital of Germany?",
+        "What is the capital of France?",
+        "Name three primary colors.",
+        "How many legs does a spider have?",
+        "Which planet is closest to the Sun?",
+        "What is the boiling point of water?",
+    ]
+    # Different lengths, so requests leave and join the batch of two on different steps.
+    max_tokens = [12, 20, 8, 16, 10, 14]
+    worker_pytorch_configs = [
+        dict(disable_overlap_scheduler=True,
+             max_batch_size=len(prompts),
+             max_num_tokens=256,
+             max_seq_len=64),
+        dict(disable_overlap_scheduler=False,
+             max_batch_size=2,
+             max_num_tokens=64,
+             max_seq_len=64,
+             enable_attention_dp=True),
+    ]
+    worker_args = [
+        (KvCacheConfig(max_tokens=512, enable_block_reuse=False),
+         CacheTransceiverConfig(backend="DEFAULT"), pytorch_config, model, rank)
+        for rank, pytorch_config in enumerate(worker_pytorch_configs)
+    ]
+    env = {**single_host_ucx_env(), "UCX_MM_ERROR_HANDLING": "y", **knobs}
+    port_name = mpi_publish_name()
+
+    with MPIPoolExecutor(max_workers=2, env=env) as executor:
+        futures = [
+            executor.submit(worker_entry_point, *worker_arg)
+            for worker_arg in worker_args
+        ]
+        intercomm = None
+        try:
+            intercomm = mpi_initialize_intercomm(port_name)
+            for _ in range(2):
+                intercomm.recv(tag=MPI_READY)
+
+            def generation_requests():
+                requests = []
+                for prompt, tokens in zip(prompts, max_tokens):
+                    sampling_params = SamplingParams(max_tokens=tokens,
+                                                     ignore_eos=True,
+                                                     top_k=1)
+                    context = send_requests_to_worker(
+                        [(prompt, sampling_params,
+                          DisaggregatedParams(request_type="context_only"))], 0,
+                        intercomm)[0]
+                    disagg_params = context[0].disaggregated_params
+                    disagg_params.request_type = "generation_only"
+                    requests.append((prompt, sampling_params, disagg_params))
+                return requests
+
+            references = [
+                send_requests_to_worker([request], 1, intercomm)[0][0]
+                for request in generation_requests()
+            ]
+            outputs = send_requests_to_worker(generation_requests(), 1,
+                                              intercomm)
+            for output, reference, tokens in zip(outputs, references,
+                                                 max_tokens):
+                assert len(reference.token_ids) == tokens
+                assert output[0].token_ids == reference.token_ids
+        finally:
+            mpi_send_termination_request(intercomm)
+            for future in futures:
+                future.result()
 
 
 @skip_no_hopper

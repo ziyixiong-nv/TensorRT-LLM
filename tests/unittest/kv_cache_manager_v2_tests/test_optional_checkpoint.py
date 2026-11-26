@@ -754,3 +754,105 @@ def test_sink_required_only_needs_window_and_sinks(on_buffer, window):
         kv.KVCacheManagerConfig(
             tokens_per_block=4, cache_tiers=[kv.GpuCacheTierConfig(quota=4 << 20)], layers=[layer]
         )
+
+
+def test_cold_private_batch_holds_live_caches():
+    """Host PRIVATE slots shrink to the live caches' pages, host REQUIRED gains the freed bytes.
+
+    Suspended caches whose PRIVATE pages fell to the host resume with their data either way.
+    """
+    import os
+    import sys
+
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, test_dir)
+    try:
+        from fake_engine import FakeEngine, Step
+    finally:
+        sys.path.remove(test_dir)
+
+    reusable = kv.AttentionLayerConfig(
+        layer_id=0,
+        buffers=[kv.BufferConfig(role="key", size=8192), kv.BufferConfig(role="value", size=8192)],
+    )
+    private = kv.AttentionLayerConfig(
+        layer_id=1,
+        buffers=[
+            kv.BufferConfig(role="key", size=32768),
+            kv.BufferConfig(role="value", size=32768),
+        ],
+        sliding_window_size=8,
+        reuse_policy=kv.ReusePolicy.PRIVATE,
+    )
+    num_live = 40
+    prompts = [[1000 * i + t for t in range(64)] for i in range(num_live)]
+    # Every live cache at its widest window: 3 PRIVATE pages each.
+    live = kv.BatchDesc([kv.KVCacheDesc(capacity=61, history_length=60)] * num_live)
+
+    def run(cold_private_batch):
+        # GPU: 384 REQUIRED and 32 PRIVATE slots, so the 80 window pages of the suspended caches reach the host.
+        tiers = [kv.GpuCacheTierConfig(quota=8 << 20), kv.HostCacheTierConfig(quota=256 << 20)]
+        config = kv.KVCacheManagerConfig(
+            tokens_per_block=4,
+            cache_tiers=tiers,
+            layers=[reusable, private],
+            initial_pool_ratio=[0.75, 0.25],
+            cold_private_batch=cold_private_batch,
+        )
+        manager = kv.KVCacheManager(config)
+        engine = FakeEngine(config)
+        # PRIVATE pages are never reused, so the read-back checks the reusable layer only.
+        reader_engine = FakeEngine(
+            kv.KVCacheManagerConfig(tokens_per_block=4, cache_tiers=tiers, layers=[reusable])
+        )
+        slots = {}
+        for level in (0, 1):
+            stats = manager.get_storage_statistics(kv.CacheLevel(level))
+            groups = manager.get_life_cycle_pool_group_indices(kv.CacheLevel(level))
+            for layer in (reusable, private):
+                group = stats[groups[manager.get_layer_group_id(layer.layer_id)]]
+                slots[level, layer.layer_id] = (group.total, sum(group.slot_sizes))
+        stream = torch.cuda.Stream()
+        caches = []
+        reused = []
+        try:
+            for tokens in prompts:
+                cache = manager.create_kv_cache(input_tokens=[])
+                caches.append(cache)
+                assert cache.resume(stream.cuda_stream)
+                assert cache.resize(len(tokens))
+                engine.execute([Step(cache, tokens, [])], stream.cuda_stream)
+                assert cache.resize(len(tokens), len(tokens))
+                cache.suspend()
+            for cache, tokens in zip(caches, prompts):
+                assert cache.resume(stream.cuda_stream)
+                engine.execute([Step(cache, [], tokens)], stream.cuda_stream)
+                cache.commit(tokens, is_end=True)
+                cache.close()
+            for tokens in prompts:
+                cache = manager.create_kv_cache(input_tokens=tokens)
+                caches.append(cache)
+                hit = cache.num_committed_tokens
+                reused.append(hit)
+                assert cache.resume(stream.cuda_stream)
+                assert cache.resize(len(tokens))
+                reader_engine.execute([Step(cache, tokens[hit:], tokens[:hit])], stream.cuda_stream)
+                cache.close()
+            stream.synchronize()
+        finally:
+            for cache in reversed(caches):
+                cache.close()
+            manager.shutdown()
+        return slots, reused
+
+    plain_slots, plain_reused = run(None)
+    live_slots, live_reused = run(live)
+    for layer in (0, 1):
+        assert live_slots[0, layer] == plain_slots[0, layer]
+    assert live_slots[1, 1][0] == 3 * num_live < plain_slots[1, 1][0]
+    freed = (plain_slots[1, 1][0] - live_slots[1, 1][0]) * live_slots[1, 1][1]
+    gained = (live_slots[1, 0][0] - plain_slots[1, 0][0]) * live_slots[1, 0][1]
+    # The freed bytes all go to the REQUIRED group, up to one 2 MiB host allocation unit per pool.
+    assert gained > 0 and abs(gained - freed) <= 2 * (2 << 20)
+    assert min(plain_reused) > 0
+    assert live_reused == plain_reused

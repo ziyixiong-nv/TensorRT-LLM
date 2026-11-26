@@ -39,6 +39,7 @@ def make_request(
     tokens = [i % vocab for i in range(length)]
     return SimpleNamespace(
         request_id=0,
+        py_request_id=0,
         prepopulated_prompt_len=0,
         context_chunk_size=length,
         context_current_position=0,
@@ -366,6 +367,7 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         _metadata=SimpleNamespace(setup_attention=lambda *args: metadata, attn_metadata=metadata),
         _moe_load_balancer=None,
         _stage_in_graph_sampling=None,
+        _draft_generation_preparer=None,
         _cuda_graph_metadata_prepare_scope=lambda *args, **kwargs: nullcontext(),
         _start_beam_histories=lambda batch: None,
         _maybe_bypass_torch_compile=bypass,

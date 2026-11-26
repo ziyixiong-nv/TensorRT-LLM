@@ -425,6 +425,46 @@ class TestIpcBasics:
         """A LINGER chosen by the caller is not replaced by the close default."""
         assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
 
+    def test_parse_gate_does_not_cap_a_backlog(self):
+        """A receiver behind a backlog stops waiting on parse_gate; a lone message still waits."""
+        receiver = ZeroMqQueue(
+            socket_type=zmq.PULL, is_server=True, is_async=False, name="test_gated_receiver"
+        )
+        sender = ZeroMqQueue(
+            address=receiver.address,
+            socket_type=zmq.PUSH,
+            is_server=False,
+            is_async=False,
+            name="test_backlog_sender",
+        )
+        gate_waits = []
+
+        def closed_window() -> None:
+            # Like PyExecutor.wait_for_intake_window when no GPU wait opens in time.
+            gate_waits.append(None)
+            time.sleep(0.02)
+
+        receiver.parse_gate = closed_window
+        try:
+            num_messages = 100
+            for i in range(num_messages):
+                sender.put(i)
+            assert receiver.poll(timeout=5)
+            time.sleep(0.5)  # every message is queued at the receiver
+            start_time = time.monotonic()
+            assert [receiver.get() for _ in range(num_messages)] == list(range(num_messages))
+            # Waiting on the gate for every message would take 2 s.
+            assert time.monotonic() - start_time < 1.0
+            assert len(gate_waits) < 10
+
+            gate_waits.clear()
+            sender.put("lone")
+            assert receiver.get() == "lone"
+            assert len(gate_waits) == 1
+        finally:
+            sender.close()
+            receiver.close()
+
 
 class TestIpcAsyncBasics:
     """Test asynchronous IPC operations."""

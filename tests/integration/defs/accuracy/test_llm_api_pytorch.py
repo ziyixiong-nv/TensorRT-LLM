@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -38,12 +39,13 @@ from tensorrt_llm._torch.model_config import MoeLoadBalancerConfig
 
 # isort: off
 from tensorrt_llm.llmapi import (
-    AttentionDpConfig, AutoTunerNvMMHConfig, BlockReuseConfig, CudaGraphConfig,
-    DFlashDecodingConfig, DSparkDecodingConfig, Eagle3DecodingConfig,
-    KvCacheConfig, MambaStateConfig, MiniMaxM3SparseAttentionConfig, MoeConfig,
-    MTPDecodingConfig, PrefillCudaGraphBackend, QSASparseAttentionConfig,
-    SamplingParams, SchedulerConfig, SkipSoftmaxAttentionConfig,
-    SAEnhancerConfig, TorchCompileConfig)
+    AttentionDpConfig, AutoTunerNvMMHConfig, BlockReuseConfig,
+    CacheTransceiverConfig, CudaGraphConfig, DFlashDecodingConfig,
+    DSparkDecodingConfig, Eagle3DecodingConfig, KvCacheConfig, MambaStateConfig,
+    MiniMaxM3SparseAttentionConfig, MoeConfig, MTPDecodingConfig,
+    PrefillCudaGraphBackend, QSASparseAttentionConfig, SamplingParams,
+    SchedulerConfig, SkipSoftmaxAttentionConfig, SAEnhancerConfig,
+    TorchCompileConfig)
 # isort: on
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -2211,6 +2213,11 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                      id="nvfp4-dp8",
                      marks=pytest.mark.skip_less_mpi_world_size(8)),
         pytest.param(4,
+                     False,
+                     "-1017-NVFP4",
+                     id="nvfp4-1017-tp4",
+                     marks=pytest.mark.skip_less_mpi_world_size(4)),
+        pytest.param(4,
                      True,
                      "-1017-NVFP4",
                      id="nvfp4-1017-dp4",
@@ -2984,6 +2991,95 @@ class TestDeepSeekV41FlashDSpark(LlmapiAccuracyTestHarness):
         assert score > 91.0, (
             f"GSM8K flexible exact match {score:.4f}% must exceed 91%; "
             f"bounded_replay={bounded_replay}, results={tmp_path}")
+
+    @pytest.mark.skip_less_mpi_world_size(4)
+    def test_packed_adp_sync_delivers_every_token(self) -> None:
+        """Packed attention-DP exchanges deliver every request's tokens as per-vote collectives do.
+
+        All off; TLLM_ADP_PACKED_SYNC + TLLM_ADP_PACKED_RESPONSES; both plus
+        TLLM_ADP_OVERLAP_RESPONSES.
+        """
+        model_path = self.MODEL_PATH + "-1017-NVFP4"
+        prompts = [
+            "What is the capital of Germany?",
+            "Name three primary colors and explain how they mix.",
+            "A train leaves at 9:00 and travels 120 km at 80 km/h. When "
+            "does it arrive?",
+            "Write a short poem about the sea.",
+            "List the planets of the solar system in order from the Sun, "
+            "with one fact about each of them.",
+            "How many legs does a spider have?",
+            "Explain why the sky is blue to a ten-year-old.",
+            "What is 17 times 23?",
+        ]
+        # Distinct lengths: a dropped, duplicated or misrouted response changes
+        # one. The first four decode long, so the last four arrive mid-batch.
+        max_tokens = [600, 500, 400, 300, 24, 96, 48, 72]
+        sampling_params = [
+            SamplingParams(max_tokens=tokens, temperature=0, ignore_eos=True)
+            for tokens in max_tokens
+        ]
+        knobs = ("TLLM_ADP_PACKED_SYNC", "TLLM_ADP_PACKED_RESPONSES",
+                 "TLLM_ADP_OVERLAP_RESPONSES")
+        # How many leading knobs each arm turns on. Every arm sets all of them
+        # and the plain arm runs last, so they end off for later tests.
+        arms = {"overlapped": 3, "packed": 2, "plain": 0}
+        results = {}
+        for arm, num_on in arms.items():
+            env = {
+                "TRTLLM_V41_ENCODER_REPLAY": "0",
+                "TRTLLM_V41_DECODER_BOUNDED_REPLAY": "0",
+                "TLLM_KV_CACHE_MANAGER_V2_BACKEND": "cpp",
+                **{
+                    knob: str(int(i < num_on))
+                    for i, knob in enumerate(knobs)
+                },
+            }
+            with LLM(model_path,
+                     env_overrides=env,
+                     tensor_parallel_size=4,
+                     moe_expert_parallel_size=4,
+                     gpus_per_node=4,
+                     enable_attention_dp=True,
+                     enable_lm_head_tp_in_adp=True,
+                     custom_tokenizer="deepseek_v41",
+                     trust_remote_code=True,
+                     max_seq_len=4096,
+                     max_num_tokens=4096,
+                     max_batch_size=len(prompts),
+                     disable_overlap_scheduler=False,
+                     enable_iter_perf_stats=True,
+                     iter_perf_stats_interval=4,
+                     cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8],
+                                                       enable_padding=True),
+                     kv_cache_config=KvCacheConfig(
+                         dtype="fp8",
+                         enable_block_reuse=False,
+                         tokens_per_block=128,
+                         free_gpu_memory_fraction=0.5),
+                     cache_transceiver_config=CacheTransceiverConfig(
+                         backend="NIXL", transceiver_runtime="PYTHON"),
+                     sparse_attention_config={"algorithm": "csa2"},
+                     speculative_config=DSparkDecodingConfig(
+                         max_draft_len=3,
+                         block_size=3,
+                         speculative_model=model_path)) as llm:
+                first = [
+                    llm.generate_async(prompt, sampling_params=params)
+                    for prompt, params in zip(prompts[:4], sampling_params[:4])
+                ]
+                time.sleep(1)
+                rest = [
+                    llm.generate_async(prompt, sampling_params=params)
+                    for prompt, params in zip(prompts[4:], sampling_params[4:])
+                ]
+                outputs = [request.result() for request in first + rest]
+            results[arm] = [(len(output.outputs[0].token_ids),
+                             output.outputs[0].finish_reason)
+                            for output in outputs]
+        # Text is not compared: two plain instances already diverge in the first tokens.
+        expected = [(tokens, "length") for tokens in max_tokens]
+        assert results == {arm: expected for arm in arms}
 
 
 @pytest.mark.timeout(14400)

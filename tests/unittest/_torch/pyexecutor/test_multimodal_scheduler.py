@@ -886,6 +886,9 @@ def test_forward_multimodal_encoder_step_propagates_system_errors():
 def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tokens=8):
     return make_partial_executor(
         _mm_encoder_item_scheduling_enabled=True,
+        _admit_every=1,
+        _admit_hold_pop=False,
+        _admit_pass=0,
         max_num_active_requests=8,
         scheduler=SimpleNamespace(context_chunk_unit_size=None, prepares_future_items=False),
         model_engine=SimpleNamespace(

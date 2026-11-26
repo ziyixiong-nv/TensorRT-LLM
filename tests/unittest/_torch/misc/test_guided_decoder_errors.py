@@ -134,6 +134,7 @@ def _loop_executor(monkeypatch, decoder, batches, log):
         monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
 
     executor = object.__new__(PyExecutor)
+    executor._gen_row_layout = executor.dense_dwdp_manager = None
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()

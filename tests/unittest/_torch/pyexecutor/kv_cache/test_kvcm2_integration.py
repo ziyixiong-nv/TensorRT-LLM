@@ -8475,6 +8475,7 @@ class TestVetoedContextChunk:
         executor.is_encoder_decoder = False
         executor.enable_attention_dp = False
         executor.enable_batch_waiting = False
+        executor._admit_every, executor._admit_hold_pop, executor._admit_pass = 1, False, 0
         executor._is_kv_manager_v2 = True
         executor.enable_joint_kv_cache_reuse = False
         executor._cap_context_by_total_kv_len = lambda requests: [

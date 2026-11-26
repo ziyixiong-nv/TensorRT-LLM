@@ -150,11 +150,14 @@ def _req(request_id, *, error=False, prompt_len=4):
 class _Coordinator:
     """Stand-in for the coordinator surface the packed exchange uses."""
 
+    has_local_retiring_gen_receives = False
+
     def __init__(self, pending_ctx_failures=(), pending_timed_out=()):
         self._pending_ctx = set(pending_ctx_failures)
         self._timed_out = list(pending_timed_out)
         self.failed_synced = []
         self.handle_errors_synced = Mock()
+        self.set_fleet_retiring_gen_receives = Mock()
         self._ex = None
 
     def bind(self, ex):
@@ -285,8 +288,8 @@ def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():
         # States are stale after the error handler; the fetch gathers again.
         assert ex._prefetched_rank_states is None
     width = len(RankState(rank=0).serialize())
-    assert group.payloads[0][0][width:] == [0, 0, 0]
-    assert group.payloads[1][0][width:] == [1, 0, 0]
+    assert group.payloads[0][0][width:] == [0, 0, 0, 0, 0, 0]
+    assert group.payloads[1][0][width:] == [1, 0, 0, 0, 0, 0]
 
 
 def test_loop_head_timeout_vote_fails_drained_buffer_on_every_rank():
@@ -343,6 +346,7 @@ def test_post_schedule_exchange_stashes_can_queue_and_padding_hint():
             batches[rank].batch_size,
             int(batches[rank].can_run_cuda_graph),
             batches[rank].batch_size,
+            -1,
         ]
         assert executors[rank]._packed_can_queue is None
         assert runners[rank]._adp_graph_batch_hint is None

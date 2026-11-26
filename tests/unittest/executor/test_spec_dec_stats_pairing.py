@@ -24,6 +24,8 @@ consumes it exactly once per verified step. These tests pin that pairing
 (GPU-free logic; no engine needed).
 """
 
+import random
+from collections import Counter
 from types import SimpleNamespace
 
 import torch
@@ -62,12 +64,16 @@ def _fake_request(*, verified, accepted, draft_buffer_len):
         py_total_accepted_draft_tokens=0,
         py_per_pos_drafted=[0] * MAX_SPEC_DECODE_POSITIONS,
         py_per_pos_accepted=[0] * MAX_SPEC_DECODE_POSITIONS,
+        py_spec_dec_steps=Counter(),
     )
 
 
 def _accumulate(requests, max_draft_len=0):
-    executor = SimpleNamespace(max_draft_len=max_draft_len)
+    """One step's accumulation, then the fold a response emission runs."""
+    executor = SimpleNamespace(max_draft_len=max_draft_len, stream_interval=40)
     PyExecutor._accumulate_spec_dec_stats(executor, SimpleNamespace(requests=requests))
+    for request in requests:
+        PyExecutor._fold_spec_dec_stats(executor, request)
 
 
 class TestAccumulator:
@@ -141,6 +147,40 @@ class TestAccumulator:
         assert request.py_per_pos_accepted is accepted
         assert len(request.py_per_pos_drafted) == MAX_SPEC_DECODE_POSITIONS
         assert len(request.py_per_pos_accepted) == MAX_SPEC_DECODE_POSITIONS
+
+    def test_folded_counts_match_per_step_counters(self):
+        # Counting (drafted, accepted) pairs and folding them only when a
+        # response reads the counters must give the per-step update's values,
+        # including tree clamping and growth past the initial capacity.
+        rng = random.Random(0)
+        max_draft_len = 3
+        folded = [_fake_request(verified=0, accepted=0, draft_buffer_len=0) for _ in range(8)]
+        per_step = [_fake_request(verified=0, accepted=0, draft_buffer_len=0) for _ in range(8)]
+        executor = SimpleNamespace(max_draft_len=max_draft_len, stream_interval=40)
+        names = (
+            "py_per_pos_drafted",
+            "py_per_pos_accepted",
+            "py_total_draft_tokens",
+            "py_total_accepted_draft_tokens",
+        )
+        for _ in range(200):
+            for a, b in zip(folded, per_step):
+                verified = rng.choice((0, 1, 2, 3, 3, 3, MAX_SPEC_DECODE_POSITIONS + 2))
+                accepted = rng.randint(0, min(verified, max_draft_len))
+                a.py_num_draft_tokens_verified = b.py_num_draft_tokens_verified = verified
+                a.py_num_accepted_draft_tokens = b.py_num_accepted_draft_tokens = accepted
+            PyExecutor._accumulate_spec_dec_stats(executor, SimpleNamespace(requests=folded))
+            PyExecutor._accumulate_spec_dec_stats_per_step(
+                executor, SimpleNamespace(requests=per_step)
+            )
+            for a, b in zip(folded, per_step):
+                if rng.random() < 0.1:
+                    PyExecutor._fold_spec_dec_stats(executor, a)
+                    assert [getattr(a, n) for n in names] == [getattr(b, n) for n in names]
+        for a, b in zip(folded, per_step):
+            PyExecutor._fold_spec_dec_stats(executor, a)
+            assert not a.py_spec_dec_steps
+            assert [getattr(a, n) for n in names] == [getattr(b, n) for n in names]
 
 
 def _make_llm_request(request_id, seq_slot):

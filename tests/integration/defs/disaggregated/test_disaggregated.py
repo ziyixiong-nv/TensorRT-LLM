@@ -34,7 +34,8 @@ import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import (parse_gsm8k_output, resolve_llm_model_path,
-                         wait_for_reported_addr, wait_for_server)
+                         single_host_ucx_env, wait_for_reported_addr,
+                         wait_for_server)
 from defs.conftest import (get_sm_version, llm_models_root, skip_arm,
                            skip_no_hopper, skip_no_sm100f, skip_pre_blackwell,
                            skip_pre_hopper)
@@ -3430,6 +3431,130 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
             assert outputs[0] == outputs[1], (case.name, outputs)
     evaluate_gsm8k_server(server_url, model_dir, tokenizer, tmp_path / "gsm8k")
     return seen_ids
+
+
+def _deepseek_v41_recall_prompts(tokenizer,
+                                 count: int) -> list[tuple[str, str]]:
+    """Chat-formatted recall prompts of different lengths, all longer than a remote tail."""
+    filler = (
+        "The archivist checks paper condition, documents provenance, and stores records in "
+        "labelled boxes. Researchers consult a finding aid before requesting material.\n"
+    )
+    prompts = []
+    for index in range(count):
+        ledger, number = index + 3, str(31007 + 7919 * index)
+        message = (
+            f"Ledger {ledger} was filed under archive reference number {number}. Keep that "
+            "number in mind; you will be asked for it at the end of this text.\n\n"
+            + filler * (4 + 9 * index) +
+            f"\nQuestion: according to the text above, what is the archive reference number "
+            f"for Ledger {ledger}? Reply with the digits only.\nAnswer:")
+        prompt = tokenizer.apply_chat_template([{
+            "role": "user",
+            "content": message
+        }],
+                                               tokenize=False,
+                                               enable_thinking=False,
+                                               add_generation_prompt=True)
+        prompts.append((prompt, number))
+    return prompts
+
+
+@pytest.mark.timeout(3600)
+@skip_pre_blackwell
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+def test_disaggregated_deepseek_v41_remote_tail_decode_rows(
+        llm_venv, model_path, tmp_path) -> None:
+    """Remote tails replayed as DSpark verify rows in decode graphs keep the exact greedy answers."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from defs.deepseek_v41_serving import (baseline_env, build_smoke_cases,
+                                           model_kwargs)
+
+    from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+    model_dir = resolve_llm_model_path(model_path)
+    tokenizer = DeepseekV41Tokenizer.from_pretrained(model_dir,
+                                                     trust_remote_code=True,
+                                                     local_files_only=True)
+    transceiver = {"backend": "NIXL", "transceiver_runtime": "PYTHON"}
+    config = {
+        "model": model_dir,
+        "hostname": "localhost",
+        "backend": "pytorch",
+        "bounded_replay_on_generation": True,
+        "context_servers": model_kwargs(2) | {
+            "num_instances": 1,
+            "cuda_graph_config": None,
+            "disable_overlap_scheduler": True,
+        },
+        # A 4-row verify chunk (max_draft_len 3) tiles the 140-token remote tail.
+        "generation_servers": model_kwargs(2, attention_dp=True) | {
+            "num_instances": 1,
+            "speculative_config": {
+                "decoding_type": "DSpark",
+                "max_draft_len": 3,
+                "block_size": 3,
+            },
+        },
+    }
+    moe_backend = os.environ.get("TRTLLM_V41_TEST_MOE_BACKEND")
+    for role in ("context_servers", "generation_servers"):
+        config[role].update(bounded_replay_on_generation=True,
+                            cache_transceiver_config=transceiver)
+        config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
+        if moe_backend:
+            config[role]["moe_config"] = {"backend": moe_backend}
+    config_path = tmp_path / "disagg.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    env = baseline_env(llm_venv._new_env) | single_host_ucx_env() | {
+        "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
+    }
+    _, ctx_workers, gen_workers, server, port, _ = setup_disagg_cluster(
+        str(config_path),
+        model_name=model_dir,
+        env=env,
+        cwd=str(tmp_path),
+        server_start_timeout=5400,
+        save_log=True)
+    server_url = f"http://localhost:{port}"
+    try:
+        for case in build_smoke_cases(tokenizer):
+            outputs = [
+                _deepseek_v41_completion(server_url, model_dir, case.prompt,
+                                         streaming)[0]
+                for streaming in (False, True)
+            ]
+            assert [text.strip() for text in outputs
+                    ] == [case.expected] * 2, (case.name, outputs)
+        # Concurrent tails share decode steps with each other's verify and decode rows.
+        recall = _deepseek_v41_recall_prompts(tokenizer, 6)
+        with ThreadPoolExecutor(len(recall)) as pool:
+            texts = list(
+                pool.map(
+                    lambda prompt: _deepseek_v41_completion(
+                        server_url, model_dir, prompt, False)[0],
+                    [prompt for prompt, _ in recall]))
+        assert [text.strip()
+                for text in texts] == [number for _, number in recall], texts
+        for workers, marker in (
+            (ctx_workers,
+             "context-only weight loading: omitted decoder layers"),
+            (gen_workers, "Remote tails run as 4-row decode verify chunks"),
+        ):
+            for worker in workers:
+                with open(worker.log_path) as log:
+                    assert marker in log.read(), worker.log_path
+        assert not build_worker_diag(ctx_workers + gen_workers, server)
+    except Exception:
+        print_first_fatal_log_context(
+            [*ctx_workers, *gen_workers, server],
+            patterns=_FATAL_LOG_PATTERNS +
+            ("Assertion `", "Assertion failed:", "CUDA error:"))
+        raise
+    finally:
+        terminate(*ctx_workers, *gen_workers, server)
 
 
 # The configs these Blackwell cases load pin moe_config.tactic trtllm_gen, whose

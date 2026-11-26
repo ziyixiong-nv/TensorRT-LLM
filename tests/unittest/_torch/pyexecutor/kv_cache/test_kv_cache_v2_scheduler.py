@@ -3067,6 +3067,7 @@ class TestPEFT:
         engine.enable_attention_dp = False
         engine.enable_batch_waiting = False
         engine.inflight_req_ids = set()
+        engine._admit_every, engine._admit_hold_pop, engine._admit_pass = 1, False, 0
         held = make_ctx_request(0, 100, is_first_context_chunk=False, lora_task_id=retained_adapter)
         other_adapter = make_ctx_request(1, 100, lora_task_id=1)
         no_adapter = make_ctx_request(2, 100)
