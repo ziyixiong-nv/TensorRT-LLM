@@ -446,6 +446,8 @@ class TopkReduce:
         local_rank: Optional[Int32] = None,
         extra_term: Optional[cute.Tensor] = None,  # (>= token, hidden) bf16, added to every reduced row
         use_pdl: cutlass.Constexpr[bool] = False,  # static reduce only
+        # Polled reduce only: extra_term is self-validating like the combine plane, live in rows below this.
+        extra_term_rows: Optional[Int32] = None,
     ):
         """Launch the reduce.
 
@@ -492,8 +494,10 @@ class TopkReduce:
             )
 
         if cutlass.const_expr(extra_term is not None):
-            if cutlass.const_expr(self.ll_encoded or self.internode is not None):
-                raise ValueError("extra_term needs the static or persistent reduce.")
+            if cutlass.const_expr(self.internode is not None or self.ll_encoded != (extra_term_rows is not None)):
+                raise ValueError(
+                    "extra_term needs the static or persistent reduce, or the polled reduce with extra_term_rows."
+                )
             extra_term = cute.make_tensor(
                 extra_term.iterator, cute.make_layout((extra_term.shape[0], self.hidden), stride=extra_term.stride)
             )
@@ -501,9 +505,14 @@ class TopkReduce:
         if cutlass.const_expr(self.ll_encoded):
             if cutlass.const_expr(topk_indices is None):
                 raise ValueError("The polled bf16 reduce needs topk_indices to skip dropped slots.")
-            self._reduce_bf16_ll(combine_quant, topk_score, reduced_output, topk_indices).launch(
-                grid=grid, block=block, stream=stream, use_pdl=True
-            )
+            if cutlass.const_expr(extra_term is not None):
+                self._reduce_bf16_ll(
+                    combine_quant, topk_score, reduced_output, topk_indices, extra_term, extra_term_rows
+                ).launch(grid=grid, block=block, stream=stream, use_pdl=True)
+            else:
+                self._reduce_bf16_ll(combine_quant, topk_score, reduced_output, topk_indices).launch(
+                    grid=grid, block=block, stream=stream, use_pdl=True
+                )
             return
         if cutlass.const_expr(self.internode is not None):
             if cutlass.const_expr(remote_partials is None or message_index is None or topk_indices is None or local_rank is None):
@@ -670,8 +679,13 @@ class TopkReduce:
         topk_score: Optional[cute.Tensor],
         reduced_output: cute.Tensor,
         topk_indices: cute.Tensor,
+        extra_term: Optional[cute.Tensor] = None,  # (token, hidden), self-validating like the combine plane
+        extra_term_rows: Optional[Int32] = None,
     ):
         """The bf16 ``_reduce_cell`` over the self-validating plane: poll, reduce, zero.
+
+        ``extra_term`` (the fused shared expert's output) is polled and cleared like a top-k cell in rows below
+        ``extra_term_rows`` and added after the top-k sum, as ``_reduce_cell`` adds it.
 
         A slot whose expert index is outside ``[0, num_experts)`` (a padding row, a dropped
         route) is never produced, so its cell stays zero forever: it is not waited for and
@@ -718,9 +732,20 @@ class TopkReduce:
             # existed: the loads of one worker then overlap, and a dropped slot's cell (never
             # written, all zero) is loaded harmlessly. Gating the loads on the indices
             # serialized them behind the index loads and cost 2-3% on the last reduce waves.
-            words = cute.make_rmem_tensor((num_topk * 2,), Int64)
-            for k in cutlass.range_constexpr(num_topk):
-                low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+            # The fused shared expert's cell (extra_term) is one more slot, valid in live rows, added unscaled after
+            # the top-k sum.
+            num_cells = num_topk
+            if cutlass.const_expr(extra_term is not None):
+                num_cells = num_topk + 1
+                extra_cell = cute.zipped_divide(extra_term[token_idx, None], (hidden_per_thread,))[
+                    (None,), (hidden_tile_idx,)
+                ]
+            words = cute.make_rmem_tensor((num_cells * 2,), Int64)
+            for k in cutlass.range_constexpr(num_cells):
+                if cutlass.const_expr(k < num_topk):
+                    low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+                else:
+                    low, high = ld_relaxed_sys_v2_b64(extra_cell.iterator.toint())
                 words[2 * k] = low
                 words[2 * k + 1] = high
 
@@ -751,27 +776,45 @@ class TopkReduce:
                         slot_valid = cutlass.Uint64(index) < cutlass.Uint64(self.num_experts)
                     if slot_valid:
                         valid_slots = valid_slots | Int32(1 << k)
-            for k in cutlass.range_constexpr(num_topk):
+            if cutlass.const_expr(extra_term is not None):
+                # A row past the live ones is never written.
+                if token_idx < extra_term_rows:
+                    valid_slots = valid_slots | Int32(1 << num_topk)
+            for k in cutlass.range_constexpr(num_cells):
                 if (valid_slots >> Int32(k)) & Int32(1) == Int32(0):
                     words[2 * k] = Int64(-1)
                     words[2 * k + 1] = Int64(-1)
             stale = Int64(0)
-            for k in cutlass.range_constexpr(num_topk):
+            for k in cutlass.range_constexpr(num_cells):
                 stale = stale | _zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])
             while stale != Int64(0):
                 # Launched while the producer's last tiles still stream: one short sleep
                 # per round, then every stale slot is reloaded at once (never one sleep
                 # per slot, which would serialize the latency over the top-k).
                 nanosleep(128)
-                for k in cutlass.range_constexpr(num_topk):
-                    if (_zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])) != Int64(0):
-                        low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+                if cutlass.const_expr(extra_term is None):
+                    for k in cutlass.range_constexpr(num_cells):
+                        if (_zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])) != Int64(0):
+                            low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+                            words[2 * k] = low
+                            words[2 * k + 1] = high
+                else:
+                    # Every cell again (a final cell reads back unchanged), so the loads stay in flight together.
+                    for k in cutlass.range_constexpr(num_cells):
+                        if cutlass.const_expr(k < num_topk):
+                            low, high = ld_relaxed_sys_v2_b64(terms[k, None].iterator.toint())
+                        else:
+                            low, high = ld_relaxed_sys_v2_b64(extra_cell.iterator.toint())
                         words[2 * k] = low
                         words[2 * k + 1] = high
+                    for k in cutlass.range_constexpr(num_cells):
+                        if (valid_slots >> Int32(k)) & Int32(1) == Int32(0):
+                            words[2 * k] = Int64(-1)
+                            words[2 * k + 1] = Int64(-1)
                 stale = Int64(0)
-                for k in cutlass.range_constexpr(num_topk):
+                for k in cutlass.range_constexpr(num_cells):
                     stale = stale | _zero_half_mask(words[2 * k]) | _zero_half_mask(words[2 * k + 1])
-            for i in cutlass.range_constexpr(num_topk * 2):
+            for i in cutlass.range_constexpr(num_cells * 2):
                 words[i] = words[i] ^ Int64(-1)
             values = cute.recast_tensor(words, cutlass.BFloat16)
 
@@ -798,6 +841,12 @@ class TopkReduce:
                         acc[i], acc[i + 1] = cute.arch.fma_packed_f32x2(
                             value_pair, score_pair, (Float32(0.0), Float32(0.0))
                         )
+            if cutlass.const_expr(extra_term is not None):
+                base = num_topk * hidden_per_thread
+                for i in cutlass.range_constexpr(0, hidden_per_thread, 2):
+                    acc[i], acc[i + 1] = cute.arch.add_packed_f32x2(
+                        (acc[i], acc[i + 1]), (Float32(values[base + i]), Float32(values[base + i + 1]))
+                    )
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
             out.store(acc.load().to(out_dtype))
@@ -809,9 +858,12 @@ class TopkReduce:
             cleared = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
             cleared.fill(0.0)
             cell_store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
-            for k in cutlass.range_constexpr(num_topk):
+            for k in cutlass.range_constexpr(num_cells):
                 if (valid_slots >> Int32(k)) & Int32(1) != Int32(0):
-                    cute.copy(cell_store, cleared, mark_alignment(terms[k, None], hidden_per_thread * 2))
+                    if cutlass.const_expr(k < num_topk):
+                        cute.copy(cell_store, cleared, mark_alignment(terms[k, None], hidden_per_thread * 2))
+                    else:
+                        cute.copy(cell_store, cleared, mark_alignment(extra_cell, hidden_per_thread * 2))
     @cute.kernel
     def _reduce_persistent(
         self,

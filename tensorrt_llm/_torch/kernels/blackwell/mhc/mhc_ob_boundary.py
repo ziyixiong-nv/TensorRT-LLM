@@ -655,7 +655,20 @@ class ObAllReduceBoundaryKernel(MhcAllReduceBoundaryKernel):
 
         # ---- wait for the token's slice of every rank (pushed by the o_b CTAs of every rank) ----
         got = cute.make_rmem_tensor(cute.make_layout((nranks, 4), stride=(4, 1)), Int32)
-        pending = Int32(1)
+        # The first probe, then comb x residual while the slices are in flight.
+        for p in cutlass.range_constexpr(nranks):
+            p0, p1, p2, p3 = _ld_volatile_v4(
+                own + data_off + (Int64(p) * Int64(tot) + idx) * Int64(16)
+            )
+            got[p, 0] = p0
+            got[p, 1] = p1
+            got[p, 2] = p2
+            got[p, 3] = p3
+        comb_r, pending = self._comb_residual(comb, r_bf, got, rank)
+        for p in cutlass.range_constexpr(nranks):
+            for i in cutlass.range_constexpr(4):
+                if got[p, i] == neg0:
+                    pending = Int32(1)
         while pending != 0:
             pending = Int32(0)
             for p in cutlass.range_constexpr(nranks):
@@ -705,4 +718,5 @@ class ObAllReduceBoundaryKernel(MhcAllReduceBoundaryKernel):
             sf_addr,
             gscale,
             mbar_addr,
+            comb_r,
         )

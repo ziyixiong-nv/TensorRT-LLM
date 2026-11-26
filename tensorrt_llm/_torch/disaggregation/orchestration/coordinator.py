@@ -1201,6 +1201,10 @@ class DisaggTransferCoordinator:
         """Whether cancelled receives still retain resources on this rank."""
         return bool(self._retiring_gen_receives)
 
+    def set_fleet_retiring_gen_receives(self, any_rank_retiring: bool) -> None:
+        """Take the TP-wide retirement flag from an exchange other than handle_errors_synced."""
+        self._fleet_has_retiring_gen_receives = any_rank_retiring
+
     def cancel_gen_logically(self, request: LlmRequest) -> bool:
         """Detach a qualified model-idle GEN result from physical retirement.
 

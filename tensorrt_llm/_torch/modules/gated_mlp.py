@@ -24,6 +24,9 @@ from .linear import (Linear, TensorParallelMode, WeightMode,
                      WeightsLoadingConfig, is_static_nvfp4_input_eligible)
 from .swiglu import swiglu, swiglu_2in
 
+# From this many rows the shared expert's K64 GEMMs beat DeepGEMM's K32 ones.
+_K64_PREFILL_FP8_MIN_ROWS = 4096
+
 
 class GatedMLP(nn.Module):
 
@@ -49,6 +52,7 @@ class GatedMLP(nn.Module):
         split_gate_up: bool = False,
         fuse_bf16_gate_up_swiglu: bool = False,
         enable_locality_domain_bf16_linear: bool = False,
+        use_k64_prefill_fp8: bool = False,
     ):
 
         super().__init__()
@@ -212,6 +216,20 @@ class GatedMLP(nn.Module):
             disable_deep_gemm=disable_deep_gemm,
             use_custom_cublas_mm=use_custom_cublas_mm,
         )
+
+        # Prefill-sized pre-quantized FP8 1x128 rows (the DeepSeek-V4 shared
+        # expert's mHC boundary copy) run the K64 CuTe DSL GEMMs on SM107; the
+        # projections keep their scales in that GEMM's layout too.
+        self._k64_prefill_fp8 = (use_k64_prefill_fp8 and get_sm_version() == 107
+                                 and IS_CUTLASS_DSL_RUBIN_AVAILABLE
+                                 and not self.split_gate_up and not bias
+                                 and self.activation == F.silu
+                                 and self._is_plain_swiglu()
+                                 and not use_cute_dsl_blockscaling_mm
+                                 and not disable_deep_gemm)
+        if self._k64_prefill_fp8:
+            self.gate_up_proj.keep_k64_prefill_scales = True
+            self.down_proj.keep_k64_prefill_scales = True
 
         # These two modules are mutually exclusive - either splitted_gate_up_lora or fused_gate_up_lora will be used,
         # but never both at the same time. splitted_gate_up_lora handles gate and up separately while fused_gate_up_lora
@@ -425,6 +443,74 @@ class GatedMLP(nn.Module):
                                            self.gate_up_proj.weight)
         return output.reshape(*input_shape[:-1], output.shape[-1])
 
+    def _can_fuse_gate_up_swiglu_fp8(self, x) -> bool:
+        """Whether the DeepGEMM gate/up GEMM of pre-quantized FP8 rows (DeepGEMM-packed 1x128
+        scales) applies SwiGLU and the down projection's FP8 quantization in its epilogue."""
+        if not (isinstance(x, tuple) and len(x) == 2
+                and x[0].dtype == torch.float8_e4m3fn
+                and x[1].dtype == torch.int32 and x[0].dim() == 2):
+            return False
+        from ..custom_ops.torch_custom_ops import (FP8_GATE_UP_SWIGLU_MIN_ROWS,
+                                                   fp8_gate_up_swiglu_available)
+        from .linear import FP8BlockScalesLinearMethod
+        if x[0].shape[0] < FP8_GATE_UP_SWIGLU_MIN_ROWS:
+            return False
+        if (self.split_gate_up or torch.compiler.is_compiling()
+                or not self._can_fuse_swiglu_fp8_quant()
+                or self._swiglu_fp8_quant_r128c4()
+                or not fp8_gate_up_swiglu_available()):
+            return False
+        proj = self.gate_up_proj
+        return (isinstance(proj.quant_method, FP8BlockScalesLinearMethod)
+                and not proj.use_cute_dsl_blockscaling_mm
+                and not proj.disable_deep_gemm and proj.bias is None
+                and proj.lora is None and not proj.gather_output
+                and proj._locality_domain_weight_shards is None
+                and proj.weight.shape[0] % 256 == 0)
+
+    def _can_run_k64_prefill_fp8(self, x) -> bool:
+        """Whether pre-quantized FP8 rows (DeepGEMM-packed 1x128 scales) take the SM107 K64 path: the gate/up GEMM
+        with SwiGLU and the down projection's FP8 quantization in its epilogue, then the down GEMM."""
+        if not (self._k64_prefill_fp8 and isinstance(x, tuple) and len(x) == 2
+                and x[0].dtype == torch.float8_e4m3fn
+                and x[1].dtype == torch.int32 and x[0].dim() == 2
+                and x[0].shape[0] >= _K64_PREFILL_FP8_MIN_ROWS):
+            return False
+        from ..custom_ops.cute_dsl_custom_ops import \
+            cute_dsl_mxfp8_shared_expert_tile_fits
+        gate_up, down = self.gate_up_proj, self.down_proj
+        rows, hidden = x[0].shape
+        return (not torch.compiler.is_compiling()
+                and getattr(gate_up, "weight_scale_r128c4", None) is not None
+                and getattr(down, "weight_scale_r128c4", None) is not None
+                and gate_up.lora is None and not gate_up.gather_output
+                and gate_up._locality_domain_weight_shards is None
+                and gate_up.weight.shape[0] % 256 == 0 and hidden % 128 == 0
+                and cute_dsl_mxfp8_shared_expert_tile_fits(
+                    rows, gate_up.weight.shape[0], hidden, x[0].device)
+                and cute_dsl_mxfp8_shared_expert_tile_fits(
+                    rows, *down.weight.shape, x[0].device))
+
+    def _k64_gate_up_swiglu_fp8(self, x):
+        from ..custom_ops.cute_dsl_custom_ops import \
+            cute_dsl_mxfp8_gate_up_swiglu_rubin
+        from ..kernels.fused_ops.ue8m0_scale_layout import \
+            packed_1x128_to_r128c4
+        act, act_sf = x
+        proj = self.gate_up_proj
+        return cute_dsl_mxfp8_gate_up_swiglu_rubin(
+            act, proj.weight,
+            packed_1x128_to_r128c4(act_sf, act.shape[0], act.shape[1]),
+            proj.weight_scale_r128c4, self.swiglu_limit)
+
+    def _fused_gate_up_swiglu_fp8(self, x):
+        from ..custom_ops.torch_custom_ops import \
+            fp8_prequantized_gate_up_swiglu
+        proj = self.gate_up_proj
+        return fp8_prequantized_gate_up_swiglu(*x, proj.weight,
+                                               proj.weight_scale,
+                                               self.swiglu_limit)
+
     def _can_fuse_swiglu_fp8_quant(self) -> bool:
         """Check whether down projection can consume fused SwiGLU FP8 output."""
         # silu_and_mul_fp8_quantize_1x128_packed_ue8m0 takes the limit but has
@@ -434,12 +520,17 @@ class GatedMLP(nn.Module):
         if not (self.activation == F.silu and self._is_plain_swiglu()
                 and self.down_proj.has_fp8_block_scales):
             return False
-        if get_sm_version() == 107:
-            return (IS_CUTLASS_DSL_RUBIN_AVAILABLE
-                    and (self.down_proj.use_cute_dsl_blockscaling_mm
-                         or self.down_proj.disable_deep_gemm))
+        if self._swiglu_fp8_quant_r128c4():
+            return True
         return (is_sm_100f() and not self.down_proj.use_cute_dsl_blockscaling_mm
                 and not self.down_proj.disable_deep_gemm)
+
+    def _swiglu_fp8_quant_r128c4(self) -> bool:
+        """Whether down projection takes the fused SwiGLU FP8 scales in the R128c4 layout of the
+        SM107 CuTe DSL GEMM rather than DeepGEMM's packed layout."""
+        return (get_sm_version() == 107 and IS_CUTLASS_DSL_RUBIN_AVAILABLE
+                and (self.down_proj.use_cute_dsl_blockscaling_mm
+                     or self.down_proj.disable_deep_gemm))
 
     def _can_fuse_swiglu_nvfp4_quant(self) -> bool:
         return (get_sm_version() >= 100 and self.activation == F.silu
@@ -559,6 +650,10 @@ class GatedMLP(nn.Module):
             h2 = self._fused_gate_up_swiglu(x)
         elif self._can_fuse_gate_up_swiglu_bf16(x):
             h2 = self._fused_gate_up_swiglu_bf16(x)
+        elif self._can_run_k64_prefill_fp8(x):
+            h2 = self._k64_gate_up_swiglu_fp8(x)
+        elif self._can_fuse_gate_up_swiglu_fp8(x):
+            h2 = self._fused_gate_up_swiglu_fp8(x)
         else:
             h1 = self.gate_up_proj(x)
             if self._can_fuse_swiglu_fp8_quant(
@@ -567,9 +662,8 @@ class GatedMLP(nn.Module):
                 if h1.dim() > 2:
                     fused_output_shape = h1.shape[:-1]
                     h1 = h1.reshape(-1, h1.shape[-1])
-                use_r128c4_layout = get_sm_version() == 107
                 h2 = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
-                    h1, self.swiglu_limit, use_r128c4_layout)
+                    h1, self.swiglu_limit, self._swiglu_fp8_quant_r128c4())
             elif self._can_fuse_swiglu_nvfp4_quant():
                 if h1.dim() > 2:
                     fused_output_shape = h1.shape[:-1]

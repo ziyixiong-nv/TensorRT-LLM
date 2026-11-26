@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DecoderReplayPlan",
+    "enter_decode_tail_decoder",
     "enter_decoder_replay",
     "enter_remote_tail_decoder",
     "exit_decoder_replay",
@@ -301,7 +302,15 @@ def enter_remote_tail_decoder(metadata: "CSA2TrtllmMetadata", context_starts: Li
     _apply_decoder_swa_floor(metadata, starts)
 
 
-def _apply_decoder_swa_floor(metadata: "CSA2TrtllmMetadata", starts: torch.Tensor) -> None:
+def enter_decode_tail_decoder(metadata: "CSA2TrtllmMetadata") -> None:
+    """Hide pre-handoff SWA from decoder layers of remote tails run as decode verify rows."""
+    # Every model forward resets the read floors, so steady decode steps stay steady.
+    _apply_decoder_swa_floor(metadata, metadata.csa2_decode_tail_floors, keep_steady=True)
+
+
+def _apply_decoder_swa_floor(
+    metadata: "CSA2TrtllmMetadata", starts: torch.Tensor, keep_steady: bool = False
+) -> None:
     """Hide cached SWA positions below one logical floor per request from reads.
 
     Writes keep the prepared floors: query rows below the floor still store
@@ -314,8 +323,9 @@ def _apply_decoder_swa_floor(metadata: "CSA2TrtllmMetadata", starts: torch.Tenso
     metadata._csa2_swa_read_floors = floors
     # Earlier layers of this forward may have resolved slots below the floors.
     metadata._csa2_swa_resolved = False
-    # The steady fast path skips the full prepare that restores the floors.
-    metadata._csa2_steady_snapshot = None
+    if not keep_steady:
+        # The steady fast path skips the full prepare that restores the floors.
+        metadata._csa2_steady_snapshot = None
 
 
 def exit_decoder_replay(
@@ -383,14 +393,13 @@ def scatter_replayed_rows(
     encoder-space rows -- ``_get_last_token_states`` takes ``cumsum(seq_lens) -
     1``, and the padded-token slice takes ``[:num_tokens]``. Rather than teach
     those the row map, the replayed rows are scattered back into a full-height
-    buffer. The rows the decoder half did not run are zero, which is correct only
-    because replay is refused when any consumer needs them (see
-    ``DeepseekV41Model._plan_bounded_replay``); zeros rather than uninitialized
-    memory so that a future consumer that does read them is wrong reproducibly
-    instead of wrong intermittently.
+    buffer. The rows the decoder half did not run are left undefined: replay is
+    refused when any consumer needs them (``all_token_states_required``, see
+    ``DeepseekV41Model._plan_bounded_replay``), and every remaining consumer reads
+    replayed rows only.
     """
     if not plan.replays_local_tokens:
         return replayed
-    full = replayed.new_zeros((plan.num_encoder_tokens,) + tuple(replayed.shape[1:]))
+    full = replayed.new_empty((plan.num_encoder_tokens,) + tuple(replayed.shape[1:]))
     full.index_copy_(0, plan.rows, replayed)
     return full

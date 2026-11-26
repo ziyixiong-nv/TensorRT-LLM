@@ -27,6 +27,7 @@
 #include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/storagePolicy.h"
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -608,7 +609,7 @@ public:
         }
         else
         {
-            TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED && !mFinishEvent.has_value());
+            KVCM2_CHECK_DEBUG(mStatus == Status::SUSPENDED && !mFinishEvent.has_value());
         }
         mCudaStream = stream;
     }
@@ -619,7 +620,7 @@ public:
     // Sets mFinishEvent on construction, clears it on destruction (= Python's finally).
     [[nodiscard]] auto recordEventScope()
     {
-        TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
+        KVCM2_CHECK_DEBUG(!mFinishEvent.has_value());
         // When mCudaStream is nullopt the cache was never resumed — no GPU work
         // was performed, so no CUDA event synchronization is needed.  Blocks only
         // contain PageHolders (not SharedPageLocks) whose destructors do not read
@@ -720,7 +721,7 @@ private:
     // Reconstruct the committed token sequence from a match's blocks (mirrors
     // Python's _get_matched_tokens); used when reuse-matching no longer has the
     // raw input tokens in scope.
-    std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match) const;
+    std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match, int capacity = 0) const;
     // keepPageIndices leaves the released locks' page indices for the caller to invalidate.
     void _clearBlocks(bool keepPageIndices);
     // Copy `srcPage` into a new committed page attached to `treeBlock` for lifecycle

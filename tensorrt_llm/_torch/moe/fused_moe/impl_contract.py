@@ -116,8 +116,7 @@ class MoEInputRequirement:
     # returns may be a view of one, overwritten by the next call, and two calls
     # in flight on different streams would share the same scratch. A multi-chunk
     # forward therefore runs every chunk on one stream and copies each chunk's
-    # output before the next chunk runs. ``FusedCommMoEScheduler`` copies no
-    # chunk output, so it refuses a backend that declares this.
+    # output before the next chunk runs.
     run_moe_reuses_buffers: bool = False
     # ``run_moe`` launches a persistent grid that needs all its CTAs resident
     # at once and waits on its own progress counters. Two calls in flight on
@@ -730,6 +729,10 @@ class MoECommPlan:
     # made; TRTLLM-14972 makes ``combine()`` read it from here and drops the
     # attribute.
     payload_in_workspace: bool
+    # ``moe_output`` is already zeroed for the routed experts' scatter-add.
+    moe_output_zeroed: bool = False
+    # The ``moe_output`` row of each dispatched (receive) row; None: the receive row itself.
+    fc2_row_map: Optional[torch.Tensor] = None
     # DeepEP Low-Latency expert-major layout metadata. These stay unset for
     # every other communication strategy.
     recv_expert_count: Optional[torch.Tensor] = None

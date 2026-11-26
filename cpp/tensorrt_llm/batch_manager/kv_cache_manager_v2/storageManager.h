@@ -26,8 +26,10 @@
 #include "kv_cache_manager_v2/page.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "tensorrt_llm/common/assert.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -117,7 +119,7 @@ public:
 
     [[nodiscard]] PoolGroupIndex numPoolGroups() const noexcept
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(
+        KVCM2_CHECK_DEBUG_WITH_INFO(
             storage->numPoolGroups() == controller.numPoolGroups(), "Storage and controller disagree on numPoolGroups");
         return controller.numPoolGroups();
     }
@@ -138,7 +140,8 @@ public:
         std::optional<std::vector<float>> const& initialPoolRatio = std::nullopt,
         std::shared_ptr<EventSink> eventSink = nullptr, float maxUtilForResume = 1.0f,
         Priority coldTierOffloadMinPriority = kDefaultColdTierOffloadMinPriority,
-        std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt);
+        std::optional<BatchDesc> const& coldTypicalBatch = std::nullopt,
+        std::optional<BatchDesc> const& coldPrivateBatch = std::nullopt);
     ~StorageManager();
 
     StorageManager(StorageManager const&) = delete;
@@ -355,6 +358,14 @@ public:
     FixedSlotCounts const& fixedSlotCounts() const noexcept
     {
         return mFixedSlots;
+    }
+
+    // Whether a cold level has a fixed-size PRIVATE pool group (KVCacheManagerConfig::coldPrivateBatch).
+    bool hasColdFixedSlots() const noexcept
+    {
+        return std::ranges::any_of(mColdFixedSlots,
+            [](FixedSlotCounts const& level)
+            { return std::ranges::any_of(level, [](auto const& count) { return count.has_value(); }); });
     }
 
     // Byte address of a slot's buffer in GPU memory (per-layer, with offset).
@@ -692,6 +703,10 @@ private:
     TypedVec<PoolGroupIndex, SlotCount> mHotMinSlots;
     //! Hot-level fixed slot counts, one entry per pool group.
     FixedSlotCounts mFixedSlots;
+    //! Per cold level (entry 0 unused): fixed slot counts, set only for PRIVATE groups sized from
+    //! coldPrivateBatch, and the slot floors, which equal the fixed counts there and 1 elsewhere.
+    TypedVec<CacheLevel, FixedSlotCounts> mColdFixedSlots;
+    TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> mColdMinSlots;
 
     //! Host memory the hot level's host-backed pools may take: the configured quota, or the
     //! default construction fills in when it is unset. Kept because a rebalance moves the

@@ -303,6 +303,23 @@ class Distributed(ABC):
                 "every rank must send the same fixed-width vector")
         return result
 
+    def tp_gather_bytes(self, payload: bytes,
+                        nbytes: List[int]) -> Optional[List[bytes]]:
+        """Gather one byte string per TP rank to TP rank 0, given every rank's length.
+
+        Returns the strings in TP-rank order on TP rank 0 and None elsewhere.
+        """
+        gathered = self.tp_gather(payload)
+        return gathered if self.tp_rank == 0 else None
+
+    def tp_igather_bytes(self, payload: bytes,
+                         nbytes: List[int]) -> "BytesGatherHandle":
+        """Start :meth:`tp_gather_bytes`; the handle's ``wait()`` returns its result.
+
+        Every rank starts it at the same point; completing it is rank-local.
+        """
+        return BytesGatherHandle(result=self.tp_gather_bytes(payload, nbytes))
+
     @abstractmethod
     def cp_allgather(self, obj, *, small_payload: bool = False):
         pass
@@ -790,6 +807,31 @@ def safe_allgather(
     return _deserialize_recvbuf(recvbuf, lengths, displs, size)
 
 
+class BytesGatherHandle:
+    """A :meth:`Distributed.tp_igather_bytes` in flight; ``wait()`` completes it once."""
+
+    def __init__(self,
+                 request: Any = None,
+                 buffers: Tuple = (),
+                 parts: Optional[Callable[[], List[bytes]]] = None,
+                 result: Optional[List[bytes]] = None):
+        # The MPI request and the buffers it uses until it completes.
+        self._request = request
+        self._buffers = buffers
+        self._parts = parts
+        self._result = result
+
+    def wait(self) -> Optional[List[bytes]]:
+        """The byte strings in TP-rank order on TP rank 0, None elsewhere."""
+        if self._request is not None:
+            self._request.Wait()
+            self._request = None
+            if self._parts is not None:
+                self._result = self._parts()
+            self._buffers = ()
+        return self._result
+
+
 class MPIDist(Distributed):
     tp_comm: MPI.Comm
 
@@ -798,6 +840,8 @@ class MPIDist(Distributed):
         self._cp_comm = None
         self._tp_comm = None
         self._pp_comm = None
+        # A TP communicator of its own for the gather in flight (tp_igather_bytes).
+        self._tp_igather_comm = None
 
     def _validate_world_size(self):
         """Validate world size before creating sub-communicators to prevent segfaults."""
@@ -914,6 +958,50 @@ class MPIDist(Distributed):
     def tp_gather(self, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
         comm = self.tp_comm
         return safe_gather(comm, obj, root=root, chunk_size=chunk_size)
+
+    def tp_gather_bytes(self, payload: bytes,
+                        nbytes: List[int]) -> Optional[List[bytes]]:
+        # One Gatherv: the lengths are known, so no length exchange. The
+        # caller keeps sum(nbytes) below the int32 displacement limit.
+        comm = self.tp_comm
+        sendbuf = np.frombuffer(payload, dtype=np.uint8)
+        if comm.Get_rank() != 0:
+            comm.Gatherv([sendbuf, MPI.BYTE], None, root=0)
+            return None
+        counts = np.asarray(nbytes, dtype=np.int32)
+        displs = np.concatenate(([0], np.cumsum(counts[:-1]))).astype(np.int32)
+        recvbuf = np.empty(int(counts.sum()), dtype=np.uint8)
+        comm.Gatherv([sendbuf, MPI.BYTE], [recvbuf, counts, displs, MPI.BYTE],
+                     root=0)
+        return [
+            recvbuf[start:start + count].tobytes()
+            for start, count in zip(displs.tolist(), counts.tolist())
+        ]
+
+    def tp_igather_bytes(self, payload: bytes,
+                         nbytes: List[int]) -> BytesGatherHandle:
+        # On a duplicate communicator, so the gather in flight never matches
+        # another TP collective. Dup is collective: every rank reaches the
+        # first call at the same point.
+        if self._tp_igather_comm is None:
+            self._tp_igather_comm = self.tp_comm.Dup()
+        comm = self._tp_igather_comm
+        sendbuf = np.frombuffer(payload, dtype=np.uint8)
+        if comm.Get_rank() != 0:
+            request = comm.Igatherv([sendbuf, MPI.BYTE], None, root=0)
+            return BytesGatherHandle(request, (sendbuf, ))
+        counts = np.asarray(nbytes, dtype=np.int32)
+        displs = np.concatenate(([0], np.cumsum(counts[:-1]))).astype(np.int32)
+        recvbuf = np.empty(int(counts.sum()), dtype=np.uint8)
+        request = comm.Igatherv([sendbuf, MPI.BYTE],
+                                [recvbuf, counts, displs, MPI.BYTE],
+                                root=0)
+        return BytesGatherHandle(
+            request, (sendbuf, recvbuf, counts, displs),
+            parts=lambda: [
+                recvbuf[start:start + count].tobytes()
+                for start, count in zip(displs.tolist(), counts.tolist())
+            ])
 
     def tp_broadcast(self,
                      obj,

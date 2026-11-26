@@ -265,6 +265,24 @@ def _fma_f32x2(a: Int64, b: Int64, c: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
+def _ld_global_nc_f32x4(gaddr: Int64, *, loc=None, ip=None):
+    """Four consecutive FP32 values at a 16-B aligned global address, through the read-only path. Issued where it
+    stands (not sunk toward its first use), so a load placed early is a prefetch."""
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [Int64(gaddr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
 def _f32x2_to_bf16x2(pair: Int64, *, loc=None, ip=None) -> Int32:
     """An FP32 pair rounded to BF16 (``cvt.rn``) and packed: the low half's value in the low 16 bits."""
     return Int32(
@@ -288,13 +306,19 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
     A [M, K, L] and B [N, K, L] are K-major E4M3 with FP32 1x128 (A) and 128x128 (B) scales; C [M, N, L] is a
     row-major (N-contiguous) E4M3 view and ``out_sf`` the flat swizzled 128x4 UE8M0 scales of the (M, L * N) matrix.
     Needs a static N that is a multiple of 256.
+    ``sfa_token_major``: SFA is stored row-major (a row's K / 128 scales contiguous, K / 128 a multiple of 4); each
+    promotion thread then reads its own row's scales, four K blocks per 16-B load, instead of the scale pipeline,
+    whose shared-memory SFA ring is then left out for one more A/B stage.
+    ``use_sm107_mma``: SM107's K64 FP8 MMA, two instructions per 128-deep k-block instead of four K32 ones.
     """
 
-    def __init__(self):
+    def __init__(self, sfa_token_major: bool = False, use_sm107_mma: bool = False):
         # (2, 1) clusters in N-major persistent order (the 256x128 kernel's bits); swizzle 8 measured fastest.
         super().__init__(
             cutlass.Float32, True, (256, 256), (2, 1), swizzle_size=8, raster_along_m=False
         )
+        self.sfa_token_major = sfa_token_major
+        self.use_sm107_mma = use_sm107_mma
         # Warps 0-3 promote and store columns 0-127 of the CTA tile, warps 4-7 columns 128-255.
         self.acc_update_warp_id = (0, 1, 2, 3, 4, 5, 6, 7)
         self.mma_warp_id = 8
@@ -325,9 +349,21 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             pipeline.NamedBarrier(barrier_id=5, num_threads=128),
         )
 
-    def _setup_attributes(self):
-        """Tiled MMA, tile shapes, stage counts and shared-memory layouts."""
-        tiled_mma = sm100_utils.make_trivial_tiled_mma(
+    def _make_tiled_mma(self):
+        """The 2-CTA 256x256 FP8 MMA: SM107's K64 instruction or the SM100 K32 one."""
+        if self.use_sm107_mma:
+            import cutlass.utils.rubin_helpers as sm107_utils
+
+            return sm107_utils.make_trivial_tiled_mma(
+                self.a_dtype,
+                self.b_dtype,
+                self.a_major_mode,
+                self.b_major_mode,
+                self.acc_dtype,
+                self.cta_group,
+                (*self.mma_tiler[:2], 64),
+            )
+        return sm100_utils.make_trivial_tiled_mma(
             self.a_dtype,
             self.a_major_mode,
             self.b_major_mode,
@@ -335,8 +371,13 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             self.cta_group,
             self.mma_tiler[:2],
         )
+
+    def _setup_attributes(self):
+        """Tiled MMA, tile shapes, stage counts and shared-memory layouts."""
+        tiled_mma = self._make_tiled_mma()
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
-        mma_inst_tile_k = 4
+        # Every k-block stays 128 deep, the scale granularity.
+        mma_inst_tile_k = 128 // mma_inst_shape_k
         self.mma_tiler = (
             self.mma_tiler[0],
             self.mma_tiler[1],
@@ -394,18 +435,22 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             self.a_dtype, a_smem_layout_one
         ) + cute.size_in_bytes(self.b_dtype, b_smem_layout_one)
         out_bytes = cute.size_in_bytes(cutlass.Float8E4M3FN, self.out_smem_layout_staged)
-        scale_bytes = (
-            (
+        if self.sfa_token_major:
+            # sSFA keeps one element (its 1 KiB-aligned slot) and sSFB its own slot.
+            scale_bytes = 2 * 1024
+        else:
+            scale_bytes = (
                 (
-                    self.scale_m_per_tile * (self.sfa_dtype.width // 8)
-                    + self.scale_n_per_tile * (self.sfb_dtype.width // 8)
+                    (
+                        self.scale_m_per_tile * (self.sfa_dtype.width // 8)
+                        + self.scale_n_per_tile * (self.sfb_dtype.width // 8)
+                    )
+                    * self.num_scale_stage
+                    + 1023
                 )
-                * self.num_scale_stage
-                + 1023
+                // 1024
+                * 1024
             )
-            // 1024
-            * 1024
-        )
         # Barriers, tile info and the TMEM holding word, rounded up to the 1 KiB buffer alignment.
         reserved_bytes = 1024
         self.num_ab_stage = (
@@ -418,6 +463,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage
         )
+        # Token-major SFA bypasses the scale pipeline: its ring collapses onto one element.
+        sfa_stride = 0 if self.sfa_token_major else 1
         self.sfa_smem_layout_staged = cute.make_layout(
             (
                 (self.scale_granularity_m, self.scale_m_per_tile),
@@ -425,9 +472,9 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                 self.num_scale_stage,
             ),
             stride=(
-                (0, self.scale_k_per_tile),
-                (0, 1),
-                self.scale_k_per_tile * self.scale_m_per_tile,
+                (0, self.scale_k_per_tile * sfa_stride),
+                (0, sfa_stride),
+                self.scale_k_per_tile * self.scale_m_per_tile * sfa_stride,
             ),
         )
         self.sfb_smem_layout_staged = cute.make_layout(
@@ -473,6 +520,20 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             raise TypeError("Sm100BlockwiseGemmMxfp8N256Kernel needs a row-major (N-contiguous) C")
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
+        if cutlass.const_expr(
+            self.sfa_token_major
+            and (
+                not cute.is_static(sfa.layout.stride[1])
+                or sfa.layout.stride[1] != 1
+                or not cute.is_static(sfa.shape[1])
+                or sfa.shape[1] % 4 != 0
+                or not cute.is_static(sfa.layout.stride[0])
+                or sfa.layout.stride[0] % 4 != 0
+            )
+        ):
+            raise ValueError(
+                "Token-major SFA needs a unit K-block stride, a static K / 128 that is a multiple of 4 and 16-B rows"
+            )
         # The SFB copy is unpredicated, so every 256-column tile must lie inside N.
         if cutlass.const_expr(not cute.is_static(b.shape[0]) or b.shape[0] % 256 != 0):
             raise ValueError(
@@ -481,14 +542,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
 
         self._setup_attributes()
 
-        tiled_mma = sm100_utils.make_trivial_tiled_mma(
-            self.a_dtype,
-            self.a_major_mode,
-            self.b_major_mode,
-            self.acc_dtype,
-            self.cta_group,
-            self.mma_tiler[:2],
-        )
+        tiled_mma = self._make_tiled_mma()
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
 
         a_op = self._get_tma_atom_kind(atom_thr_size, self.is_a_mcast)
@@ -1047,14 +1101,18 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                             ),
                         )
                     )
-                    for i in cutlass.range_constexpr(cute.size(tApSFA, mode=[1])):
-                        tApSFA[((0, 0), i, (0, 0))] = cute.elem_less(
-                            tAcSFA_compact[(i)][0], mSFA_mkl.shape[0]
-                        )
+                    if cutlass.const_expr(not self.sfa_token_major):
+                        for i in cutlass.range_constexpr(cute.size(tApSFA, mode=[1])):
+                            tApSFA[((0, 0), i, (0, 0))] = cute.elem_less(
+                                tAcSFA_compact[(i)][0], mSFA_mkl.shape[0]
+                            )
                     scale_pipeline.producer_acquire(scale_producer_state, peek_scale_empty_status)
-                    cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
-                    # N % 256 == 0: every tile's SFB blocks are in bounds.
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe)
+                    if cutlass.const_expr(not self.sfa_token_major):
+                        cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
+                    # N % 256 == 0: every tile's SFB blocks are in bounds. Every lane's partition holds the
+                    # same broadcast words, so one lane copies them.
+                    if lane_idx == 0:
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe)
                     scale_pipeline.producer_commit(scale_producer_state)
                     scale_producer_state.advance()
                     peek_scale_empty_status = cutlass.Boolean(1)
@@ -1267,6 +1325,14 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             tile_info[3] = work_tile.is_valid_tile
             is_valid_tile = cutlass.Boolean(1)
             is_valid_tile = tile_info[3] == 1
+            if cutlass.const_expr(self.sfa_token_major):
+                # The scales of the thread's row in the first four K blocks of its tile; each chunk of four K tiles
+                # loads the next chunk's at its start, and a tile's epilogue runs after the next tile's first load.
+                sfa_row_addr = self._sfa_row_address(
+                    mSFA_mkl, tile_info, tiled_mma, mma_tile_coord_v, epi_tidx
+                )
+                sfa0, sfa1, sfa2, sfa3 = _ld_global_nc_f32x4(sfa_row_addr)
+                nxt0, nxt1, nxt2, nxt3 = sfa0, sfa1, sfa2, sfa3
 
             while is_valid_tile:
                 mma_tile_coord_mnl = (
@@ -1285,49 +1351,82 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                 if acc_consumer_state.count < k_tile_cnt:
                     peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
 
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    # (T2R, T2R_M, T2R_N, (EPI_M, EPI_N))
-                    tTR_tAcc = tTR_tAcc_base[
-                        (None, None, None, None, None, acc_consumer_state.index)
-                    ]
-                    tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-
-                    scale_pipeline.consumer_wait(scale_consumer_state, peek_scale_full_status)
-                    scale_a = sSFA_rows[(epi_tidx, scale_consumer_state.index)]
-                    scale_b = sSFB_blocks[(warpgroup_idx, scale_consumer_state.index)]
-                    scale = scale_a * scale_b
-                    scale_pair = _pack_f32x2(scale, scale)
-
-                    acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
-
-                    for subtile_idx in cutlass.range_constexpr(num_subtiles):
-                        cute.copy(
-                            tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc
+                k_per_chunk = 4 if self.sfa_token_major else 1
+                for k_chunk in cutlass.range(0, k_tile_cnt // k_per_chunk, 1, unroll=1):
+                    if cutlass.const_expr(self.sfa_token_major):
+                        # The next chunk's scales (the last chunk reloads its own), used after these four K tiles.
+                        nxt0, nxt1, nxt2, nxt3 = _ld_global_nc_f32x4(
+                            sfa_row_addr
+                            + Int64(cutlass.min(k_chunk + 1, Int32(k_tile_cnt // 4 - 1)))
+                            * Int64(16)
                         )
-                        # final = acc * (scale_a * scale_b) + final, one FMA per element in k order.
-                        for pair_idx in cutlass.range_constexpr(pairs_per_subtile):
-                            final_idx = subtile_idx * pairs_per_subtile + pair_idx
-                            final_pairs[final_idx] = _fma_f32x2(
-                                scale_pair,
-                                _pack_f32x2(acc_values[2 * pair_idx], acc_values[2 * pair_idx + 1]),
-                                final_pairs[final_idx],
+                    for k_in_chunk in cutlass.range_constexpr(k_per_chunk):
+                        # (T2R, T2R_M, T2R_N, (EPI_M, EPI_N))
+                        tTR_tAcc = tTR_tAcc_base[
+                            (None, None, None, None, None, acc_consumer_state.index)
+                        ]
+                        tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+
+                        scale_pipeline.consumer_wait(scale_consumer_state, peek_scale_full_status)
+                        if cutlass.const_expr(self.sfa_token_major):
+                            scale_a = (sfa0, sfa1, sfa2, sfa3)[k_in_chunk]
+                        else:
+                            scale_a = sSFA_rows[(epi_tidx, scale_consumer_state.index)]
+                        scale_b = sSFB_blocks[(warpgroup_idx, scale_consumer_state.index)]
+                        scale = scale_a * scale_b
+                        scale_pair = _pack_f32x2(scale, scale)
+
+                        acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+
+                        for subtile_idx in cutlass.range_constexpr(num_subtiles):
+                            cute.copy(
+                                tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc
+                            )
+                            # final = acc * (scale_a * scale_b) + final, one FMA per element in k order.
+                            for pair_idx in cutlass.range_constexpr(pairs_per_subtile):
+                                final_idx = subtile_idx * pairs_per_subtile + pair_idx
+                                final_pairs[final_idx] = _fma_f32x2(
+                                    scale_pair,
+                                    _pack_f32x2(
+                                        acc_values[2 * pair_idx], acc_values[2 * pair_idx + 1]
+                                    ),
+                                    final_pairs[final_idx],
+                                )
+
+                        scale_pipeline.consumer_release(scale_consumer_state)
+                        scale_consumer_state.advance()
+                        peek_scale_full_status = cutlass.Boolean(1)
+                        if scale_consumer_state.count < k_tile_cnt:
+                            peek_scale_full_status = scale_pipeline.consumer_try_wait(
+                                scale_consumer_state
                             )
 
-                    scale_pipeline.consumer_release(scale_consumer_state)
-                    scale_consumer_state.advance()
-                    peek_scale_full_status = cutlass.Boolean(1)
-                    if scale_consumer_state.count < k_tile_cnt:
-                        peek_scale_full_status = scale_pipeline.consumer_try_wait(
-                            scale_consumer_state
-                        )
+                        cute.arch.fence_view_async_tmem_load()
+                        with cute.arch.elect_one():
+                            acc_pipeline.consumer_release(acc_consumer_state)
+                        acc_consumer_state.advance()
+                        peek_acc_full_status = cutlass.Boolean(1)
+                        if acc_consumer_state.count < k_tile_cnt:
+                            peek_acc_full_status = acc_pipeline.consumer_try_wait(
+                                acc_consumer_state
+                            )
+                    if cutlass.const_expr(self.sfa_token_major):
+                        sfa0, sfa1, sfa2, sfa3 = nxt0, nxt1, nxt2, nxt3
 
-                    cute.arch.fence_view_async_tmem_load()
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
-                    acc_consumer_state.advance()
-                    peek_acc_full_status = cutlass.Boolean(1)
-                    if acc_consumer_state.count < k_tile_cnt:
-                        peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
+                if cutlass.const_expr(self.sfa_token_major):
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(4, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    cute.arch.fence_proxy(
+                        "async.shared",
+                        space="cta",
+                    )
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
+                    sfa_row_addr = self._sfa_row_address(
+                        mSFA_mkl, tile_info, tiled_mma, mma_tile_coord_v, epi_tidx
+                    )
+                    sfa0, sfa1, sfa2, sfa3 = _ld_global_nc_f32x4(sfa_row_addr)
 
                 self._epilog_mxfp8_from_registers(
                     final_pairs,
@@ -1344,16 +1443,17 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     out_sf,
                 )
 
-                tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                for idx in cutlass.range(4, unroll_full=True):
-                    tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                if cutlass.const_expr(not self.sfa_token_major):
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(4, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    cute.arch.fence_proxy(
+                        "async.shared",
+                        space="cta",
+                    )
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
-                tile_info_pipeline.consumer_release(tile_info_consumer_state)
-                tile_info_consumer_state.advance()
 
             # The last TMA stores must finish reading shared memory before the CTA exits.
             if warp_in_group == 0:
@@ -1361,6 +1461,27 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
             tmem.relinquish_alloc_permit()
             self.acc_update_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
+
+    @cute.jit
+    def _sfa_row_address(self, mSFA_mkl, tile_info, tiled_mma, mma_tile_coord_v, epi_tidx):
+        """Byte address of the token-major SFA row a promotion thread owns in tile ``tile_info``, clamped into the
+        padded rows (rows past M are never stored); row 0 of group 0 for the scheduler's end marker."""
+        valid = tile_info[3] == 1
+        row = cutlass.max(
+            cutlass.min(
+                tile_info[0] // cute.size(tiled_mma.thr_id.shape) * self.mma_tiler[0]
+                + mma_tile_coord_v * self.cta_tile_shape_mnk[0]
+                + epi_tidx,
+                mSFA_mkl.shape[0][1] - 1,
+            ),
+            Int32(0),
+        )
+        row = Int32(cutlass.select_(valid, row, Int32(0)))
+        group = Int32(cutlass.select_(valid, tile_info[2], Int32(0)))
+        return mSFA_mkl.iterator.toint() + (
+            Int64(group) * Int64(mSFA_mkl.layout.stride[2])
+            + Int64(row) * Int64(mSFA_mkl.layout.stride[0][1])
+        ) * Int64(4)
 
     @cute.jit
     def _out_tile_sync(self, warpgroup_idx):

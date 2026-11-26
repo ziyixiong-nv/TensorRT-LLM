@@ -18,8 +18,11 @@ class the loader resolves and the engine holds as ``model_engine.model``.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
+
+from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     import torch
@@ -300,7 +303,8 @@ class RuntimeHooks:
     sampler_d2h_side_stream: bool = False
     # Time the iteration log's device step with one timing event per iteration boundary, recorded on a side
     # stream that waits for the current stream, instead of an end and a start event back to back on the
-    # current stream (the same instant, with no GPU work between them). The reported step times are unchanged.
+    # current stream (the same instant, with no GPU work between them); the iteration stats' forward timing
+    # events go to a side stream the same way. The reported step times are unchanged.
     iteration_timing_one_event: bool = False
     # Record the per-request perf-metrics timing events (return_perf_metrics) on a side stream that waits for
     # the current stream, so a timing record does not cost the current stream. The elapsed times are unchanged.
@@ -347,7 +351,15 @@ def runtime_hooks_of(model: object) -> RuntimeHooks:
     Declaring hooks is optional for every model class, so absence is the common
     case and means the default.
     """
-    hooks = getattr(model, "runtime_hooks", None)
+    try:
+        hooks = model.runtime_hooks
+    except AttributeError as error:
+        # A declared ``runtime_hooks`` that fails would otherwise read as "no hooks" without a trace.
+        if inspect.getattr_static(model, "runtime_hooks", None) is not None:
+            logger.error(
+                f"{type(model).__name__}.runtime_hooks raised {error!r}; using the all-off default hooks"
+            )
+        hooks = None
     if hooks is None:
         return DEFAULT_RUNTIME_HOOKS
     if not isinstance(hooks, RuntimeHooks):

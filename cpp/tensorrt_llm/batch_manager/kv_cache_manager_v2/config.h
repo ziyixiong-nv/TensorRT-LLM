@@ -703,6 +703,11 @@ struct KVCacheManagerConfig
     // Constraint-based memory partitioning.
     std::vector<BatchDesc> constraints;   // batches that must always be supportable
     std::optional<BatchDesc> typicalStep; // typical step for initial ratio computation
+    // The most live caches at once. When set and a cold tier exists, each cold PRIVATE pool group
+    // holds exactly their PRIVATE pages, if that is below its ratio share; the reusable groups split
+    // the rest. A suspended cache's PRIVATE pages cannot leave the last level, so this must cover
+    // every cache that can be suspended at the same time.
+    std::optional<BatchDesc> coldPrivateBatch;
     // One normalized hot-tier byte-quota weight per layer group. Cold initialization preserves the implied
     // layer-group slot-count proportions while accounting for cold page sizes. The group of a region with a
     // fixed slot count keeps its entry, which the hot tier ignores.

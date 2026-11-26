@@ -48,6 +48,10 @@ class ZeroMqQueue:
         zmq.DEALER: "DEALER",
     }
 
+    # Once messages have queued behind the received one for this long, the
+    # receiver stops waiting on parse_gate until the queue is empty again.
+    PARSE_GATE_MAX_BEHIND_S = 0.03  # 30 ms
+
     def __init__(self,
                  address: Optional[tuple[str, Optional[bytes]]] = None,
                  *,
@@ -89,8 +93,11 @@ class ZeroMqQueue:
 
         self.hmac_key = address[1] if address is not None else None
         self.use_hmac_encryption = use_hmac_encryption
-        # Run on the receiving thread between receiving a message and parsing it.
+        # Run on the receiving thread between receiving a message and parsing
+        # it, unless the receiver is behind (PARSE_GATE_MAX_BEHIND_S).
         self.parse_gate: Optional[Callable[[], None]] = None
+        # When messages started queuing behind the received ones; None while caught up.
+        self._parse_gate_behind_since: Optional[float] = None
 
         self._setup_lock = threading.Lock()
 
@@ -503,8 +510,18 @@ class ZeroMqQueue:
             return obj
 
     def _wait_for_parse_gate(self):
-        if self.parse_gate is not None:
-            self.parse_gate()
+        if self.parse_gate is None:
+            return
+        now = time.monotonic()
+        if not self.socket.getsockopt(zmq.EVENTS) & zmq.POLLIN:
+            self._parse_gate_behind_since = None
+        elif self._parse_gate_behind_since is None:
+            self._parse_gate_behind_since = now
+        elif now - self._parse_gate_behind_since > self.PARSE_GATE_MAX_BEHIND_S:
+            # A gate that admits only so many parses at a time would never
+            # drain a backlog that arrives faster.
+            return
+        self.parse_gate()
 
     async def _recv_data_async(self, return_identity: bool = False) -> Any:
         """Async version of _recv_data."""

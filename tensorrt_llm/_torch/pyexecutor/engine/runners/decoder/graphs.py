@@ -130,13 +130,40 @@ def _make_single_token_context_graph_batch(
         ):
             return scheduled_requests, frozenset()
 
+    return _promote_context_rows(scheduled_requests, context_requests)
+
+
+def _make_decode_tail_graph_batch(
+    scheduled_requests: ScheduledRequests, width: int
+) -> tuple[ScheduledRequests, frozenset[int]]:
+    """Run remote-tail chunks of ``width`` prompt tokens as the verify rows of a decode batch.
+
+    A chunk's first token is its input token and the rest are its drafts.
+    """
+    context_requests = scheduled_requests.context_requests
+    if scheduled_requests.encoder_requests or any(
+        not request.py_csa2_decode_tail or request.context_chunk_size != width
+        for request in context_requests
+    ):
+        return scheduled_requests, frozenset()
+    for request in context_requests:
+        begin = request.context_current_position + 1
+        request.py_draft_tokens = list(request.get_tokens_range(0, begin, begin + width - 1))
+    return _promote_context_rows(scheduled_requests, context_requests)
+
+
+def _promote_context_rows(
+    scheduled_requests: ScheduledRequests, context_requests: list[LlmRequest]
+) -> tuple[ScheduledRequests, frozenset[int]]:
+    """A decode-graph batch whose first generation rows are ``context_requests``."""
     graph_batch = ScheduledRequests()
+    graph_batch.attention_dp_phase = scheduled_requests.attention_dp_phase
     graph_batch.generation_requests = list(context_requests) + list(
         scheduled_requests.generation_requests
     )
     graph_batch.paused_requests = list(scheduled_requests.paused_requests)
-    promoted_context_request_ids = frozenset(request.py_request_id for request in context_requests)
-    return graph_batch, promoted_context_request_ids
+    graph_batch.paused_in_place_ids = scheduled_requests.paused_in_place_ids
+    return graph_batch, frozenset(request.py_request_id for request in context_requests)
 
 
 def _variant_capture_passes(
@@ -241,6 +268,9 @@ class DecoderCudaGraphs:
     _inforward_split_warmed: bool = False
     # Whether TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 may capture these graphs in one pass.
     supports_single_pass_capture: ClassVar[bool] = True
+
+    # Rows per remote-tail chunk run as forced decode verify rows; 0 runs remote tails as context steps.
+    remote_tail_decode_width = 0
 
     def __init__(
         self,
@@ -632,7 +662,16 @@ class DecoderCudaGraphs:
         runtime_draft_len: int,
         ced_enabled: bool,
     ) -> tuple[ScheduledRequests, frozenset[int]]:
-        """Return the graph batch, with final one-token contexts run as decode rows."""
+        """Return the graph batch, with final one-token contexts or remote-tail verify-width chunks
+        run as decode rows."""
+        if (
+            self.remote_tail_decode_width
+            and enable_spec_decode
+            and runtime_draft_len + 1 == self.remote_tail_decode_width
+            and scheduled_requests.num_context_requests > 0
+            and self.cuda_graph_runner.enabled
+        ):
+            return _make_decode_tail_graph_batch(scheduled_requests, self.remote_tail_decode_width)
         # Non-linear tree decoding expands runtime_draft_len to the total
         # tree width after graph selection. Only linear-tree zero-draft
         # iterations can therefore safely reuse a zero-draft graph.

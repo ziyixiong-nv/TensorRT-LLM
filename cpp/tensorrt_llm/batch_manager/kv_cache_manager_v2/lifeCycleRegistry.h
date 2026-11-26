@@ -19,6 +19,7 @@
 
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/config.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "tensorrt_llm/common/assert.h"
 
@@ -77,10 +78,10 @@ struct AttnLifeCycle
     static AttnLifeCycle make(std::optional<int> ws, std::optional<int> numSinkTokens, int tokensPerBlock,
         ReusePolicy reusePolicy = ReusePolicy::REQUIRED)
     {
-        TLLM_CHECK_DEBUG(tokensPerBlock > 0);
-        TLLM_CHECK_DEBUG(!ws.has_value() || *ws > 0);
-        TLLM_CHECK_DEBUG(!numSinkTokens.has_value() || *numSinkTokens >= 0);
-        TLLM_CHECK_DEBUG((!numSinkTokens.has_value() || *numSinkTokens == 0) || ws.has_value());
+        KVCM2_CHECK_DEBUG(tokensPerBlock > 0);
+        KVCM2_CHECK_DEBUG(!ws.has_value() || *ws > 0);
+        KVCM2_CHECK_DEBUG(!numSinkTokens.has_value() || *numSinkTokens >= 0);
+        KVCM2_CHECK_DEBUG((!numSinkTokens.has_value() || *numSinkTokens == 0) || ws.has_value());
         int sinkBlocks = divUp(numSinkTokens.value_or(0), tokensPerBlock);
         return AttnLifeCycle{ws, sinkBlocks, reusePolicy};
     }

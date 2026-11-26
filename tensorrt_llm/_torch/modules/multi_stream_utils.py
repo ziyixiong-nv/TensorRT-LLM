@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
+import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ import torch
 from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._utils import CUASSERT
+from tensorrt_llm.logger import logger
 
 _T0 = TypeVar("_T0")
 _T1 = TypeVar("_T1")
@@ -23,6 +25,7 @@ class _MultiStreamLocal(threading.local):
         self.do_multi_stream = False
         self.eager_forks = True
         self.forks_in_capture = False
+        self.forks_any_size = False
 
 
 _local = _MultiStreamLocal()
@@ -110,15 +113,22 @@ def forks_now(fork_in_eager: bool) -> bool:
 
 
 @contextmanager
-def eager_forks_in_capture() -> Iterator[None]:
+def eager_forks_in_capture(any_size: bool = False) -> Iterator[None]:
     """Keep the eager forks of maybe_execute_in_parallel_and_combine() in CUDA graph captures,
-    as a fork / join inside the graph, for captures that replace eager forwards."""
-    prev_forks_in_capture = _local.forks_in_capture
+    as a fork / join inside the graph, for captures that replace eager forwards. ``any_size``
+    also asks callers to fork below their eager size threshold (``forks_any_size``)."""
+    prev = (_local.forks_in_capture, _local.forks_any_size)
     _local.forks_in_capture = True
+    _local.forks_any_size = any_size or prev[1]
     try:
         yield
     finally:
-        _local.forks_in_capture = prev_forks_in_capture
+        _local.forks_in_capture, _local.forks_any_size = prev
+
+
+def forks_any_size() -> bool:
+    """Whether the enclosing capture forks at every size: its replays pay no host cost per fork."""
+    return _local.forks_any_size
 
 
 def _run_in_parallel(fn0: Callable[[], _T0], fn1: Callable[[], _T1],
@@ -274,3 +284,111 @@ def maybe_execute_in_parallel_and_combine(
         event0.record()
         event0.wait(aux_stream)
     return result
+
+
+# TRTLLM_STEP_GLUE_OVERLAP=1 (default off): The one-engine speculative model records step_done_event() as the
+# last op of its forward (an event-record node at the end of a CUDA graph); the CSA2 metadata's page-table
+# conversion and steady refresh for the next step then run on side_stream_after_step(), which waits for that
+# record only, beside the next step's staging on the executor's stream, and join back before the next forward.
+STEP_GLUE_OVERLAP_ENV = "TRTLLM_STEP_GLUE_OVERLAP"
+_STEP_DONE_EVENTS: dict = {}
+_STEP_DONE_RECORDED: set = set()
+_STEP_GLUE_NOTED: list = []
+
+
+def step_glue_overlap_enabled() -> bool:
+    return os.environ.get(STEP_GLUE_OVERLAP_ENV, "0") == "1"
+
+
+def step_done_event() -> torch.cuda.Event:
+    """This device's step-done event; external, so a CUDA graph can record it."""
+    device = torch.cuda.current_device()
+    event = _STEP_DONE_EVENTS.get(device)
+    if event is None:
+        event = _STEP_DONE_EVENTS[device] = torch.cuda.Event(external=True)
+    return event
+
+
+def record_step_done() -> None:
+    """Mark, on the current stream, that this step's forward is done with its page tables."""
+    step_done_event().record()
+    _STEP_DONE_RECORDED.add(torch.cuda.current_device())
+
+
+def step_glue_copy_only() -> bool:
+    """Test-only (the in-model check's control): the refresh's copy alone on the side stream
+    (its sources are converted later on the executor stream), as the positive control."""
+    return os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_COPY_ONLY", "0") == "1"
+
+
+def step_glue_check() -> bool:
+    """Test-only (the in-model check): after each steady refresh has joined back, count the copied table
+    entries that differ from their source."""
+    return os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_CHECK", "0") == "1"
+
+
+def side_stream_after_step() -> Optional[torch.cuda.ExternalStream]:
+    """A private side stream already waiting for the last recorded step-done event; None (today's path) with
+    the switch off, while capturing, or before any step recorded the event."""
+    if not step_glue_overlap_enabled(
+    ) or torch.cuda.is_current_stream_capturing():
+        return None
+    device = torch.cuda.current_device()
+    if device not in _STEP_DONE_RECORDED:
+        return None
+    stream = private_stream(device, "step_glue_overlap")
+    stream.wait_event(_STEP_DONE_EVENTS[device])
+    if not _STEP_GLUE_NOTED:
+        _STEP_GLUE_NOTED.append(True)
+        logger.info(
+            "[step glue] TRTLLM_STEP_GLUE_OVERLAP=1: the steady page-table conversion and refresh run in order on "
+            "a side stream after the previous forward")
+    return stream
+
+
+# TRTLLM_DSPARK_STAGE_SIDE=1 (default off): a steady generation step's DSpark draft-table stage (page tables and
+# capacities; no slot change, no ring fill) runs on a private side stream behind the previous step, and the drafter
+# waits for it where it joins the back-fill projection (an event-wait node inside a CUDA graph), before its first
+# table read.
+DSPARK_STAGE_SIDE_ENV = "TRTLLM_DSPARK_STAGE_SIDE"
+_DSPARK_STAGE_EVENTS: dict = {}
+_DSPARK_STAGE_NOTED: list = []
+
+
+def dspark_stage_side_enabled() -> bool:
+    return os.environ.get(DSPARK_STAGE_SIDE_ENV, "0") == "1"
+
+
+def dspark_stage_event() -> torch.cuda.Event:
+    """This device's DSpark-stage-done event; external, so a CUDA graph can wait on it. Created with a record on
+    the current stream (outside capture), since a capture only adds a wait node for a recorded event."""
+    device = torch.cuda.current_device()
+    event = _DSPARK_STAGE_EVENTS.get(device)
+    if event is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "The DSpark stage event must be created before CUDA graph capture"
+            )
+        event = _DSPARK_STAGE_EVENTS[device] = torch.cuda.Event(external=True)
+        event.record()
+    return event
+
+
+def dspark_stage_stream() -> Optional[torch.cuda.ExternalStream]:
+    """A private side stream ordered after everything enqueued on the current stream; None (today's path) while
+    capturing. Callers check the switch once per instance."""
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    stream = private_stream(torch.cuda.current_device(), "dspark_stage")
+    stream.wait_stream(torch.cuda.current_stream())
+    if not _DSPARK_STAGE_NOTED:
+        _DSPARK_STAGE_NOTED.append(True)
+        logger.info(
+            "[dspark stage] TRTLLM_DSPARK_STAGE_SIDE=1: the DSpark draft-table stage runs on a side stream; the "
+            "drafter waits for it at the back-fill projection join")
+    return stream
+
+
+def wait_dspark_stage() -> None:
+    """Order the current stream after the last DSpark stage recorded on the side stream (a no-op before any)."""
+    torch.cuda.current_stream().wait_event(dspark_stage_event())

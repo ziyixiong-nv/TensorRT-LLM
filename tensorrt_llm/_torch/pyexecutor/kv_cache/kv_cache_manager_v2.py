@@ -2418,6 +2418,17 @@ class KVCacheManagerV2(BaseResourceManager):
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
+    # A cache prepare_context_cache just created, while it resumes the cache the first time.
+    _fresh_cache: Optional[_KVCache] = None
+    # Opt-in host shortcuts, set in __init__ (TLLM_KV_LEAN_STEP, TLLM_KV_CACHED_INDEX_VIEWS,
+    # TLLM_KV_NATIVE_STEP).
+    _lean_step = False
+    _lean_draft_slots = False
+    _lean_commit_check = False
+    _native_step = False
+    _lean_max_window: Optional[int] = None
+    _cached_index_views = False
+    _index_view_cache: Optional[Tuple[torch.Tensor, Dict[int, Tuple[memoryview, ...]]]] = None
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -3613,6 +3624,43 @@ class KVCacheManagerV2(BaseResourceManager):
         self._keep_growth_block = False
         # Per request, the slots kept above the rewound capacity; the next update gives them back.
         self._kept_growth_slack: dict[int, int] = {}
+        cls = type(self)
+        # Opt-in lean decode step: with beam width 1, no helix and no fresh-page fill, the per-request
+        # generation checks are no-ops, so allocation and update skip them.
+        self._lean_step = (
+            os.environ.get("TLLM_KV_LEAN_STEP", "0") == "1"
+            and kv_cache_type != CacheTypeCpp.CROSS
+            and self.max_beam_width == 1
+            and not self._has_cp_helix
+            and self._fresh_page_fill is None
+            and cls._ensure_generation_beam_width is KVCacheManagerV2._ensure_generation_beam_width
+            and cls._log_window_crossing is KVCacheManagerV2._log_window_crossing
+        )
+        # The draft width is get_draft_token_length's whenever that is non-zero, unless a subclass says otherwise.
+        self._lean_draft_slots = (
+            self._lean_step
+            and not is_draft
+            and cls._effective_draft_len is KVCacheManagerV2._effective_draft_len
+            and cls._generation_draft_slots is KVCacheManagerV2._generation_draft_slots
+        )
+        # try_commit_generation_blocks' manager-wide terms are checked once per update when not overridden.
+        self._lean_commit_check = (
+            self._lean_step
+            and cls._can_commit_generation_blocks is KVCacheManagerV2._can_commit_generation_blocks
+            and cls.try_commit_generation_blocks is KVCacheManagerV2.try_commit_generation_blocks
+        )
+        # Opt-in on top of the lean step: a run of generation requests is grown, and a step's caches
+        # updated, in one native call each (try_allocate_generation_run, _update_generation_native).
+        self._native_step = (
+            self._lean_step
+            and os.environ.get("TLLM_KV_NATIVE_STEP", "0") == "1"
+            and hasattr(self.impl, "grow_generation")
+            and cls.try_allocate_generation is KVCacheManagerV2.try_allocate_generation
+            and cls._grow_generation_lean is KVCacheManagerV2._grow_generation_lean
+            and cls._update_generation_lean is KVCacheManagerV2._update_generation_lean
+        )
+        # Opt-in: keep each index slot's page-index row views instead of rebuilding them on every bind.
+        self._cached_index_views = os.environ.get("TLLM_KV_CACHED_INDEX_VIEWS", "0") == "1"
         # Defensive cap for get_num_available_tokens: when host cache is
         # enabled, clamp_max_seq_len_for_mem may return a value that spans
         # both GPU and host tiers.  Storing the explicit max_tokens (if set)
@@ -4979,6 +5027,27 @@ class KVCacheManagerV2(BaseResourceManager):
             reuse_policy=layer.reuse_policy,
         )
 
+    def _cold_private_batch(
+        self, kv_cache_config: KvCacheConfig, cache_tiers: List[CacheTierConfig]
+    ) -> Optional[BatchDesc]:
+        """Every live cache at its widest windows, for TLLM_KVCM2_COLD_PRIVATE_LIVE=1 with a cold tier."""
+        if os.environ.get("TLLM_KVCM2_COLD_PRIVATE_LIVE") != "1" or len(cache_tiers) < 2:
+            return None
+        if kv_cache_config.enable_kv_pool_rebalance:
+            raise ValueError(
+                "TLLM_KVCM2_COLD_PRIVATE_LIVE=1 does not support "
+                "kv_cache_config.enable_kv_pool_rebalance"
+            )
+        block = self._ledger_tokens_per_block
+        # Capacity at the first token of a block: every sliding window then spans its most blocks.
+        capacity = (self.max_seq_len + self._kv_alloc_extra_tokens - 1) // block * block + 1
+        live = KVCacheDesc(
+            capacity=capacity,
+            history_length=max(0, capacity - self._generation_kv_capacity_headroom),
+            beam_width=self.max_beam_width,
+        )
+        return BatchDesc([live] * self._index_mapper_capacity)
+
     def _build_base_config(
         self,
         kv_cache_config: KvCacheConfig,
@@ -5167,6 +5236,7 @@ class KVCacheManagerV2(BaseResourceManager):
             layers=layer_configs,
             typical_step=typical_step,
             constraints=constraints,
+            cold_private_batch=self._cold_private_batch(kv_cache_config, cache_tiers),
             max_util_for_resume=kv_cache_config.max_util_for_resume,
             # self, not kv_cache_config: __init__ may have forced this off for a
             # manager whose pools cannot take a mid-block prefix. Re-reading the
@@ -6881,6 +6951,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 # A resumed cache gives no slack back; dropping it only leaves capacity higher.
                 self._kept_growth_slack.pop(req.py_request_id, None)
 
+        if self._lean_step is True and req.py_beam_width == 1:
+            return self._grow_generation_lean(req, kv_cache)
+
         if not self._ensure_generation_beam_width(req, kv_cache):
             return False
 
@@ -6903,6 +6976,73 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
         return True
+
+    def _grow_generation_lean(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        """``try_allocate_generation``'s growth for an active beam-1 cache under ``_lean_step``."""
+        request_id = req.py_request_id
+        draft_slots = get_draft_token_length(req) if self._lean_draft_slots else 0
+        if not draft_slots:
+            draft_slots = self._generation_draft_slots(req)
+        allocated = self._allocated_draft_lens
+        allocated.pop(request_id, None)
+        pre_capacity = kv_cache.capacity
+        new_capacity = pre_capacity + 1 + draft_slots
+        if not kv_cache.resize(new_capacity):
+            return False
+        max_window = self._lean_max_window
+        if max_window is None:
+            max_window = self._lean_max_window = max(
+                self._get_windowed_layer_group_sizes().values(), default=-1
+            )
+        # A window can only be crossed from a capacity at or below it.
+        if pre_capacity <= max_window:
+            self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
+        allocated[request_id] = draft_slots
+        self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
+        return True
+
+    def try_allocate_generation_run(self, requests: List[LlmRequest]) -> Tuple[int, bool]:
+        """``try_allocate_generation`` for consecutive requests, their resizes in one native call.
+
+        Returns how many leading requests grew and whether the next one's resize failed. The run
+        stops without touching a request ``try_allocate_generation`` would take another way (no or
+        suspended cache, beam width above 1), so the caller passes that one to it.
+        """
+        kv_map = self.kv_cache_map
+        lean_draft_slots = self._lean_draft_slots
+        caches, growths, widths = [], [], []
+        for req in requests:
+            kv_cache = kv_map.get(req.py_request_id)
+            if kv_cache is None or req.py_beam_width != 1:
+                break
+            draft_slots = get_draft_token_length(req) if lean_draft_slots else 0
+            if not draft_slots:
+                draft_slots = self._generation_draft_slots(req)
+            caches.append(kv_cache)
+            growths.append(1 + draft_slots)
+            widths.append(draft_slots)
+        if not caches:
+            return 0, False
+        max_window = self._lean_max_window
+        if max_window is None:
+            max_window = self._lean_max_window = max(
+                self._get_windowed_layer_group_sizes().values(), default=-1
+            )
+        grown, failed, low_rows = self.impl.grow_generation(caches, growths, max_window)
+        allocated, inflight_map = self._allocated_draft_lens, self._inflight_draft_lens
+        for row in range(grown):
+            request_id = requests[row].py_request_id
+            allocated.pop(request_id, None)
+            allocated[request_id] = widths[row]
+            inflight_map.setdefault(request_id, []).append(widths[row])
+        if failed:
+            allocated.pop(requests[grown].py_request_id, None)
+        # Rows that started at or below the widest window, as _grow_generation_lean tests.
+        for row, pre_capacity in low_rows:
+            self._log_window_crossing(
+                requests[row], caches[row], pre_capacity, pre_capacity + growths[row], "generation"
+            )
+        return grown, failed
 
     def revert_allocate_generation(self, req: LlmRequest) -> None:
         """Undo the capacity growth from try_allocate_generation.
@@ -7015,13 +7155,30 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         index = self.index_mapper.get_index(request_id)
         for beam_idx in range(int(kv_cache.beam_width)):
+            views = None
             for pool_idx in range(self.num_pools):
-                buffer: torch.Tensor = self.host_kv_cache_block_offsets[
-                    pool_idx, index * self.max_beam_width + beam_idx, 0
-                ]
-                kv_cache.set_base_page_index_buf(
-                    BeamIndex(beam_idx), pool_idx, memoryview(buffer.numpy())
-                )
+                row = index * self.max_beam_width + beam_idx
+                if self._cached_index_views is True:
+                    if views is None:
+                        views = self._page_index_views(row)
+                    view = views[pool_idx]
+                else:
+                    buffer: torch.Tensor = self.host_kv_cache_block_offsets[pool_idx, row, 0]
+                    view = memoryview(buffer.numpy())
+                kv_cache.set_base_page_index_buf(BeamIndex(beam_idx), pool_idx, view)
+
+    def _page_index_views(self, row: int) -> Tuple[memoryview, ...]:
+        """Each pool's view of ``host_kv_cache_block_offsets`` row ``row``, built once per table."""
+        table = self.host_kv_cache_block_offsets
+        cache = self._index_view_cache
+        if cache is None or cache[0] is not table:
+            cache = self._index_view_cache = (table, {})
+        views = cache[1].get(row)
+        if views is None:
+            views = cache[1][row] = tuple(
+                memoryview(table[pool_idx, row, 0].numpy()) for pool_idx in range(self.num_pools)
+            )
+        return views
 
     def _ensure_generation_beam_width(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
         target_beam_width = BeamIndex(req.py_beam_width)
@@ -7067,6 +7224,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if kv_cache.is_active:
             return True
+        # A cache's first resume keeps the buffers _create_kv_cache bound; see prepare_context_cache.
+        fresh = kv_cache is self._fresh_cache
+        self._fresh_cache = None
         stream = self._cache_stream(req_id)
         if not (
             kv_cache.resume(stream)
@@ -7078,7 +7238,8 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         ):
             return False
-        self._restore_page_index_bufs(req_id, kv_cache)
+        if not fresh:
+            self._restore_page_index_bufs(req_id, kv_cache)
         return True
 
     def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
@@ -7374,6 +7535,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # Stays None when the cache was resumed rather than freshly
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
+            created = kv_cache is None
             if kv_cache is None:
                 if self.enable_block_reuse:
                     # Empty (not None) for a zero limit: lookup is off, but
@@ -7456,7 +7618,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Connector loads need persistent destination pages; scratch
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
-            if not self._resume_context_cache(req, kv_cache):
+            # Nothing has suspended a cache created above, so it still has its page-index buffers.
+            self._fresh_cache = kv_cache if created else None
+            try:
+                resumed = self._resume_context_cache(req, kv_cache)
+            finally:
+                self._fresh_cache = None
+            if not resumed:
                 return None
             return kv_cache.num_committed_tokens
 
@@ -11059,6 +11227,10 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
+        # getattr: test fakes stand in for the manager here.
+        if getattr(self, "_lean_step", False) is True:
+            self._update_generation_lean(scheduled_batch.generation_requests)
+            return
         for req in scheduled_batch.generation_requests:
             if req.py_request_id not in self.kv_cache_map:
                 continue
@@ -11125,6 +11297,127 @@ class KVCacheManagerV2(BaseResourceManager):
         self._keep_growth_block = (
             not self.is_draft and not self._has_cp_helix and not self.mapping.enable_attention_dp
         )
+
+    def _update_generation_lean(self, requests) -> None:
+        """``update_resources``' generation loop under ``_lean_step``: the same resizes in the same order,
+        with the manager-wide terms read once."""
+        kv_map, inflight_map = self.kv_cache_map, self._inflight_draft_lens
+        allocated, is_draft, reserve = (
+            self._allocated_draft_lens,
+            self.is_draft,
+            self._kv_reserve_draft_tokens,
+        )
+        manages_history = self.kv_compression_manages_history
+        keep_growth = self._keep_growth_block and not manages_history
+        sharing = self._sharing
+        # Off for every request when a manager-wide term of _can_commit_generation_blocks is off.
+        commit = not self._lean_commit_check or (
+            self.enable_block_reuse
+            and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
+            and not manages_history
+            and self.kv_connector_manager is None
+            and sharing is None
+            and not is_draft
+        )
+        finished = (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
+        if self._native_step is True and not keep_growth and sharing is None and not commit:
+            self._update_generation_native(requests, finished)
+            return
+        for req in requests:
+            request_id = req.py_request_id
+            kv_cache = kv_map.get(request_id)
+            if kv_cache is None:
+                continue
+            # Consume this step's width even when the resize is skipped; see update_resources.
+            inflight = inflight_map.get(request_id)
+            step_draft_slots = inflight.pop(0) if inflight else None
+            if inflight is not None and not inflight:
+                del inflight_map[request_id]
+            if not kv_cache.is_active:
+                continue
+            accepted_draft_len = req.py_num_accepted_draft_tokens
+            if step_draft_slots is not None:
+                allocated_draft_slots = step_draft_slots
+            else:
+                runtime_draft_len = req.py_rewind_len + accepted_draft_len
+                allocated_draft_slots = allocated.get(
+                    request_id, max(runtime_draft_len, reserve) if is_draft else runtime_draft_len
+                )
+            rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
+            if req.state in finished:
+                new_capacity = None
+            elif keep_growth:
+                new_capacity = self._kept_generation_update(
+                    request_id, kv_cache.capacity, rewind_len, allocated_draft_slots
+                )
+            else:
+                new_capacity = kv_cache.capacity - rewind_len
+            # _lean_step excludes helix.
+            history_length = None if manages_history else req.max_beam_num_tokens - 1
+            if not kv_cache.resize(new_capacity, history_length):
+                raise ValueError(
+                    f"Failed to resize KV cache for request {request_id} "
+                    f"to capacity {new_capacity} and history length "
+                    f"{history_length} tokens at generation update"
+                )
+            if new_capacity is not None and sharing is not None:
+                self._after_shrink(request_id, kv_cache)
+            allocated.pop(request_id, None)
+            if commit:
+                self.try_commit_generation_blocks(req)
+
+    def _update_generation_native(self, requests, finished) -> None:
+        """``_update_generation_lean``'s loop with the resizes in one native call: the same resizes in
+        the same order. The native call skips suspended caches; widths are consumed afterwards."""
+        kv_map, inflight_map = self.kv_cache_map, self._inflight_draft_lens
+        allocated, is_draft, reserve = (
+            self._allocated_draft_lens,
+            self.is_draft,
+            self._kv_reserve_draft_tokens,
+        )
+        manages_history = self.kv_compression_manages_history
+        rows, caches, rewinds, histories = [], [], [], []
+        for req in requests:
+            request_id = req.py_request_id
+            kv_cache = kv_map.get(request_id)
+            if kv_cache is None:
+                continue
+            inflight = inflight_map.get(request_id)
+            accepted_draft_len = req.py_num_accepted_draft_tokens
+            if inflight:
+                allocated_draft_slots = inflight[0]
+            else:
+                runtime_draft_len = req.py_rewind_len + accepted_draft_len
+                allocated_draft_slots = allocated.get(
+                    request_id, max(runtime_draft_len, reserve) if is_draft else runtime_draft_len
+                )
+            rows.append((request_id, inflight))
+            caches.append(kv_cache)
+            # None keeps the capacity (finished request); otherwise the slots to give back.
+            rewinds.append(
+                None
+                if req.state in finished
+                else max(allocated_draft_slots - accepted_draft_len, 0)
+            )
+            histories.append(None if manages_history else req.max_beam_num_tokens - 1)
+        done, inactive_rows = self.impl.update_generation(caches, rewinds, histories)
+        inactive = set(inactive_rows) if inactive_rows else ()
+        # A failed row consumed its width before its resize, as in the loop above.
+        for row, (request_id, inflight) in enumerate(rows[: done + 1]):
+            if inflight:
+                inflight.pop(0)
+            if inflight is not None and not inflight:
+                del inflight_map[request_id]
+            if row < done and row not in inactive:
+                allocated.pop(request_id, None)
+        if done < len(rows):
+            rewind = rewinds[done]
+            new_capacity = None if rewind is None else caches[done].capacity - rewind
+            raise ValueError(
+                f"Failed to resize KV cache for request {rows[done][0]} "
+                f"to capacity {new_capacity} and history length "
+                f"{histories[done]} tokens at generation update"
+            )
 
     def _kept_generation_update(
         self, request_id: int, capacity: int, rewind_len: int, draft_slots: int

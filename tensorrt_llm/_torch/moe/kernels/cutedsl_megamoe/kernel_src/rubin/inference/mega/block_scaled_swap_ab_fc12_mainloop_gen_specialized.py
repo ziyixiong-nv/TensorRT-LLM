@@ -25,7 +25,7 @@ exception is the FC1 scale-factor pool, which is counted per expert in refine
 blocks, so ``run_tma_b`` gates each FC1 tile on its own expert.
 """
 
-from typing import ClassVar, Tuple
+from typing import ClassVar, Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -35,9 +35,10 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import cutlass.utils.rubin_helpers as sm107_utils
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
-from cutlass.cutlass_dsl import Int32
+from cutlass.cutlass_dsl import Boolean, Int32, Int64
 
-from .....api import ImplDesc, KernelComponent, ProblemDesc, StaticOrRuntimeIntegerType
+from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+from .....helpers import scale_codes
 from .....helpers.cute_py_helpers import (
     Tcgen05MmaInstruction,
     Tcgen05TmemPlan,
@@ -46,6 +47,7 @@ from .....helpers.cute_py_helpers import (
     tcgen05_smem_alloc_type,
 )
 from .....helpers.dsl_helpers import mark_alignment, spin_wait, tma_multicast_mask
+from .....helpers.ptx_helpers import tma_load_1d
 from .....helpers.iket_compat import iket
 from .....helpers.smem_workspace import SmemWorkspace
 from .....helpers.utils import ceil_div, round_up, strides_equal_ignoring_singletons
@@ -70,6 +72,14 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
     tmem_deallocation_mbarrier_region: ClassVar[str] = "rubin.genphase_fc12.mainloop.tmem_deallocation_mbarrier"
     tmem_allocation_barrier_id: ClassVar[int] = 2
     fc1_gather_sync_barrier_id: ClassVar[int] = 3
+    # weight_scale_codes: per weight stage, the barrier its code chunk lands on and what the decode warpgroup does
+    # with the stage (CODE_STOP / CODE_DECODE / CODE_PASS for a shared-expert stage, whose scales are not coded).
+    scale_code_mbarriers_region: ClassVar[str] = "rubin.genphase_fc12.mainloop.scale_code_mbarriers"
+    scale_code_meta_region: ClassVar[str] = "rubin.genphase_fc12.mainloop.scale_code_meta"
+    scale_decode_barrier_id: ClassVar[int] = 15
+    CODE_STOP: ClassVar[int] = 0
+    CODE_DECODE: ClassVar[int] = 1
+    CODE_PASS: ClassVar[int] = 2
     # Four warps rather than one because the gather4 row operands live in uniform
     # registers and stay live across the whole K-tile loop: the per-warp row count
     # is the uniform register pressure, so splitting it is what keeps it bounded.
@@ -109,6 +119,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "quant_kind": str,
             "hidden_size": StaticOrRuntimeIntegerType,
             "intermediate_gateup_size": StaticOrRuntimeIntegerType,
+            # Set when the FP8 shared expert runs as extra tiles of the persistent kernel.
+            "shared_intermediate_size": OptionalRequirement(Optional[int]),
         }
 
     @classmethod
@@ -122,6 +134,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "mainloop_smem_budget_bytes": int,
             "num_accumulator_consumer_warps_per_cta": int,
             "sf_padding_block": int,
+            # The routed weights' scale factors come as exponent-offset codes (helpers/scale_codes.py).
+            "weight_scale_codes": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -143,6 +157,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self.tmem_plan = impl_desc["tmem_plan"]
         self.mainloop_smem_budget_bytes = impl_desc["mainloop_smem_budget_bytes"]
         self.num_accumulator_consumer_warps_per_cta = impl_desc["num_accumulator_consumer_warps_per_cta"]
+        self.weight_scale_codes = bool(impl_desc.get("weight_scale_codes", False))
 
         self.architecture = "sm_107"
         self.mma_cta_count = 2 if self.use_2cta_instrs else 1
@@ -227,10 +242,125 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             if self.num_tma_load_bytes % 2 != 0:
                 raise ValueError("Genphase MegaMoE total AB transaction bytes must split evenly across two arrivals.")
         self.ab_pipeline_tx_count_per_producer = self.num_tma_load_bytes // 2
+        if self.weight_scale_codes:
+            self._validate_weight_scale_codes()
+            # A routed stage's scale factors no longer ride the TMA expectation: each producer registers exactly
+            # its own bytes, and the decode warpgroup of each CTA in the MMA pair arrives once it has expanded them.
+            self.weight_pipeline_tx_count = self.a_stage_tma_bytes
+            self.routed_weight_tx_count = self.a_stage_tma_bytes
+            self.routed_token_tx_count = self.b_stage_tma_bytes + self.sfb_stage_tma_bytes
         self._plan_gather_geometry()
         self.fc1_gather_sync_barrier = pipeline.NamedBarrier(
             barrier_id=self.fc1_gather_sync_barrier_id, num_threads=32 * (1 + self.num_gather_b_warps)
         )
+        self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
+        self.fuse_shared = self.shared_intermediate_size is not None
+        if self.fuse_shared:
+            self._select_shared_stage_plan()
+
+    def _validate_weight_scale_codes(self) -> None:
+        if (
+            self.quant_kind != QuantKind.nvfp4
+            or self.sf_vec_size != 16
+            or self.cta_tile_m != scale_codes.CTA_ROWS
+            or self.mma_tile_k != scale_codes.K_TILE
+            or self.is_a_mcast
+            or self.sfa_stage_tma_bytes != scale_codes.SF_STAGE_BYTES * self.mma_cta_count
+            or self.sfa_smem_region.nbytes != scale_codes.SF_STAGE_BYTES * self.num_weight_ab_stages
+        ):
+            raise ValueError(
+                "weight_scale_codes needs NVFP4 weights in 128-row CTA tiles of 256-wide K, without A multicast."
+            )
+
+    def _select_shared_stage_plan(self) -> None:
+        """Plan the shared expert's MXFP8 tiles on the NVFP4 stage buffers.
+
+        An FP8 K tile of half the NVFP4 K holds the same A and B bytes; its scale factors are 4x
+        smaller and use the front of each NVFP4 scale-factor stage.
+        """
+        if self.quant_kind is not QuantKind.nvfp4:
+            raise ValueError("The fused shared expert runs beside NVFP4 routed tiles only.")
+        shared_kind = QuantKind.mxfp8_e4m3
+        self.shared_quant_kind = shared_kind
+        self.shared_mma_tiler_mnk = (self.mma_tiler_mnk[0], self.mma_tiler_mnk[1], self.mma_tiler_mnk[2] // 2)
+        self.shared_mma_instruction_mnk = (
+            self.mma_instruction_mnk[0],
+            self.mma_instruction_mnk[1],
+            shared_kind.instruction_k(self.mma_k_mode),
+        )
+        self.shared_sfb_instruction_shape_mnk = (
+            self.sfb_instruction_shape_mnk[0],
+            self.sfb_instruction_shape_mnk[1],
+            self.shared_mma_instruction_mnk[2],
+        )
+        self.shared_mma_tiler_sfb = (
+            self.shared_sfb_instruction_shape_mnk[0],
+            self.shared_sfb_instruction_shape_mnk[1],
+            self.shared_mma_tiler_mnk[2],
+        )
+        if self.shared_mma_tiler_mnk[2] // self.shared_mma_instruction_mnk[2] != self.num_mma_instructions_per_ab_stage:
+            raise ValueError("The shared expert's K tile must hold as many MMA instructions as the routed one.")
+        for name, extent in (
+            ("hidden_size", self.hidden_size),
+            ("shared_intermediate_size", self.shared_intermediate_size),
+        ):
+            if not isinstance(extent, int) or extent % self.shared_mma_tiler_mnk[2] != 0:
+                raise ValueError(
+                    f"The fused shared expert requires a static {name} divisible by "
+                    f"{self.shared_mma_tiler_mnk[2]}, got {extent}."
+                )
+        shared_instruction = Tcgen05MmaInstruction(
+            a_type=shared_kind.weight_dtype,
+            b_type=shared_kind.activation_dtype,
+            acc_type=self.acc_dtype,
+            instruction_mnk=self.shared_mma_instruction_mnk,
+            participates=self.mma_cta_count,
+            sfa_type=shared_kind.sf_dtype,
+            sfb_type=shared_kind.sf_dtype,
+            sf_vec_size=shared_kind.sf_vec_size,
+        )
+        major_modes = (self.a_major_mode, self.b_major_mode)
+        routed_regions = make_smem_layouts(self.mma_instruction, self.mma_tiler_mnk, 1, major_modes, self.architecture)
+        shared_regions = make_smem_layouts(
+            shared_instruction, self.shared_mma_tiler_mnk, 1, major_modes, self.architecture
+        )
+        shared_sfb_instruction = Tcgen05MmaInstruction(
+            a_type=shared_kind.weight_dtype,
+            b_type=shared_kind.activation_dtype,
+            acc_type=self.acc_dtype,
+            instruction_mnk=self.shared_sfb_instruction_shape_mnk,
+            participates=1,
+            sfa_type=shared_kind.sf_dtype,
+            sfb_type=shared_kind.sf_dtype,
+            sf_vec_size=shared_kind.sf_vec_size,
+        )
+        independent_sfb_region = make_smem_layouts(
+            shared_sfb_instruction, self.shared_mma_tiler_sfb, 1, major_modes, self.architecture
+        )[3]
+        if (
+            independent_sfb_region.shape != shared_regions[3].shape
+            or independent_sfb_region.stride != shared_regions[3].stride
+            or independent_sfb_region.nbytes != shared_regions[3].nbytes
+        ):
+            raise ValueError("The shared expert's independent SFB plan does not match its MMA's SFB operand.")
+        for name, routed_region, shared_region, same_size in zip(
+            ("A", "B", "SFA", "SFB"), routed_regions, shared_regions, (True, True, False, False)
+        ):
+            fits = shared_region.nbytes == routed_region.nbytes if same_size else shared_region.nbytes <= routed_region.nbytes
+            if not fits:
+                raise ValueError(
+                    f"The shared expert's {name} stage ({shared_region.nbytes} B) does not fit the "
+                    f"routed {name} stage ({routed_region.nbytes} B)."
+                )
+        a_bytes, b_bytes, sfa_bytes, sfb_bytes = (region.nbytes * self.mma_cta_count for region in shared_regions)
+        self.shared_weight_tx_count = a_bytes + sfa_bytes
+        self.shared_token_tx_count = b_bytes + sfb_bytes
+        if (self.shared_weight_tx_count + self.shared_token_tx_count) % 2 != 0:
+            raise ValueError("The shared expert's AB transaction bytes must split evenly across two arrivals.")
+        self.shared_ab_tx_count_per_producer = (self.shared_weight_tx_count + self.shared_token_tx_count) // 2
+        shared_sf_k = self.shared_mma_tiler_mnk[2] // shared_kind.sf_vec_size
+        if shared_sf_k > self.num_sfa_tmem_cols or max(self.cta_tile_n // 128, 1) * shared_sf_k > self.num_sfb_tmem_cols:
+            raise ValueError("The shared expert's scale factors do not fit the routed TMEM plan.")
 
     def _plan_gather_geometry(self) -> None:
         """Derive the interleaved gather4 ownership and check its preconditions.
@@ -359,6 +489,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         smem_workspace.register_mbarrier(self.acc_pipeline_mbarriers_region, self.num_accumulator_pipeline_stages * 2)
         smem_workspace.register_mbarrier(self.tmem_deallocation_mbarrier_region, 1)
         smem_workspace.register_tensor(self.tmem_holding_buffer_region, cutlass.Int32, (1,), byte_alignment=8)
+        if self.weight_scale_codes:
+            smem_workspace.register_mbarrier(self.scale_code_mbarriers_region, self.num_weight_ab_stages)
+            smem_workspace.register_tensor(
+                self.scale_code_meta_region, cutlass.Int32, (self.num_weight_ab_stages,), byte_alignment=4
+            )
 
     def _select_ab_stage_plan(self) -> None:
         stage_one_regions = make_smem_layouts(
@@ -397,6 +532,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         # plan pays that once for all four operands; the split plan pays it twice,
         # which is the only overhead the split introduces.
         weight_stage_cost_bytes = stage_one_regions[0].nbytes + stage_one_regions[2].nbytes + 2 * mbarrier_bytes
+        if self.weight_scale_codes:
+            # The stage's code barrier and its meta word.
+            weight_stage_cost_bytes += mbarrier_bytes + 4
         token_stage_cost_bytes = stage_one_regions[1].nbytes + stage_one_regions[3].nbytes + 2 * mbarrier_bytes
 
         if self.uses_asymmetric_ab_stages:
@@ -526,6 +664,147 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                     f"{planned_region.shape}:{planned_region.stride}, CuTe "
                     f"{materialized_layout.shape}:{materialized_layout.stride}."
                 )
+        if self.fuse_shared:
+            self._materialize_shared_codegen_members()
+
+    def make_shared_tiled_mma(self) -> cute.TiledMma:
+        """Create a context-local SM107 MXFP8 MMA object for the shared expert's tiles."""
+        cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
+        shared_kind = self.shared_quant_kind
+        return sm107_utils.make_blockscaled_trivial_tiled_mma(
+            shared_kind.weight_dtype,
+            shared_kind.activation_dtype,
+            self.a_major_mode,
+            self.b_major_mode,
+            shared_kind.sf_dtype,
+            shared_kind.sf_vec_size,
+            cta_group,
+            self.shared_mma_instruction_mnk,
+        )
+
+    def _materialize_shared_codegen_members(self) -> None:
+        """Build the MXFP8 MMA and the FP8 views of the NVFP4 stage buffers."""
+        shared_kind = self.shared_quant_kind
+        self.shared_tiled_mma = self.make_shared_tiled_mma()
+        self.shared_tiled_mma_sfb = sm107_utils.make_blockscaled_trivial_tiled_mma(
+            shared_kind.weight_dtype,
+            shared_kind.activation_dtype,
+            self.a_major_mode,
+            self.b_major_mode,
+            shared_kind.sf_dtype,
+            shared_kind.sf_vec_size,
+            tcgen05.CtaGroup.ONE,
+            self.shared_sfb_instruction_shape_mnk,
+        )
+        if self.shared_tiled_mma.thr_id.shape != self.tiled_mma.thr_id.shape:
+            raise ValueError("The shared expert's MMA must span the routed MMA's CTAs.")
+        self.shared_a_smem_composed_layout_staged = sm100_utils.make_smem_layout_a(
+            self.shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.weight_dtype, self.num_weight_ab_stages
+        )
+        self.shared_b_smem_composed_layout_staged = sm100_utils.make_smem_layout_b(
+            self.shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.activation_dtype, self.num_token_ab_stages
+        )
+        # The FP8 scale factors use the front of each NVFP4 stage, so they keep its stage stride.
+        self.shared_sfa_smem_layout_staged = self._restage_sf_layout(
+            blockscaled_utils.make_smem_layout_sfa(
+                self.shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.sf_vec_size, 1
+            ),
+            self.sfa_smem_layout_staged,
+        )
+        self.shared_sfb_smem_layout_staged = self._restage_sf_layout(
+            blockscaled_utils.make_smem_layout_sfb(
+                self.shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.sf_vec_size, 1
+            ),
+            self.sfb_smem_layout_staged,
+        )
+        for tensor_name, shared_layout, routed_layout, routed_dtype, shared_dtype in (
+            (
+                "A",
+                self.shared_a_smem_composed_layout_staged.outer,
+                self.a_smem_layout_staged,
+                self.a_smem_alloc_dtype,
+                shared_kind.weight_dtype,
+            ),
+            (
+                "B",
+                self.shared_b_smem_composed_layout_staged.outer,
+                self.b_smem_layout_staged,
+                self.b_smem_alloc_dtype,
+                shared_kind.activation_dtype,
+            ),
+        ):
+            shared_stage_bits = cute.cosize(cute.slice_(shared_layout, (None, None, None, 0))) * shared_dtype.width
+            routed_stage_bits = cute.cosize(cute.slice_(routed_layout, (None, None, None, 0))) * routed_dtype.width
+            if shared_stage_bits != routed_stage_bits:
+                raise ValueError(
+                    f"The shared expert's {tensor_name} stage spans {shared_stage_bits} bits, the "
+                    f"routed stage {routed_stage_bits}."
+                )
+
+    @staticmethod
+    def _restage_sf_layout(single_stage_layout: cute.Layout, routed_staged_layout: cute.Layout):
+        """Give one-stage scale-factor layout the routed layout's stage count and stride."""
+        stage_layout = cute.make_layout(cute.size(routed_staged_layout, mode=[3]), stride=routed_staged_layout.stride[3])
+        return cute.append(cute.select(single_stage_layout, mode=[0, 1, 2]), stage_layout)
+
+    def prepare_shared_tma_load_params(
+        self,
+        *,
+        fc1_a: cute.Tensor,
+        fc1_sfa: cute.Tensor,
+        fc2_a: cute.Tensor,
+        fc2_sfa: cute.Tensor,
+        fc1_b: cute.Tensor,
+        fc1_sfb: cute.Tensor,
+        fc2_b: cute.Tensor,
+        fc2_sfb: cute.Tensor,
+    ) -> dict:
+        """TMA tensor/atom pairs of the shared expert's gate/up (fc1) and down (fc2) tiles."""
+        a_stage_layout = cute.slice_(self.shared_a_smem_composed_layout_staged, (None, None, None, 0))
+        b_stage_layout = cute.slice_(self.shared_b_smem_composed_layout_staged, (None, None, None, 0))
+        sfa_stage_layout = cute.slice_(self.shared_sfa_smem_layout_staged, (None, None, None, 0))
+        sfb_stage_layout = cute.slice_(self.shared_sfb_smem_layout_staged, (None, None, None, 0))
+        a_operation = sm100_utils.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, self.shared_tiled_mma.thr_id)
+        b_operation = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, self.shared_tiled_mma.thr_id)
+        sfb_operation = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, self.shared_tiled_mma.thr_id)
+        params = {}
+        for name, a_tensor, sfa_tensor in (("fc1", fc1_a, fc1_sfa), ("fc2", fc2_a, fc2_sfa)):
+            params[f"{name}_a_atom"], params[f"{name}_a_tensor"] = cute.nvgpu.make_tiled_tma_atom_A(
+                a_operation,
+                a_tensor,
+                a_stage_layout,
+                self.shared_mma_tiler_mnk,
+                self.shared_tiled_mma,
+                self.cluster_layout_vmnk.shape,
+            )
+            params[f"{name}_sfa_atom"], params[f"{name}_sfa_tensor"] = cute.nvgpu.make_tiled_tma_atom_A(
+                a_operation,
+                sfa_tensor,
+                sfa_stage_layout,
+                self.shared_mma_tiler_mnk,
+                self.shared_tiled_mma,
+                self.cluster_layout_vmnk.shape,
+                internal_type=cutlass.Uint16,
+            )
+        for name, b_tensor, sfb_tensor in (("fc1", fc1_b, fc1_sfb), ("fc2", fc2_b, fc2_sfb)):
+            params[f"{name}_b_atom"], params[f"{name}_b_tensor"] = cute.nvgpu.make_tiled_tma_atom_B(
+                b_operation,
+                b_tensor,
+                b_stage_layout,
+                self.shared_mma_tiler_mnk,
+                self.shared_tiled_mma,
+                self.cluster_layout_vmnk.shape,
+            )
+            params[f"{name}_sfb_atom"], params[f"{name}_sfb_tensor"] = cute.nvgpu.make_tiled_tma_atom_B(
+                sfb_operation,
+                sfb_tensor,
+                sfb_stage_layout,
+                self.shared_mma_tiler_sfb,
+                self.shared_tiled_mma_sfb,
+                self.cluster_layout_sfb_vmnk.shape,
+                internal_type=cutlass.Uint16,
+            )
+        return params
 
     def prepare_tma_load_params(
         self,
@@ -675,7 +954,42 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         )
         self.fc1_k_tile_count = ceil_div(bound_hidden_size, self.mma_tile_k)
         self.fc2_k_tile_count = ceil_div(bound_intermediate_gateup_size // 2, self.mma_tile_k)
+        if cutlass.const_expr(self.weight_scale_codes):
+            self.scale_code_meta = smem_workspace.tensor(self.scale_code_meta_region, smem_base)
+            self.sfa_smem_address = smem_workspace.ptr(self.sfa_smem_tensor_region, smem_base).toint()
+            # 128-row CTA tiles per expert: FC1's rows are the gate/up outputs, FC2's the hidden ones.
+            self.fc1_code_m_tiles = bound_intermediate_gateup_size // scale_codes.CTA_ROWS
+            self.fc2_code_m_tiles = bound_hidden_size // scale_codes.CTA_ROWS
         self.sfb_vmnk_coord = (0, cta_coord_in_cluster[0], cta_coord_in_cluster[1], cta_coord_in_cluster[2])
+        if cutlass.const_expr(self.fuse_shared):
+            shared_tile_k = self.shared_mma_tiler_mnk[2]
+            self.shared_fc1_k_tile_count = self.hidden_size // shared_tile_k
+            self.shared_fc2_k_tile_count = self.shared_intermediate_size // shared_tile_k
+            shared_kind = self.shared_quant_kind
+            for name, region_name, layout, dtype in (
+                ("a", self.a_smem_tensor_region, self.shared_a_smem_composed_layout_staged, shared_kind.weight_dtype),
+                ("b", self.b_smem_tensor_region, self.shared_b_smem_composed_layout_staged, shared_kind.activation_dtype),
+                ("sfa", self.sfa_smem_tensor_region, self.shared_sfa_smem_layout_staged, shared_kind.sf_dtype),
+                ("sfb", self.sfb_smem_tensor_region, self.shared_sfb_smem_layout_staged, shared_kind.sf_dtype),
+            ):
+                setattr(
+                    self,
+                    f"shared_{name}_smem_tensor",
+                    self._alias_smem_tensor(smem_workspace, smem_base, region_name, layout, dtype),
+                )
+
+    @staticmethod
+    def _alias_smem_tensor(smem_workspace, smem_base, region_name, layout, dtype) -> cute.Tensor:
+        """View one routed stage buffer through another element type and layout."""
+        is_composed = hasattr(layout, "outer")
+        pointer = cute.make_ptr(
+            dtype,
+            smem_base.toint() + smem_workspace.offset(region_name),
+            smem_base.memspace,
+            assumed_align=smem_workspace.byte_alignment(region_name),
+            swizzle_=layout.inner if is_composed else None,
+        )
+        return cute.make_tensor(pointer, layout.outer if is_composed else layout)
 
     @cute.jit
     def create_ab_pipeline(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> pipeline.PipelineAsync:
@@ -687,7 +1001,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         Gather-B never arrives: it only lets its completions decrement the byte
         count that TMA-B already registered.
         """
-        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 2)
+        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 2 + self._scale_decode_arrivals())
         num_tma_consumers = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_tma_consumers)
         return pipeline.PipelineTmaUmma.create(
@@ -708,7 +1022,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         issues -- unlike the shared pipeline, where two producers each register
         half of a combined count that matches neither warp's traffic.
         """
-        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
+        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1 + self._scale_decode_arrivals())
         num_tma_consumers = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_tma_consumers)
         return pipeline.PipelineTmaUmma.create(
@@ -743,6 +1057,21 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             defer_sync=True,
         )
 
+    def _scale_decode_arrivals(self) -> int:
+        """Extra arrivals on a weight stage's full barrier: one decode warpgroup per CTA of the MMA pair."""
+        return self.mma_cta_count if self.weight_scale_codes else 0
+
+    def create_scale_code_barriers(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer):
+        """Per weight stage, the barrier TMA-A's code chunk (or a bare arrival) completes for the decode warpgroup."""
+        if not self.weight_scale_codes:
+            return None
+        return pipeline.MbarrierArray(
+            barrier_storage=smem_workspace.ptr(self.scale_code_mbarriers_region, smem_base),
+            num_stages=self.num_weight_ab_stages,
+            agent=(pipeline.PipelineOp.TmaLoad, pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)),
+            tx_count=scale_codes.CHUNK_BYTES,
+        )
+
     @cute.jit
     def create_acc_pipeline(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer):
         """Create the UMMA-to-epilogue accumulator pipeline."""
@@ -774,11 +1103,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             arch=self.architecture,
         )
 
-    def _s2t_copy_and_partition(self, smem_tensor: cute.Tensor, tmem_tensor: cute.Tensor):
+    def _s2t_copy_and_partition(self, smem_tensor: cute.Tensor, tmem_tensor: cute.Tensor, sf_dtype=None):
         compact_smem_tensor = cute.filter_zeros(smem_tensor)
         compact_tmem_tensor = cute.filter_zeros(tmem_tensor)
         cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
-        copy_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(cta_group), self.sf_dtype)
+        copy_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(cta_group), self.sf_dtype if sf_dtype is None else sf_dtype)
         tiled_copy = tcgen05.make_s2t_copy(copy_atom, compact_tmem_tensor)
         thread_copy = tiled_copy.get_slice(0)
 
@@ -815,8 +1144,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         kernel_extension: BlockScaledSwapAbFc12Extension,
         trigger_dependents_when_drained: bool = False,
         progress_mbarrier=None,
+        shared_params: Optional[dict] = None,
+        scale_code_barriers=None,
+        scale_code_bases: Optional[Tuple[Int64, Int64]] = None,
     ) -> None:
-        """Run the TMA-A warp that loads weights and their scale factors."""
+        """Run the TMA-A warp that loads weights and their scale factors (their code chunks with
+        ``weight_scale_codes``)."""
         multicast_mask = None
         if cutlass.const_expr(self.is_a_mcast or self.use_2cta_instrs):
             multicast_mask = tma_multicast_mask(
@@ -836,7 +1169,36 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 cute.arch.mbarrier_arrive(progress_mbarrier)
         while work_tile.is_valid_tile:
             is_fc1 = work_tile.phase == Int32(BlockPhase.Linear1)
-            if is_fc1:
+            if self._is_shared_tile(work_tile):
+                if cutlass.const_expr(self.fuse_shared):
+                    iket.range_push("tma_weight_shared")
+                    if work_tile.phase == Int32(BlockPhase.SharedLinear1):
+                        ab_pipeline_state = self._load_shared_weight_tile(
+                            work_tile,
+                            ab_pipeline,
+                            ab_pipeline_state,
+                            multicast_mask,
+                            shared_params["fc1_a_tensor"],
+                            shared_params["fc1_a_atom"],
+                            shared_params["fc1_sfa_tensor"],
+                            shared_params["fc1_sfa_atom"],
+                            self.shared_fc1_k_tile_count,
+                            scale_code_barriers,
+                        )
+                    else:
+                        ab_pipeline_state = self._load_shared_weight_tile(
+                            work_tile,
+                            ab_pipeline,
+                            ab_pipeline_state,
+                            multicast_mask,
+                            shared_params["fc2_a_tensor"],
+                            shared_params["fc2_a_atom"],
+                            shared_params["fc2_sfa_tensor"],
+                            shared_params["fc2_sfa_atom"],
+                            self.shared_fc2_k_tile_count,
+                            scale_code_barriers,
+                        )
+            elif is_fc1:
                 iket.range_push("tma_weight_fc1")
                 k_tile_count = self.fc1_k_tile_count
                 real_a, a_descriptor_ptr = kernel_extension.get_gmem_tensor("a", fc1_tma_a_tensor, work_tile)
@@ -869,10 +1231,20 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 mma_tile_m = kernel_extension.local_tile_m(work_tile) // self.mma_cta_count
                 global_a_slice = partitioned_global_a[(None, mma_tile_m, None, 0)]
                 global_sfa_slice = partitioned_global_sfa[(None, mma_tile_m, None, 0)]
+                code_address = Int64(0)
+                if cutlass.const_expr(self.weight_scale_codes):
+                    code_address = self._scale_code_chunk(
+                        scale_code_bases[0], work_tile, mma_tile_m, self.fc1_code_m_tiles, k_tile_count
+                    )
 
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
                 for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
-                    ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
+                    if cutlass.const_expr(self.weight_scale_codes):
+                        ab_pipeline.producer_acquire(
+                            ab_pipeline_state, empty_status, expected_tx=Int32(self.routed_weight_tx_count)
+                        )
+                    else:
+                        ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
                     tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
                     stage_index = ab_pipeline_state.index
                     ab_pipeline_state.advance()
@@ -886,14 +1258,18 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                         tma_desc_ptr=a_descriptor_ptr,
                         mcast_mask=multicast_mask,
                     )
-                    cute.copy(
-                        fc1_tma_sfa_atom,
-                        global_sfa_slice[(None, k_tile_idx)],
-                        partitioned_smem_sfa[(None, stage_index)],
-                        tma_bar_ptr=tma_barrier,
-                        tma_desc_ptr=sfa_descriptor_ptr,
-                        mcast_mask=multicast_mask,
-                    )
+                    if cutlass.const_expr(self.weight_scale_codes):
+                        self._load_scale_codes(scale_code_barriers, stage_index, code_address)
+                        code_address = code_address + Int64(scale_codes.CHUNK_BYTES)
+                    else:
+                        cute.copy(
+                            fc1_tma_sfa_atom,
+                            global_sfa_slice[(None, k_tile_idx)],
+                            partitioned_smem_sfa[(None, stage_index)],
+                            tma_bar_ptr=tma_barrier,
+                            tma_desc_ptr=sfa_descriptor_ptr,
+                            mcast_mask=multicast_mask,
+                        )
             else:
                 iket.range_push("tma_weight_fc2")
                 k_tile_count = self.fc2_k_tile_count
@@ -927,10 +1303,20 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 mma_tile_m = kernel_extension.local_tile_m(work_tile) // self.mma_cta_count
                 global_a_slice = partitioned_global_a[(None, mma_tile_m, None, 0)]
                 global_sfa_slice = partitioned_global_sfa[(None, mma_tile_m, None, 0)]
+                code_address = Int64(0)
+                if cutlass.const_expr(self.weight_scale_codes):
+                    code_address = self._scale_code_chunk(
+                        scale_code_bases[1], work_tile, mma_tile_m, self.fc2_code_m_tiles, k_tile_count
+                    )
 
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
                 for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
-                    ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
+                    if cutlass.const_expr(self.weight_scale_codes):
+                        ab_pipeline.producer_acquire(
+                            ab_pipeline_state, empty_status, expected_tx=Int32(self.routed_weight_tx_count)
+                        )
+                    else:
+                        ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
                     tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
                     stage_index = ab_pipeline_state.index
                     ab_pipeline_state.advance()
@@ -944,14 +1330,18 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                         tma_desc_ptr=a_descriptor_ptr,
                         mcast_mask=multicast_mask,
                     )
-                    cute.copy(
-                        fc2_tma_sfa_atom,
-                        global_sfa_slice[(None, k_tile_idx)],
-                        partitioned_smem_sfa[(None, stage_index)],
-                        tma_bar_ptr=tma_barrier,
-                        tma_desc_ptr=sfa_descriptor_ptr,
-                        mcast_mask=multicast_mask,
-                    )
+                    if cutlass.const_expr(self.weight_scale_codes):
+                        self._load_scale_codes(scale_code_barriers, stage_index, code_address)
+                        code_address = code_address + Int64(scale_codes.CHUNK_BYTES)
+                    else:
+                        cute.copy(
+                            fc2_tma_sfa_atom,
+                            global_sfa_slice[(None, k_tile_idx)],
+                            partitioned_smem_sfa[(None, stage_index)],
+                            tma_bar_ptr=tma_barrier,
+                            tma_desc_ptr=sfa_descriptor_ptr,
+                            mcast_mask=multicast_mask,
+                        )
 
             iket.range_pop()
             work_tile = sched_consumer.consume_work()
@@ -963,7 +1353,157 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             # No work is left to claim: this CTA's last tile is already in flight, so
             # the polling top-k reduce may become resident while it drains.
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.weight_scale_codes):
+            # Once the next stage is free, its code barrier tells the decode warpgroup that no stage follows.
+            ab_pipeline.sync_object_empty.wait(ab_pipeline_state.index, ab_pipeline_state.phase)
+            self._signal_scale_codes(scale_code_barriers, ab_pipeline_state.index, self.CODE_STOP)
         ab_pipeline.producer_tail(ab_pipeline_state)
+
+    @cute.jit
+    def _scale_code_chunk(self, codes_base: Int64, work_tile, mma_tile_m: Int32, code_m_tiles, k_tile_count) -> Int64:
+        """Address of the code chunk of this CTA's 128-row tile at K tile 0; the K tiles follow one chunk apart.
+        Chunks are stored (expert, 128-row tile, K tile)."""
+        cta_tile_m = mma_tile_m * Int32(self.mma_cta_count) + self.mma_cta_index
+        chunk = (work_tile.expert_idx * Int32(code_m_tiles) + cta_tile_m) * Int32(k_tile_count)
+        return codes_base + Int64(chunk) * Int64(scale_codes.CHUNK_BYTES)
+
+    @cute.jit
+    def _load_scale_codes(self, scale_code_barriers, stage_index: Int32, chunk_address: Int64) -> None:
+        """Bulk-load one code chunk into the tail of the stage's scale-factor buffer it expands into."""
+        barrier = scale_code_barriers.get_barrier(stage_index)
+        with cute.arch.elect_one():
+            self.scale_code_meta[stage_index] = Int32(self.CODE_DECODE)
+            cute.arch.mbarrier_arrive_and_expect_tx(barrier, scale_codes.CHUNK_BYTES)
+            tma_load_1d(
+                self.sfa_smem_tensor.iterator
+                + (stage_index * Int32(scale_codes.SF_STAGE_BYTES) + Int32(scale_codes.CHUNK_OFFSET)),
+                chunk_address,
+                barrier,
+                Int32(scale_codes.CHUNK_BYTES),
+            )
+
+    @cute.jit
+    def _signal_scale_codes(self, scale_code_barriers, stage_index: Int32, meta: int) -> None:
+        """Hand the decode warpgroup a stage without a chunk: one whose scales are not coded, or the end."""
+        with cute.arch.elect_one():
+            self.scale_code_meta[stage_index] = Int32(meta)
+            cute.arch.mbarrier_arrive(scale_code_barriers.get_barrier(stage_index))
+
+    @cute.jit
+    def run_scale_decode(self, *, ab_pipeline: pipeline.PipelineAsync, scale_code_barriers, first_thread: int) -> None:
+        """Run the decode warpgroup (a thread per weight row): expand each weight stage's code chunk into its E4M3
+        scale factors in place, then add this CTA's arrival to the stage's full barrier in the pair's leader CTA."""
+        thread_idx, _, _ = cute.arch.thread_idx()
+        row = thread_idx - Int32(first_thread)
+        # The row's word in each 128x4 scale atom (32x4x4 byte order); a K tile's four atoms lie 512 bytes apart.
+        sf_row_offset = (row % Int32(32)) * Int32(16) + (row // Int32(32)) * Int32(4)
+        leader_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) - self.mma_cta_index
+        stage = Int32(0)
+        phase = Int32(0)
+        active = Boolean(True)
+        while active:
+            cute.arch.mbarrier_wait(scale_code_barriers.get_barrier(stage), phase)
+            meta = self.scale_code_meta[stage]
+            if meta == Int32(self.CODE_STOP):
+                active = Boolean(False)
+            else:
+                if meta == Int32(self.CODE_DECODE):
+                    sf_stage = self.sfa_smem_address + stage * Int32(scale_codes.SF_STAGE_BYTES)
+                    code_word = scale_codes.ld_shared_u32(sf_stage + Int32(scale_codes.CHUNK_OFFSET) + row * Int32(4))
+                    # Every row holds its word before any row overwrites the chunk.
+                    cute.arch.barrier(barrier_id=self.scale_decode_barrier_id, number_of_threads=scale_codes.CTA_ROWS)
+                    scale_codes.expand_scale_row(code_word, sf_stage + sf_row_offset)
+                    # The MMA's scale-factor copy reads the stage through the async proxy.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                # Every row is done with the stage (its meta included) before the stage can be released.
+                cute.arch.barrier(barrier_id=self.scale_decode_barrier_id, number_of_threads=scale_codes.CTA_ROWS)
+                if row == Int32(0):
+                    # CTA scope, as PipelineAsyncUmma's thread producers arrive: a cluster-scope release puts a
+                    # GPU-wide memory barrier on every stage.
+                    cute.arch.mbarrier_arrive(ab_pipeline.sync_object_full.get_barrier(stage), leader_rank)
+                stage = stage + Int32(1)
+                if stage == Int32(self.num_weight_ab_stages):
+                    stage = Int32(0)
+                    phase = phase ^ Int32(1)
+
+    def _is_shared_tile(self, work_tile) -> Boolean:
+        """Whether the tile belongs to the fused shared expert (never, unless it is fused)."""
+        if self.fuse_shared:
+            return work_tile.phase >= Int32(BlockPhase.SharedLinear1)
+        return Boolean(False)
+
+    @cute.jit
+    def _load_shared_weight_tile(
+        self,
+        work_tile,
+        ab_pipeline: pipeline.PipelineAsync,
+        ab_pipeline_state: pipeline.PipelineState,
+        multicast_mask,
+        tma_a_tensor: cute.Tensor,
+        tma_a_atom: cute.CopyAtom,
+        tma_sfa_tensor: cute.Tensor,
+        tma_sfa_atom: cute.CopyAtom,
+        k_tile_count: int,
+        scale_code_barriers=None,
+    ) -> pipeline.PipelineState:
+        """Load every K tile of one shared-expert weight tile and its scale factors."""
+        a_cta_layout = cute.make_layout(cute.slice_(self.cluster_layout_vmnk, (0, 0, None, 0)).shape)
+        thread_mma = self.shared_tiled_mma.get_slice(self.mma_cta_index)
+        weight_tiler = cute.slice_(self.shared_mma_tiler_mnk, (None, 0, None))
+        global_a = cute.local_tile(tma_a_tensor, weight_tiler, (None, None, None))
+        global_sfa = cute.local_tile(tma_sfa_tensor, weight_tiler, (None, None, None))
+        partitioned_smem_a, partitioned_global_a = cpasync.tma_partition(
+            tma_a_atom,
+            self.main_vmnk_coord[2],
+            a_cta_layout,
+            cute.group_modes(self.shared_a_smem_tensor, 0, 3),
+            cute.group_modes(thread_mma.partition_A(global_a), 0, 3),
+        )
+        partitioned_smem_sfa, partitioned_global_sfa = cpasync.tma_partition(
+            tma_sfa_atom,
+            self.main_vmnk_coord[2],
+            a_cta_layout,
+            cute.group_modes(self.shared_sfa_smem_tensor, 0, 3),
+            cute.group_modes(thread_mma.partition_A(global_sfa), 0, 3),
+        )
+        partitioned_smem_sfa = cute.filter_zeros(partitioned_smem_sfa)
+        partitioned_global_sfa = cute.filter_zeros(partitioned_global_sfa)
+
+        mma_tile_m = work_tile.tile_m_idx // self.mma_cta_count
+        global_a_slice = partitioned_global_a[(None, mma_tile_m, None, 0)]
+        global_sfa_slice = partitioned_global_sfa[(None, mma_tile_m, None, 0)]
+        # The split plan's weight pipeline expects only this warp's bytes; the shared plan
+        # splits one stage's expectation evenly between TMA-A and TMA-B.
+        if cutlass.const_expr(self.uses_asymmetric_ab_stages):
+            expected_tx = Int32(self.shared_weight_tx_count)
+        else:
+            expected_tx = Int32(self.shared_ab_tx_count_per_producer)
+
+        empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+        for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+            ab_pipeline.producer_acquire(ab_pipeline_state, empty_status, expected_tx=expected_tx)
+            tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
+            stage_index = ab_pipeline_state.index
+            ab_pipeline_state.advance()
+            if k_tile_idx + 1 < k_tile_count:
+                empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+            cute.copy(
+                tma_a_atom,
+                global_a_slice[(None, k_tile_idx)],
+                partitioned_smem_a[(None, stage_index)],
+                tma_bar_ptr=tma_barrier,
+                mcast_mask=multicast_mask,
+            )
+            cute.copy(
+                tma_sfa_atom,
+                global_sfa_slice[(None, k_tile_idx)],
+                partitioned_smem_sfa[(None, stage_index)],
+                tma_bar_ptr=tma_barrier,
+                mcast_mask=multicast_mask,
+            )
+            if cutlass.const_expr(self.weight_scale_codes):
+                self._signal_scale_codes(scale_code_barriers, stage_index, self.CODE_PASS)
+        return ab_pipeline_state
 
     @cute.jit
     def run_tma_b(
@@ -984,6 +1524,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         fc1_sf_ready_pointer: cute.Pointer,
         expert_sizes: cute.Tensor,
         fc1_sf_parts_per_block: int = 1,
+        shared_params: Optional[dict] = None,
+        shared_fc1_done_counter_pointer: Optional[cute.Pointer] = None,
+        shared_fc2_spin_threshold: Optional[int] = None,
+        shared_input_ready_pointer: Optional[cute.Pointer] = None,
+        shared_input_ready_target: int = 0,
     ) -> None:
         """Run the TMA-B warp: FC1 scale factors only, FC2 token data and scale factors.
 
@@ -1012,10 +1557,56 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         thread_mma = self.tiled_mma.get_slice(self.mma_cta_index)
         thread_mma_sfb = self.tiled_mma_sfb.get_slice(self.mma_cta_index)
 
+        if cutlass.const_expr(self.fuse_shared):
+            shared_input_pending = Boolean(True)
         work_tile = sched_consumer.consume_work()
         while work_tile.is_valid_tile:
             is_fc1 = work_tile.phase == Int32(BlockPhase.Linear1)
-            if is_fc1:
+            if self._is_shared_tile(work_tile):
+                if cutlass.const_expr(self.fuse_shared):
+                    iket.range_push("tma_token_shared")
+                    if work_tile.phase == Int32(BlockPhase.SharedLinear1):
+                        if shared_input_pending:
+                            # The quant launch's CTAs each release one count (shared_input_quant.py).
+                            spin_wait(
+                                shared_input_ready_pointer,
+                                lambda value: value == Int32(shared_input_ready_target),
+                                scope="gpu",
+                            )
+                            cute.arch.fence_proxy("async.global")
+                            shared_input_pending = Boolean(False)
+                        ab_pipeline_state = self._load_shared_token_tile(
+                            work_tile,
+                            ab_pipeline,
+                            ab_pipeline_state,
+                            shared_params["fc1_b_tensor"],
+                            shared_params["fc1_b_atom"],
+                            shared_params["fc1_sfb_tensor"],
+                            shared_params["fc1_sfb_atom"],
+                            b_multicast_mask,
+                            sfb_multicast_mask,
+                            self.shared_fc1_k_tile_count,
+                        )
+                    else:
+                        # The gate/up tiles of this token block must all be stored first.
+                        spin_wait(
+                            shared_fc1_done_counter_pointer + work_tile.tile_n_idx,
+                            lambda value: value >= Int32(shared_fc2_spin_threshold),
+                            sleep_cycles=500,
+                        )
+                        ab_pipeline_state = self._load_shared_token_tile(
+                            work_tile,
+                            ab_pipeline,
+                            ab_pipeline_state,
+                            shared_params["fc2_b_tensor"],
+                            shared_params["fc2_b_atom"],
+                            shared_params["fc2_sfb_tensor"],
+                            shared_params["fc2_sfb_atom"],
+                            b_multicast_mask,
+                            sfb_multicast_mask,
+                            self.shared_fc2_k_tile_count,
+                        )
+            elif is_fc1:
                 iket.range_push("tma_token_fc1")
                 iket.range_push("tma_b.wait_expert_sf_ready")
                 expert_idx = work_tile.expert_idx
@@ -1047,7 +1638,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
 
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
                 for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
-                    ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
+                    if cutlass.const_expr(self.weight_scale_codes and not self.uses_asymmetric_ab_stages):
+                        # TMA-A registers only the weight bytes, so this warp registers all of its own.
+                        ab_pipeline.producer_acquire(
+                            ab_pipeline_state, empty_status, expected_tx=Int32(self.routed_token_tx_count)
+                        )
+                    else:
+                        ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
                     tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
                     stage_index = ab_pipeline_state.index
                     # TMA-B has waited for this AB stage to become empty and
@@ -1122,7 +1719,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
 
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
                 for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
-                    ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
+                    if cutlass.const_expr(self.weight_scale_codes and not self.uses_asymmetric_ab_stages):
+                        # TMA-A registers only the weight bytes, so this warp registers all of its own.
+                        ab_pipeline.producer_acquire(
+                            ab_pipeline_state, empty_status, expected_tx=Int32(self.routed_token_tx_count)
+                        )
+                    else:
+                        ab_pipeline.producer_acquire(ab_pipeline_state, empty_status)
                     tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
                     stage_index = ab_pipeline_state.index
                     ab_pipeline_state.advance()
@@ -1150,6 +1753,84 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         ab_pipeline.producer_tail(ab_pipeline_state)
 
     @cute.jit
+    def _load_shared_token_tile(
+        self,
+        work_tile,
+        ab_pipeline: pipeline.PipelineAsync,
+        ab_pipeline_state: pipeline.PipelineState,
+        tma_b_tensor: cute.Tensor,
+        tma_b_atom: cute.CopyAtom,
+        tma_sfb_tensor: cute.Tensor,
+        tma_sfb_atom: cute.CopyAtom,
+        b_multicast_mask,
+        sfb_multicast_mask,
+        k_tile_count: int,
+    ) -> pipeline.PipelineState:
+        """Load every K tile of one shared-expert token tile and its scale factors."""
+        b_cta_layout = cute.make_layout(cute.slice_(self.cluster_layout_vmnk, (0, None, 0, 0)).shape)
+        sfb_cta_layout = cute.make_layout(cute.slice_(self.cluster_layout_sfb_vmnk, (0, None, 0, 0)).shape)
+        thread_mma = self.shared_tiled_mma.get_slice(self.mma_cta_index)
+        thread_mma_sfb = self.shared_tiled_mma_sfb.get_slice(self.mma_cta_index)
+        # A runtime token offset gives both branches below the same coordinate type.
+        real_b = cute.domain_offset((Int32(0), 0, 0), tma_b_tensor)
+        if cutlass.const_expr(self.use_2cta_instrs):
+            if not self.is_leader_cta:
+                load_shift = dynamic_mainloop.compute_non_leader_cta_load_shift(
+                    valid_tokens_in_tile=work_tile.valid_tokens_in_cta_tile, mma_tiler_n=self.mma_tiler_mnk[1]
+                )
+                real_b = cute.domain_offset((load_shift, 0, 0), real_b)
+        global_b = cute.local_tile(real_b, cute.slice_(self.shared_mma_tiler_mnk, (0, None, None)), (None, None, None))
+        global_sfb = cute.local_tile(
+            tma_sfb_tensor, cute.slice_(self.shared_mma_tiler_sfb, (0, None, None)), (None, None, None)
+        )
+        partitioned_smem_b, partitioned_global_b = cpasync.tma_partition(
+            tma_b_atom,
+            self.main_vmnk_coord[1],
+            b_cta_layout,
+            cute.group_modes(self.shared_b_smem_tensor, 0, 3),
+            cute.group_modes(thread_mma.partition_B(global_b), 0, 3),
+        )
+        partitioned_smem_sfb, partitioned_global_sfb = cpasync.tma_partition(
+            tma_sfb_atom,
+            self.sfb_vmnk_coord[1],
+            sfb_cta_layout,
+            cute.group_modes(self.shared_sfb_smem_tensor, 0, 3),
+            cute.group_modes(thread_mma_sfb.partition_B(global_sfb), 0, 3),
+        )
+        partitioned_smem_sfb = cute.filter_zeros(partitioned_smem_sfb)
+        partitioned_global_sfb = cute.filter_zeros(partitioned_global_sfb)
+        global_b_slice = partitioned_global_b[(None, work_tile.tile_n_idx, None, 0)]
+        global_sfb_slice = partitioned_global_sfb[(None, work_tile.tile_n_idx, None, 0)]
+        if cutlass.const_expr(self.uses_asymmetric_ab_stages):
+            expected_tx = Int32(self.shared_token_tx_count)
+        else:
+            expected_tx = Int32(self.shared_ab_tx_count_per_producer)
+
+        empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+        for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+            ab_pipeline.producer_acquire(ab_pipeline_state, empty_status, expected_tx=expected_tx)
+            tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
+            stage_index = ab_pipeline_state.index
+            ab_pipeline_state.advance()
+            if k_tile_idx + 1 < k_tile_count:
+                empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
+            cute.copy(
+                tma_b_atom,
+                global_b_slice[(None, k_tile_idx)],
+                partitioned_smem_b[(None, stage_index)],
+                tma_bar_ptr=tma_barrier,
+                mcast_mask=b_multicast_mask,
+            )
+            cute.copy(
+                tma_sfb_atom,
+                global_sfb_slice[(None, k_tile_idx)],
+                partitioned_smem_sfb[(None, stage_index)],
+                tma_bar_ptr=tma_barrier,
+                mcast_mask=sfb_multicast_mask,
+            )
+        return ab_pipeline_state
+
+    @cute.jit
     def run_tma_gather_b1(
         self,
         *,
@@ -1159,8 +1840,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         ab_pipeline_state: pipeline.PipelineState,
         sched_consumer: SchedulerConsumer,
         gather_warp_idx: Int32,
+        routed_input_waits=None,
     ) -> None:
         """Gather dense-order FC1 activations directly into B SMEM.
+
+        ``routed_input_waits`` (fused shared expert) waits for the dispatched tokens before the first
+        routed FC1 tile instead of before the loop, so the shared expert's tiles go first.
 
         Every CTA of the B multicast group issues its share and multicasts it to
         the whole group, so the group mask is the ordinary ``"b"`` mask each CTA
@@ -1186,11 +1871,30 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 self.cluster_shape_mn, None, self.cta_coord_in_cluster, None, self.use_2cta_instrs, "b"
             )
         issuing_unit = self.main_vmnk_coord[1] * Int32(self.num_gather_b_warps) + gather_warp_idx
+        if cutlass.const_expr(routed_input_waits is not None):
+            routed_inputs_pending = Boolean(True)
 
         work_tile = sched_consumer.consume_work()
         while work_tile.is_valid_tile:
             is_fc1 = work_tile.phase == Int32(BlockPhase.Linear1)
-            if is_fc1:
+            if self._is_shared_tile(work_tile):
+                if cutlass.const_expr(self.fuse_shared):
+                    iket.range_push("tma_gather_b1_shared_advance")
+                    shared_k_tile_count = Int32(self.shared_fc2_k_tile_count)
+                    if work_tile.phase == Int32(BlockPhase.SharedLinear1):
+                        shared_k_tile_count = Int32(self.shared_fc1_k_tile_count)
+                    advanced_index = ab_pipeline_state.index + shared_k_tile_count
+                    stage_count = Int32(ab_pipeline_state.stages)
+                    wrap_count = advanced_index // stage_count
+                    ab_pipeline_state._index = advanced_index % stage_count
+                    ab_pipeline_state._phase = ab_pipeline_state.phase ^ (wrap_count & Int32(1))
+                    ab_pipeline_state._count += shared_k_tile_count
+                    iket.range_pop()
+            elif is_fc1:
+                if cutlass.const_expr(routed_input_waits is not None):
+                    if routed_inputs_pending:
+                        routed_input_waits()
+                        routed_inputs_pending = Boolean(False)
                 iket.range_push("tma_gather_b1_fc1")
                 tile_pool_base = work_tile.cumulative_data_physical_row + work_tile.tile_n_idx * Int32(self.cta_tile_n)
                 # The MMA issues a dynamic instruction N, so under two-CTA
@@ -1258,6 +1962,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 iket.range_pop()
 
             work_tile = sched_consumer.consume_work()
+        if cutlass.const_expr(routed_input_waits is not None):
+            # Also without routed tiles: the tail resets these flags once every CTA has arrived.
+            if routed_inputs_pending:
+                routed_input_waits()
 
     @cute.jit
     def run_mma(
@@ -1305,6 +2013,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         tiled_copy_sfb, partitioned_smem_sfb, partitioned_tmem_sfb = self._s2t_copy_and_partition(
             self.sfb_smem_tensor, tmem_sfb
         )
+        shared_operands = self._make_shared_mma_operands(accumulator_pointer)
 
         acc_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_accumulator_pipeline_stages
@@ -1330,7 +2039,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                     use_n128_sfb_mapping = round_up(work_tile.valid_tokens_in_cta_tile, 16) <= Int32(128)
 
                 acc_pipeline.producer_acquire(acc_producer_state)
-                if use_n128_sfb_mapping:
+                if self._is_shared_tile(work_tile):
+                    if cutlass.const_expr(self.fuse_shared):
+                        ab_pipeline_state, _ = self._issue_shared_mma_tile(
+                            shared_operands, work_tile, accumulator, ab_pipeline, ab_pipeline_state, None, None
+                        )
+                elif use_n128_sfb_mapping:
                     next_ab_pipeline_state = ab_pipeline_state.clone()
                     next_ab_pipeline_state.advance()
                     full_status = ab_pipeline.consumer_try_wait(ab_pipeline_state)
@@ -1480,6 +2194,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         tiled_copy_sfb, partitioned_smem_sfb, partitioned_tmem_sfb = self._s2t_copy_and_partition(
             self.sfb_smem_tensor, tmem_sfb
         )
+        shared_operands = self._make_shared_mma_operands(accumulator_pointer)
 
         acc_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_accumulator_pipeline_stages
@@ -1497,79 +2212,202 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             if self.is_leader_cta:
                 accumulator = accumulator_base[(None, None, accumulator_stage_index)]
                 accumulator = cute.tiled_divide(accumulator, accumulator.shape)
-                # At tile N 256 a dynamic extent of 128 or less makes the SFB TMEM
-                # window compact, so its two K halves come from a different pair of
-                # SMEM rest coordinates than the full-width case. Tested inside the
-                # loop rather than around it, which ``run_mma`` does to keep its
-                # state machine out of the branch: the predicate is warp-uniform
-                # and this loop has no state machine to duplicate.
-                use_n128_sfb_mapping = False
-                if cutlass.const_expr(self.quant_kind == QuantKind.nvfp4 and self.cta_tile_n == 256):
-                    use_n128_sfb_mapping = round_up(work_tile.valid_tokens_in_cta_tile, 16) <= Int32(128)
+                if self._is_shared_tile(work_tile):
+                    if cutlass.const_expr(self.fuse_shared):
+                        acc_pipeline.producer_acquire(acc_producer_state)
+                        weight_pipeline_state, token_pipeline_state = self._issue_shared_mma_tile(
+                            shared_operands,
+                            work_tile,
+                            accumulator,
+                            weight_pipeline,
+                            weight_pipeline_state,
+                            token_pipeline,
+                            token_pipeline_state,
+                        )
+                        acc_pipeline.producer_commit(acc_producer_state)
+                else:
+                    # At tile N 256 a dynamic extent of 128 or less makes the SFB TMEM
+                    # window compact, so its two K halves come from a different pair of
+                    # SMEM rest coordinates than the full-width case. Tested inside the
+                    # loop rather than around it, which ``run_mma`` does to keep its
+                    # state machine out of the branch: the predicate is warp-uniform
+                    # and this loop has no state machine to duplicate.
+                    use_n128_sfb_mapping = False
+                    if cutlass.const_expr(self.quant_kind == QuantKind.nvfp4 and self.cta_tile_n == 256):
+                        use_n128_sfb_mapping = round_up(work_tile.valid_tokens_in_cta_tile, 16) <= Int32(128)
 
-                acc_pipeline.producer_acquire(acc_producer_state)
-                for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
-                    weight_pipeline.consumer_wait(weight_pipeline_state)
-                    token_pipeline.consumer_wait(token_pipeline_state)
+                    acc_pipeline.producer_acquire(acc_producer_state)
+                    for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+                        weight_pipeline.consumer_wait(weight_pipeline_state)
+                        token_pipeline.consumer_wait(token_pipeline_state)
 
-                    weight_stage_coord = (None, None, None, None, weight_pipeline_state.index)
-                    cute.copy(tiled_copy_sfa, partitioned_smem_sfa[weight_stage_coord], partitioned_tmem_sfa)
-                    if use_n128_sfb_mapping:
-                        for instruction_index in cutlass.range_constexpr(self.num_mma_instructions_per_ab_stage):
-                            # Rest_Tiler order: N0K0, N128K0, N0K64, N128K64.
-                            lower_n_lower_k_source_coord = (
-                                None,
-                                0,
-                                None,
-                                instruction_index,
-                                token_pipeline_state.index,
-                            )
-                            cute.copy(
-                                tiled_copy_sfb,
-                                partitioned_smem_sfb[lower_n_lower_k_source_coord],
-                                partitioned_tmem_sfb[(None, 0, None, instruction_index)],
-                            )
-                            lower_n_upper_k_source_coord = (
-                                None,
-                                2,
-                                None,
-                                instruction_index,
-                                token_pipeline_state.index,
-                            )
-                            cute.copy(
-                                tiled_copy_sfb,
-                                partitioned_smem_sfb[lower_n_upper_k_source_coord],
-                                partitioned_tmem_sfb[(None, 1, None, instruction_index)],
-                            )
-                    else:
-                        token_stage_coord = (None, None, None, None, token_pipeline_state.index)
-                        cute.copy(tiled_copy_sfb, partitioned_smem_sfb[token_stage_coord], partitioned_tmem_sfb)
+                        weight_stage_coord = (None, None, None, None, weight_pipeline_state.index)
+                        cute.copy(tiled_copy_sfa, partitioned_smem_sfa[weight_stage_coord], partitioned_tmem_sfa)
+                        if use_n128_sfb_mapping:
+                            for instruction_index in cutlass.range_constexpr(self.num_mma_instructions_per_ab_stage):
+                                # Rest_Tiler order: N0K0, N128K0, N0K64, N128K64.
+                                lower_n_lower_k_source_coord = (
+                                    None,
+                                    0,
+                                    None,
+                                    instruction_index,
+                                    token_pipeline_state.index,
+                                )
+                                cute.copy(
+                                    tiled_copy_sfb,
+                                    partitioned_smem_sfb[lower_n_lower_k_source_coord],
+                                    partitioned_tmem_sfb[(None, 0, None, instruction_index)],
+                                )
+                                lower_n_upper_k_source_coord = (
+                                    None,
+                                    2,
+                                    None,
+                                    instruction_index,
+                                    token_pipeline_state.index,
+                                )
+                                cute.copy(
+                                    tiled_copy_sfb,
+                                    partitioned_smem_sfb[lower_n_upper_k_source_coord],
+                                    partitioned_tmem_sfb[(None, 1, None, instruction_index)],
+                                )
+                        else:
+                            token_stage_coord = (None, None, None, None, token_pipeline_state.index)
+                            cute.copy(tiled_copy_sfb, partitioned_smem_sfb[token_stage_coord], partitioned_tmem_sfb)
 
-                    a_stage_frag = fragment_a[(None, None, None, weight_pipeline_state.index)]
-                    b_stage_frag = fragment_b[(None, None, None, token_pipeline_state.index)]
-                    dynamic_mainloop.issue_dynamic_block_scaled_mma_window(
-                        quant_kind=self.quant_kind,
-                        acc_tensor=accumulator,
-                        a_window_frag=a_stage_frag,
-                        b_window_frag=b_stage_frag,
-                        sfa_window_tensor=tmem_sfa,
-                        sfb_window_tensor=tmem_sfb,
-                        valid_tokens_in_tile=work_tile.valid_tokens_in_cta_tile,
-                        mma_instruction_mnk=self.mma_instruction_mnk,
-                        window_instruction_offset=0,
-                        window_instruction_count=self.num_mma_instructions_per_ab_stage,
-                        first_instruction_accumulate=k_tile_idx != 0,
-                    )
+                        a_stage_frag = fragment_a[(None, None, None, weight_pipeline_state.index)]
+                        b_stage_frag = fragment_b[(None, None, None, token_pipeline_state.index)]
+                        dynamic_mainloop.issue_dynamic_block_scaled_mma_window(
+                            quant_kind=self.quant_kind,
+                            acc_tensor=accumulator,
+                            a_window_frag=a_stage_frag,
+                            b_window_frag=b_stage_frag,
+                            sfa_window_tensor=tmem_sfa,
+                            sfb_window_tensor=tmem_sfb,
+                            valid_tokens_in_tile=work_tile.valid_tokens_in_cta_tile,
+                            mma_instruction_mnk=self.mma_instruction_mnk,
+                            window_instruction_offset=0,
+                            window_instruction_count=self.num_mma_instructions_per_ab_stage,
+                            first_instruction_accumulate=k_tile_idx != 0,
+                        )
 
-                    weight_pipeline.consumer_release(weight_pipeline_state)
-                    token_pipeline.consumer_release(token_pipeline_state)
-                    weight_pipeline_state.advance()
-                    token_pipeline_state.advance()
-                acc_pipeline.producer_commit(acc_producer_state)
+                        weight_pipeline.consumer_release(weight_pipeline_state)
+                        token_pipeline.consumer_release(token_pipeline_state)
+                        weight_pipeline_state.advance()
+                        token_pipeline_state.advance()
+                    acc_pipeline.producer_commit(acc_producer_state)
 
             acc_producer_state.advance()
             work_tile = sched_consumer.consume_work()
         acc_pipeline.producer_tail(acc_producer_state)
+
+    def _make_shared_mma_operands(self, accumulator_pointer) -> Optional[dict]:
+        """MXFP8 fragments and TMEM scale-factor views of the shared expert's tiles; None unless fused.
+
+        Their scale factors use the front of the routed scale-factor TMEM columns.
+        """
+        if not self.fuse_shared:
+            return None
+        shared_kind = self.shared_quant_kind
+        shared_tiled_mma = self.make_shared_tiled_mma()
+        sfa_stage_smem_layout = cute.slice_(
+            blockscaled_utils.make_smem_layout_sfa(
+                shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.sf_vec_size, 1
+            ),
+            (None, None, None, 0),
+        )
+        sfb_stage_smem_layout = cute.slice_(
+            blockscaled_utils.make_smem_layout_sfb(
+                shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.sf_vec_size, 1
+            ),
+            (None, None, None, 0),
+        )
+        tmem_sfa = cute.make_tensor(
+            cute.recast_ptr(accumulator_pointer + self.num_accumulator_tmem_cols, dtype=shared_kind.sf_dtype),
+            blockscaled_utils.make_tmem_layout_sfa(
+                shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.sf_vec_size, sfa_stage_smem_layout
+            ),
+        )
+        tmem_sfb = cute.make_tensor(
+            cute.recast_ptr(
+                accumulator_pointer + self.num_accumulator_tmem_cols + self.num_sfa_tmem_cols,
+                dtype=shared_kind.sf_dtype,
+            ),
+            blockscaled_utils.make_tmem_layout_sfb(
+                shared_tiled_mma, self.shared_mma_tiler_mnk, shared_kind.sf_vec_size, sfb_stage_smem_layout
+            ),
+        )
+        copy_sfa, smem_sfa, tmem_sfa_partition = self._s2t_copy_and_partition(
+            self.shared_sfa_smem_tensor, tmem_sfa, shared_kind.sf_dtype
+        )
+        copy_sfb, smem_sfb, tmem_sfb_partition = self._s2t_copy_and_partition(
+            self.shared_sfb_smem_tensor, tmem_sfb, shared_kind.sf_dtype
+        )
+        return {
+            "fragment_a": shared_tiled_mma.make_fragment_A(self.shared_a_smem_tensor),
+            "fragment_b": shared_tiled_mma.make_fragment_B(self.shared_b_smem_tensor),
+            "tmem_sfa": tmem_sfa,
+            "tmem_sfb": tmem_sfb,
+            "copy_sfa": copy_sfa,
+            "smem_sfa": smem_sfa,
+            "tmem_sfa_partition": tmem_sfa_partition,
+            "copy_sfb": copy_sfb,
+            "smem_sfb": smem_sfb,
+            "tmem_sfb_partition": tmem_sfb_partition,
+        }
+
+    @cute.jit
+    def _issue_shared_mma_tile(
+        self,
+        operands: dict,
+        work_tile,
+        accumulator: cute.Tensor,
+        weight_pipeline: pipeline.PipelineAsync,
+        weight_pipeline_state: pipeline.PipelineState,
+        token_pipeline: Optional[pipeline.PipelineAsync],
+        token_pipeline_state: Optional[pipeline.PipelineState],
+    ):
+        """MXFP8 MMAs over every K tile of one shared-expert tile.
+
+        Without a token pipeline (the shared plan) one stage holds all four operands.
+        """
+        k_tile_count = Int32(self.shared_fc2_k_tile_count)
+        if work_tile.phase == Int32(BlockPhase.SharedLinear1):
+            k_tile_count = Int32(self.shared_fc1_k_tile_count)
+        for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+            weight_pipeline.consumer_wait(weight_pipeline_state)
+            token_stage_index = weight_pipeline_state.index
+            if cutlass.const_expr(token_pipeline is not None):
+                token_pipeline.consumer_wait(token_pipeline_state)
+                token_stage_index = token_pipeline_state.index
+            cute.copy(
+                operands["copy_sfa"],
+                operands["smem_sfa"][(None, None, None, None, weight_pipeline_state.index)],
+                operands["tmem_sfa_partition"],
+            )
+            cute.copy(
+                operands["copy_sfb"],
+                operands["smem_sfb"][(None, None, None, None, token_stage_index)],
+                operands["tmem_sfb_partition"],
+            )
+            dynamic_mainloop.issue_dynamic_block_scaled_mma_window(
+                quant_kind=self.shared_quant_kind,
+                acc_tensor=accumulator,
+                a_window_frag=operands["fragment_a"][(None, None, None, weight_pipeline_state.index)],
+                b_window_frag=operands["fragment_b"][(None, None, None, token_stage_index)],
+                sfa_window_tensor=operands["tmem_sfa"],
+                sfb_window_tensor=operands["tmem_sfb"],
+                valid_tokens_in_tile=work_tile.valid_tokens_in_cta_tile,
+                mma_instruction_mnk=self.shared_mma_instruction_mnk,
+                window_instruction_offset=0,
+                window_instruction_count=self.num_mma_instructions_per_ab_stage,
+                first_instruction_accumulate=k_tile_idx != 0,
+            )
+            weight_pipeline.consumer_release(weight_pipeline_state)
+            weight_pipeline_state.advance()
+            if cutlass.const_expr(token_pipeline is not None):
+                token_pipeline.consumer_release(token_pipeline_state)
+                token_pipeline_state.advance()
+        return weight_pipeline_state, token_pipeline_state
 
 
 __all__ = ["BlockScaledSwapAbFc12MainloopGenSpecialized"]

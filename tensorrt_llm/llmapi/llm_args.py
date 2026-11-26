@@ -2550,7 +2550,7 @@ class MoeConfig(StrictBaseModel):
         default=False,
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
-        "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
+        "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103/SM107, under "
         "attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "
         "ignored otherwise.",
         status="prototype",
@@ -5704,6 +5704,24 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "cache manager V1 ignores it."),
         status="prototype")
 
+    max_num_inflight_kv_loads: Optional[NonNegativeInt] = Field(
+        default=None,
+        description=(
+            "Disaggregated generation workers with the KV cache manager V2: "
+            "up to this many requests per rank whose KV cache is still being "
+            "received are admitted beyond max_batch_size, so a KV transfer "
+            "holds no decode slot and can start while the decode batch is "
+            "full; such a request takes a free slot, in arrival order, once "
+            "its KV has arrived. It is capped so that the GPU KV cache holds "
+            "all admitted requests at max_seq_len below "
+            "kv_cache_config.max_util_for_resume. None or 0 counts them toward "
+            "max_batch_size. Ignored without a cache transceiver, with the KV "
+            "cache manager V1, pipeline or helix parallelism, a hybrid (Mamba) "
+            "cache, a speculative-decoding resource pool or, under the overlap "
+            "scheduler, no sequence-slot headroom; set it on generation "
+            "workers only."),
+        status="prototype")
+
     context_scheduling_policy: ContextSchedulingPolicy = Field(
         default=ContextSchedulingPolicy.FCFS,
         description=(
@@ -5741,6 +5759,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "context_starvation_iterations requires "
                 "context_scheduling_policy='shortest_uncached_first'")
+        return self
+
+    @model_validator(mode="after")
+    def validate_max_num_inflight_kv_loads(self) -> 'SchedulerConfig':
+        if self.max_num_inflight_kv_loads and self.gen_preemption.enabled:
+            raise ValueError(
+                "max_num_inflight_kv_loads cannot be combined with "
+                "gen_preemption")
         return self
 
     def _to_pybind(self) -> _SchedulerConfig:

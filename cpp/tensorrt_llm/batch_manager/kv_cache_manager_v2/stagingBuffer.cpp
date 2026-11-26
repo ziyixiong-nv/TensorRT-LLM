@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -206,12 +207,12 @@ StagingBufferRange* StagingBufferManager::reserve(
         if (hint != mRanges.end() && hint->begin <= offset)
         {
             auto range = std::find_if(hint, mRanges.end(), containsOffset);
-            TLLM_CHECK_DEBUG(range != mRanges.end());
+            KVCM2_CHECK_DEBUG(range != mRanges.end());
             return range;
         }
 
         auto reverseRange = std::find_if(std::make_reverse_iterator(hint), mRanges.rend(), containsOffset);
-        TLLM_CHECK_DEBUG(reverseRange != mRanges.rend());
+        KVCM2_CHECK_DEBUG(reverseRange != mRanges.rend());
         return std::prev(reverseRange.base());
     };
 
@@ -257,7 +258,7 @@ StagingBufferRange* StagingBufferManager::reserve(
             size_t numRunRanges = 0;
             while (runEnd != mRanges.end() && runEnd->retired && !hasSpace(maxSize))
             {
-                TLLM_CHECK_DEBUG(runEnd->begin <= availableEnd);
+                KVCM2_CHECK_DEBUG(runEnd->begin <= availableEnd);
                 availableEnd = runEnd->end;
                 ++runEnd;
                 ++numRunRanges;
@@ -266,27 +267,27 @@ StagingBufferRange* StagingBufferManager::reserve(
             {
                 size_t const usableBytes = std::min(maxSize, availableEnd - dataBegin);
                 size_t const dataSize = usableBytes - usableBytes % sizeGranularity;
-                TLLM_CHECK_DEBUG(dataSize >= minSize);
+                KVCM2_CHECK_DEBUG(dataSize >= minSize);
                 size_t const end = dataBegin + dataSize;
                 auto payloadBegin = splitRange(runBegin, dataBegin);
                 auto payloadEnd = splitRange(payloadBegin, end);
 
                 if (stream.has_value())
                 {
-                    std::vector<CUevent> readyEvents;
+                    std::vector<ReadyEvent> readyEvents;
                     readyEvents.reserve(numRunRanges);
                     for (auto range = payloadBegin; range != payloadEnd; ++range)
                     {
-                        TLLM_CHECK_DEBUG(range->retired);
-                        readyEvents.push_back(range->readyEvent.handle());
+                        KVCM2_CHECK_DEBUG(range->retired);
+                        readyEvents.push_back(range->readyEvent.toWait());
                     }
-                    streamWaitEvents(reinterpret_cast<CudaStream>(*stream), std::move(readyEvents));
+                    streamWaitReadyEvents(reinterpret_cast<CudaStream>(*stream), readyEvents);
                 }
                 else
                 {
                     for (auto range = payloadBegin; range != payloadEnd; ++range)
                     {
-                        TLLM_CHECK_DEBUG(range->retired);
+                        KVCM2_CHECK_DEBUG(range->retired);
                         range->readyEvent.synchronize();
                     }
                 }
@@ -324,8 +325,8 @@ StagingBufferRange* StagingBufferManager::reserve(
 
 void StagingBufferManager::retire(StagingBufferRange* range, CachedCudaEvent readyEvent) noexcept
 {
-    TLLM_CHECK_DEBUG(range != nullptr);
-    TLLM_CHECK_DEBUG(!range->retired);
+    KVCM2_CHECK_DEBUG(range != nullptr);
+    KVCM2_CHECK_DEBUG(!range->retired);
     range->readyEvent = std::move(readyEvent);
     range->retired = true;
 }

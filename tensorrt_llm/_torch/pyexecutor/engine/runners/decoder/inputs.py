@@ -9,7 +9,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from itertools import accumulate
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -420,6 +420,8 @@ class DecoderInputPreparer:
     # The model's decode prologue (RuntimeHooks.decode_prologue), set by the runner.
     decode_prologue: DecodePrologue | None = None
     _spec_overlap_staging = False
+    # Rows per remote-tail chunk run as forced decode verify rows, set by the runner.
+    remote_tail_decode_width = 0
 
     def __init__(
         self,
@@ -1022,16 +1024,17 @@ class DecoderInputPreparer:
         promoted_context_request_ids: frozenset[int],
         runtime_draft_len: int,
         is_dummy: bool,
-    ) -> Literal["steady", "admit"] | None:
+    ) -> tuple[str, int] | None:
         """Check whether the recorded steady one-model MTP decode prepare applies.
 
         The record is only kept by a full pass whose batch consisted of generation
         requests that all verified their previous device drafts or all took their
         first step, plus any CUDA graph padding rows (see _record_steady_mtp).
-        Returns "steady" when the step runs the same requests on the same slots and
-        metadata, "admit" when the model has ``steady_decode_prepare`` and the step's
-        requests all join on that metadata and padding rows (SteadyMtpPrepare.admits),
-        else None.
+        Returns ("steady", 0) when the step runs the same requests on the same slots
+        and metadata, ("admit", 0) when the model has ``steady_decode_prepare`` and the
+        step's requests all join on that metadata and padding rows
+        (SteadyMtpPrepare.admits), ("turnover", joining requests) when requests left the
+        recorded batch and others joined in front (SteadyMtpPrepare.turns_over), else None.
         """
         if (
             steady_mtp is None
@@ -1046,12 +1049,15 @@ class DecoderInputPreparer:
         if steady_mtp.matches(
             requests, attn_metadata, spec_metadata, new_tensors_device, runtime_draft_len
         ):
-            return "steady"
-        if self._config.steady_decode_prepare and steady_mtp.admits(
-            requests, attn_metadata, spec_metadata, runtime_draft_len
-        ):
-            return "admit"
-        return None
+            return "steady", 0
+        if not self._config.steady_decode_prepare:
+            return None
+        if steady_mtp.admits(requests, attn_metadata, spec_metadata, runtime_draft_len):
+            return "admit", 0
+        joined = steady_mtp.turns_over(
+            requests, attn_metadata, spec_metadata, new_tensors_device, runtime_draft_len
+        )
+        return None if joined is None else ("turnover", joined)
 
     @nvtx_range("_apply_steady_mtp_fast_prepare")
     def _apply_steady_mtp_fast_prepare(
@@ -1066,9 +1072,10 @@ class DecoderInputPreparer:
         runtime_draft_len: int,
         gather_context_logits: bool,
         admit: bool = False,
+        joined: int | None = None,
     ) -> PreparedInputs:
-        """Prepare inputs for an unchanged one-model MTP decode batch, or with ``admit``
-        for requests that join on its metadata and padding rows.
+        """Prepare inputs for an unchanged one-model MTP decode batch, ``admit`` for joins on its
+        metadata and padding rows, or ``joined`` for a turnover whose first requests join.
 
         The speculative counterpart of _apply_steady_gen_fast_prepare: one
         kernel writes the device inputs the full pass writes (see
@@ -1086,6 +1093,10 @@ class DecoderInputPreparer:
         if admit:
             steady_mtp.admit(requests)
             for request in requests:
+                request.py_batch_idx = request.py_seq_slot
+        elif joined is not None:
+            steady_mtp.turnover(requests, joined)
+            for request in requests[:joined]:
                 request.py_batch_idx = request.py_seq_slot
         rng_state = None
         rng_rows = steady_mtp.rng_rows()
@@ -1114,6 +1125,7 @@ class DecoderInputPreparer:
                     if rng_state is not None
                     else None
                 ),
+                joined=joined,
             )
         )
         if not admit and steady_mtp.steady_decode_prepare:
@@ -1130,6 +1142,8 @@ class DecoderInputPreparer:
         attn_metadata.num_contexts = 0
         attn_metadata.csa2_remote_tail_mode = None
         attn_metadata.csa2_remote_tail_starts = []
+        if self.remote_tail_decode_width:
+            attn_metadata.csa2_decode_tail_starts = (0,) * len(record.request_ids)
         attn_metadata.num_chunked_ctx_requests = 0
         attn_metadata.kv_cache_params = KVCacheParams(
             use_cache=True,
@@ -1148,7 +1162,9 @@ class DecoderInputPreparer:
                     allow_final_window=self.replays_final_windows_only(),
                 )
         with nvtx_range("steady_mtp_metadata_prepare"):
-            steady_mtp.prepare_attention(attn_metadata, kv_lens, admitted=admit)
+            steady_mtp.prepare_attention(
+                attn_metadata, kv_lens, admitted=admit or joined is not None
+            )
 
         if not use_full_prepare:
             inputs = self._build_unchanged_mtp_inputs(
@@ -1203,14 +1219,14 @@ class DecoderInputPreparer:
             sampling_populated=rng_rows is not None,
         )
         self._record_iter_states(host, scheduled_requests)
-        if admit:
-            # What the full pass of these first steps leaves for the next one.
+        if admit or joined is not None:
+            # What the full pass of these steps leaves for the next one.
             self.previous_request_ids = list(record.request_ids)
             self.has_previous_device_draft = (
                 isinstance(new_tensors_device, SampleStateTensorsSpec)
                 and new_tensors_device.next_draft_tokens is not None
             )
-            self._dspark_prev_covers_batch = False
+            self._dspark_prev_covers_batch = joined == 0
         return PreparedInputs(
             inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
         )
@@ -1386,7 +1402,8 @@ class DecoderInputPreparer:
                     resource_manager,
                     runtime_draft_len,
                     gather_context_logits,
-                    admit=steady_mode == "admit",
+                    admit=steady_mode[0] == "admit",
+                    joined=steady_mode[1] if steady_mode[0] == "turnover" else None,
                 ),
                 scheduled_requests,
                 kv_cache_manager,
@@ -1481,6 +1498,7 @@ class DecoderInputPreparer:
             spec_config,
             enable_spec_decode=enable_spec_decode,
             is_dummy=is_dummy,
+            promoted_context_request_ids=promoted_context_request_ids,
         )
         extra_model_inputs = host.extra_inputs.build(attn_metadata, resource_manager)
 
@@ -2045,7 +2063,7 @@ class DecoderInputPreparer:
                 # no need to copy the token ids.
                 if not (request.is_attention_dp_dummy or request.is_cuda_graph_dummy):
                     if is_promoted_context:
-                        input_ids.append(request.get_tokens(0)[request.context_current_position])
+                        input_ids.append(request.get_token(0, request.context_current_position))
                     else:
                         input_ids.append(request.get_last_tokens(0))
                     submitted_draft_tokens = (
@@ -2360,7 +2378,7 @@ class DecoderInputPreparer:
                 request_ids.append(request.py_request_id)
                 is_promoted_context = request.py_request_id in promoted_context_request_ids
                 if is_promoted_context:
-                    input_ids.append(request.get_tokens(0)[request.context_current_position])
+                    input_ids.append(request.get_token(0, request.context_current_position))
                     past_seen_token_num = request.context_current_position
                     request_has_previous_tensor = False
                 # The request has no previous tensor:
@@ -2994,6 +3012,7 @@ class DecoderInputPreparer:
         *,
         enable_spec_decode: bool,
         is_dummy: bool,
+        promoted_context_request_ids: frozenset[int] = frozenset(),
     ) -> None:
         num_cached_tokens_per_seq = host.lists.num_cached_tokens_per_seq
         gen_request_seq_slots = host.lists.gen_request_seq_slots
@@ -3102,6 +3121,19 @@ class DecoderInputPreparer:
         else:
             attn_metadata.csa2_remote_tail_mode = None
             attn_metadata.csa2_remote_tail_starts = []
+        if self.remote_tail_decode_width:
+            # Every decode graph carries the decoder SWA floors of promoted remote-tail chunks.
+            tail_starts = {
+                request.py_request_id: request.py_csa2_remote_tail_start
+                for request in scheduled_requests.generation_requests
+                if request.py_request_id in promoted_context_request_ids
+                and request.py_csa2_decode_tail
+            }
+            attn_metadata.csa2_decode_tail_starts = (
+                tuple(tail_starts.get(request_id, 0) for request_id in host.lists.request_ids)
+                if attn_metadata.is_cuda_graph and not scheduled_requests.num_context_requests
+                else None
+            )
         # Use num_chunked_ctx_requests to record the number of extend context requests,
         # so that we can update the kv_lens_cuda correctly in preprocess_inputs.
         attn_metadata.num_chunked_ctx_requests = 0

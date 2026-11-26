@@ -26,7 +26,7 @@ NVLINK One-Sided supports post-quant dispatch.
 
 import os
 import sys
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -50,7 +50,15 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from .base import Communication
-from .pull_combine import PULL_COMBINE_MIN_TOKENS, PullCombineSync, pull_reduce
+from .pull_combine import (
+    PULL_COMBINE_MIN_TOKENS,
+    PullCombineRegions,
+    PullCombineSync,
+    PulledMoeOutput,
+    pull_reduce,
+    pull_rows,
+    token_row_map,
+)
 
 SYNC_PROTOCOL_ENV = "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL"
 # How a rank learns that a step's rows have arrived: "fence" (completion flags behind a
@@ -710,6 +718,8 @@ class NVLinkOneSided(Communication):
         # Two ranks may pull each other's BF16 partials straight from the workspace (pull_combine.py)
         # once enable_pull_combine attaches the handshake. The watchdog watches only native kernels.
         self._pull_sync: Optional[PullCombineSync] = None
+        # With a second combine region, the pull also zeroes the routed experts' next payload.
+        self._pull_regions: Optional[PullCombineRegions] = None
         self._pull_combine_supported = (
             self.ep_size == 2
             and dtype == torch.bfloat16
@@ -1116,7 +1126,10 @@ class NVLinkOneSided(Communication):
                 committed membership for dispatch. Without an override, the committed mask and generation are
                 captured together; combine reuses that mask and fails closed if the generation changes first.
                 The masked kernel rejects inactive routes before remote access; that sentinel is an internal abort
-                artifact, not valid model output.
+                artifact, not valid model output. ``layer_idx`` and ``zeroed_combine`` (``(hidden_size, dtype)``
+                of the zeroed payload the experts will write, see ``zeroed_combine_payload``) let a pull step's
+                dispatch zero its combine region. ``token_rows=True`` (the same on both ranks): a pull
+                step's partials go to their owners' token rows, for a consumer that sums them itself.
 
         Returns:
             Tuple of (hidden_states, hidden_states_sf, token_selected_slots, token_final_scales)
@@ -1156,6 +1169,23 @@ class NVLinkOneSided(Communication):
         if token_final_scales is not None:
             payloads.append(token_final_scales)
         expert_id_payload_index = len(payloads) - (2 if token_final_scales is not None else 1)
+        # With the combine regions, a pull step asked for token rows has its experts write each token's
+        # partial at its owner's token row (ep_rank * runtime_max_tokens_per_rank + t), so the pulled
+        # partials are contiguous rows.
+        token_rows = (
+            kwargs.get("token_rows", False)
+            and self._pull_regions is not None
+            and not use_sentinel
+            and self.pull_combine_applies(runtime_max_tokens_per_rank)
+        )
+        if token_rows and all_rank_num_tokens[self.ep_rank] != token_selected_slots.size(0):
+            raise ValueError("a pull step needs this rank's dispatched rows in all_rank_num_tokens")
+        zero_kwargs = self._plan_payload_region(
+            use_sentinel,
+            runtime_max_tokens_per_rank,
+            kwargs.get("layer_idx"),
+            kwargs.get("zeroed_combine"),
+        )
 
         if eplb_local_stats is not None:
             assert self.enable_eplb, "eplb_local_stats provided but enable_eplb is False"
@@ -1189,6 +1219,7 @@ class NVLinkOneSided(Communication):
                 enable_rank_mask=self._rank_mask_enabled,
                 active_rank_mask=active_rank_mask,
                 use_sentinel=use_sentinel,
+                **zero_kwargs,
             )
         )
         # A sentinel round writes no completion flags for the watchdog to observe.
@@ -1204,6 +1235,17 @@ class NVLinkOneSided(Communication):
         self._dispatch_state["runtime_max_tokens_per_rank"] = runtime_max_tokens_per_rank
         self._dispatch_state["active_rank_mask_snapshot"] = active_rank_mask_snapshot
         self._dispatch_state["sentinel"] = use_sentinel
+        # Both ranks' routes are complete here: the dispatch waited for the peer's completion flag.
+        self._dispatch_state["row_map"] = (
+            token_row_map(
+                self._routes(self.ep_rank, token_selected_slots.size(0)),
+                self._routes(1 - self.ep_rank, all_rank_num_tokens[1 - self.ep_rank]),
+                self.ep_rank,
+                runtime_max_tokens_per_rank,
+            )
+            if token_rows
+            else None
+        )
         self._dispatch_state["phase"] = "dispatched"
 
         # Extract results from recv_buffers
@@ -1269,7 +1311,8 @@ class NVLinkOneSided(Communication):
                        [ep_size * max_tokens_per_rank, hidden_size] (will be reshaped)
             **kwargs: Strategy-specific arguments. In rank-mask mode, ``active_rank_mask`` must match the mask
                 captured by dispatch for this collective when supplied. A committed-generation change since
-                dispatch aborts the collective epoch.
+                dispatch aborts the collective epoch. With an ``addend``, ``pulled=True`` lets a pull
+                combine return a ``PulledMoeOutput`` for its consumer to sum.
 
         Returns:
             Combined output tensor [local_num_tokens, hidden_size]
@@ -1331,9 +1374,14 @@ class NVLinkOneSided(Communication):
                 int(combine_payload_offset),
                 addend,
                 kwargs.get("addend_ready"),
+                self._dispatch_state.get("payload_region"),
+                pulled=kwargs.get("pulled", False),
             )
             self.reset_state()
             return output
+        if not self.payload_in_workspace:
+            # The native combine stages a caller-owned payload in the combine region.
+            self.invalidate_zeroed_payload()
         output = torch.ops.trtllm.moe_a2a_combine(
             final_hidden_states,
             int(local_num_tokens),
@@ -1360,18 +1408,120 @@ class NVLinkOneSided(Communication):
 
         return output
 
-    def enable_pull_combine(self) -> None:
+    def enable_pull_combine(self, zeroed_payload: bool = False) -> None:
         """Let this communicator's combines pull the partials where ``pull_combine_applies``.
 
+        ``zeroed_payload``: the routed experts take a payload this communicator zeroes
+        (``zeroed_combine_payload``); a second combine region then lets each pull zero the next one.
         Collective on the first call for a workspace: every rank calls it at the same construction step.
         """
-        if self._pull_sync is not None or not self._pull_combine_supported:
+        if not self._pull_combine_supported:
             return
-        pull_sync = self._workspace_state.get("pull_sync")
-        if pull_sync is None:
-            pull_sync = PullCombineSync(self.mapping, self.ep_rank)
-            self._workspace_state["pull_sync"] = pull_sync
-        self._pull_sync = pull_sync
+        if self._pull_sync is None:
+            pull_sync = self._workspace_state.get("pull_sync")
+            if pull_sync is None:
+                pull_sync = PullCombineSync(self.mapping, self.ep_rank)
+                self._workspace_state["pull_sync"] = pull_sync
+            self._pull_sync = pull_sync
+        if zeroed_payload and self._pull_regions is None:
+            regions = self._workspace_state.get("pull_regions")
+            if regions is None:
+                regions = PullCombineRegions(
+                    self.mapping, int(self.moe_a2a_metainfo[self.COMBINE_INPUT_SIZE_INDEX])
+                )
+                self._workspace_state["pull_regions"] = regions
+            self._pull_regions = regions
+
+    @property
+    def zeroes_combine_payload(self) -> bool:
+        """Whether ``zeroed_combine_payload`` is available."""
+        return self._pull_regions is not None
+
+    def zeroed_combine_payload(
+        self,
+        runtime_max_tokens_per_rank: int,
+        hidden_size: int,
+        dtype: torch.dtype,
+        layer_idx: Optional[int],
+    ) -> torch.Tensor:
+        """The routed experts' output for this step, zeroed on the current stream unless the previous
+        pull or this step's dispatch already zeroed it: like ``get_combine_payload_tensor_in_workspace``,
+        but a pull combine takes the region its dispatch picked (``_plan_payload_region``), else the
+        one of ``layer_idx``'s parity, so consecutive layers alternate.
+        Needs ``enable_pull_combine(zeroed_payload=True)``."""
+        if self._pull_regions is None:
+            raise RuntimeError(
+                "zeroed_combine_payload needs enable_pull_combine(zeroed_payload=True)"
+            )
+        planned = self._dispatch_state.get("planned_region")
+        if planned is not None:
+            index = planned
+        else:
+            pull = self.pull_combine_applies(runtime_max_tokens_per_rank)
+            index = (layer_idx or 0) % 2 if pull else 0
+        payload = self.get_combine_payload_tensor_in_workspace(
+            runtime_max_tokens_per_rank, hidden_size, dtype
+        )
+        if index:
+            payload = (
+                self._pull_regions.region(self.ep_rank)[: payload.numel() * payload.element_size()]
+                .view(dtype)
+                .view(payload.shape)
+            )
+        self._pull_regions.ensure_zero(index, payload.view(torch.uint8).view(-1))
+        self._dispatch_state["payload_region"] = index
+        return payload
+
+    def _plan_payload_region(
+        self,
+        use_sentinel: bool,
+        runtime_max_tokens_per_rank: int,
+        layer_idx: Optional[int],
+        zeroed_combine: Optional[Tuple[int, torch.dtype]],
+    ) -> Dict[str, object]:
+        """The dispatch op's zeroing arguments when its kernels zero the regions
+        (``PullCombineRegions.dispatch_zeroes``): every non-sentinel dispatch records the region its
+        step uses (sentinel combines read only local rows); a pull step whose experts write a zeroed
+        payload of ``zeroed_combine = (hidden_size, dtype)`` takes the region of ``layer_idx``'s parity,
+        which the dispatch zeroes unless the previous dispatch's step used it."""
+        regions = self._workspace_state.get("pull_regions")
+        if regions is None or not regions.dispatch_zeroes or use_sentinel:
+            return {}
+        if zeroed_combine is None or not self.pull_combine_applies(runtime_max_tokens_per_rank):
+            return {"zero_state": regions.state, "zero_index": 0}
+        index = (layer_idx or 0) % 2
+        self._dispatch_state["planned_region"] = index
+        hidden_size, dtype = zeroed_combine
+        nbytes = self.ep_size * runtime_max_tokens_per_rank * hidden_size * dtype.itemsize
+        if index:
+            zero_region = regions.region(self.ep_rank)[:nbytes]
+        else:
+            offset = int(self.moe_a2a_metainfo[self.COMBINE_INPUT_OFFSET_INDEX])
+            zero_region = self.workspace[self.ep_rank, offset : offset + nbytes]
+        return {"zero_region": zero_region, "zero_state": regions.state, "zero_index": index}
+
+    def _routes(self, rank: int, num_tokens: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``rank``'s dispatch routes of its ``num_tokens`` tokens: target ranks and send indices,
+        each ``[num_tokens, top_k]`` int32 in its workspace."""
+        views = []
+        for index in (self.TOPK_TARGET_RANKS_OFFSET_INDEX, self.TOPK_TARGET_INDICES_OFFSET_INDEX):
+            start = int(self.moe_a2a_metainfo[index])
+            views.append(
+                self.workspace[rank, start : start + num_tokens * self.top_k * 4]
+                .view(torch.int32)
+                .view(num_tokens, self.top_k)
+            )
+        return views[0], views[1]
+
+    def combine_row_map(self) -> Optional[torch.Tensor]:
+        """The routed experts' output row of each dispatched row (int32), when this step's partials go to
+        their owners' token rows; else None (each partial goes to its dispatched row)."""
+        return self._dispatch_state.get("row_map")
+
+    def invalidate_zeroed_payload(self) -> None:
+        """The workspace's combine region is about to be written by something that does not zero it first."""
+        if self._pull_regions is not None:
+            self._pull_regions.invalidate(0)
 
     def pull_combine_applies(self, runtime_max_tokens_per_rank: int) -> bool:
         """Whether a combine with this busiest-rank token count may pull the partials (it does
@@ -1401,36 +1551,56 @@ class NVLinkOneSided(Communication):
         combine_payload_offset: int,
         addend: Optional[torch.Tensor],
         addend_ready: Optional[torch.cuda.Event],
-    ) -> torch.Tensor:
+        region: Optional[int] = None,
+        pulled: bool = False,
+    ) -> Union[torch.Tensor, PulledMoeOutput]:
         """Pull combine: this rank's tokens' own partials in ``payload[ep_rank]`` and the peer's in
-        the peer's payload at the same workspace offset."""
+        the peer's payload at the same offset of the same combine region. ``region`` (from
+        ``zeroed_combine_payload``): the pull also zeroes the other region for the next layer, unless
+        the dispatches zero the regions. ``pulled``: a token-row combine with an addend and no zeroing
+        returns its partials and addend (``PulledMoeOutput``) for the consumer to sum."""
         hidden = payload.shape[-1]
         nbytes = self.ep_size * runtime_max_tokens_per_rank * hidden * payload.element_size()
-        own_payload = self.workspace[self.ep_rank, combine_payload_offset:]
-        if own_payload.data_ptr() != payload.data_ptr():
+
+        def region_bytes(rank: int, index: int) -> torch.Tensor:
+            if index:
+                return self._pull_regions.region(rank)[:nbytes]
+            return self.workspace[rank, combine_payload_offset : combine_payload_offset + nbytes]
+
+        region_index = region or 0
+        if region_bytes(self.ep_rank, region_index).data_ptr() != payload.data_ptr():
             raise RuntimeError("pull combine: the payload is not at this rank's combine offset")
-        # The native prepare-combine's round step, which keeps later native rounds in parity.
         offset = int(self.moe_a2a_metainfo[self.FLAG_VAL_OFFSET_INDEX])
-        self.workspace[self.ep_rank, offset : offset + 4].view(torch.int32).add_(1)
-        # A launch keeps the timeout of its capture, as the native kernels' launch arguments do.
-        self._pull_sync.signal_wait(_TIMEOUT_PROXY.handshake_timeout_seconds())
+        # A launch keeps the timeout of its capture, as the native kernels' launch arguments do. The
+        # handshake also takes the native prepare-combine's round step, which keeps later native
+        # rounds in parity.
+        self._pull_sync.signal_wait(
+            _TIMEOUT_PROXY.handshake_timeout_seconds(),
+            round_word=self.workspace[self.ep_rank, offset : offset + 4].view(torch.int32),
+        )
         peer_payload = (
-            self.workspace[
-                1 - self.ep_rank, combine_payload_offset : combine_payload_offset + nbytes
-            ]
+            region_bytes(1 - self.ep_rank, region_index)
             .view(payload.dtype)
             .view(self.ep_size, runtime_max_tokens_per_rank, hidden)
         )
-        metadata = []
-        for index in (self.TOPK_TARGET_RANKS_OFFSET_INDEX, self.TOPK_TARGET_INDICES_OFFSET_INDEX):
-            start = int(self.moe_a2a_metainfo[index])
-            metadata.append(
-                self.workspace[self.ep_rank, start : start + local_num_tokens * self.top_k * 4]
-                .view(torch.int32)
-                .view(local_num_tokens, self.top_k)
-            )
+        metadata = self._routes(self.ep_rank, local_num_tokens)
         if addend is not None and addend_ready is not None:
             torch.cuda.current_stream().wait_event(addend_ready)
+        zero = zeroed = None
+        if region is not None and not self._pull_regions.dispatch_zeroes:
+            # Both ranks have read the other region: the handshake orders this after the peer's
+            # FC2 of this layer, which follows its pull of the previous layer.
+            zero = region_bytes(self.ep_rank, 1 - region_index)
+            zeroed = self._pull_regions.zeroed[1 - region_index : 2 - region_index]
+        if self._dispatch_state.get("row_map") is not None:
+            # Token rows: this rank's tokens' partials are the first rows of block ep_rank on both ranks,
+            # zero where the token has no expert on that rank.
+            own_rows = payload[self.ep_rank, :local_num_tokens]
+            peer_rows = peer_payload[self.ep_rank, :local_num_tokens]
+            if pulled and addend is not None and zero is None and local_num_tokens > 0:
+                return PulledMoeOutput(own_rows, peer_rows, addend)
+            out = torch.empty_like(own_rows)
+            return pull_rows(own_rows, peer_rows, out, addend, zero, zeroed)
         out = torch.empty((local_num_tokens, hidden), dtype=payload.dtype, device=payload.device)
         return pull_reduce(
             payload[self.ep_rank],
@@ -1439,6 +1609,8 @@ class NVLinkOneSided(Communication):
             self.ep_rank,
             out,
             addend,
+            zero,
+            zeroed,
         )
 
     def reset_state(self) -> None:

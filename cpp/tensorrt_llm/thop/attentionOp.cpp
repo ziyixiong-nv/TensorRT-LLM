@@ -2605,8 +2605,7 @@ void MLA::initContext()
         fmhaParams.attentionInputLayout = AttentionInputLayout::Q_PAGED_KV;
         fmhaParams.numKvHeads = 1;
         fmhaParams.headSize = mMLAParams.kv_lora_rank + mMLAParams.qk_rope_head_dim;
-        fmhaParams.headSizeV
-            = mMLAParams.rope_append ? mMLAParams.kv_lora_rank : mMLAParams.kv_lora_rank + mMLAParams.qk_rope_head_dim;
+        fmhaParams.headSizeV = latentHeadSizeV();
         // Adjust the qScaling for the absorption mode.
         fmhaParams.qScaling = q_scaling * sqrt((float) (mMLAParams.qk_nope_head_dim + mMLAParams.qk_rope_head_dim))
             / sqrtf((float) (mMLAParams.kv_lora_rank + mMLAParams.qk_rope_head_dim));
@@ -3047,7 +3046,7 @@ size_t MLA::getFmhaMultiCtasKvScratchSize() const noexcept
     static constexpr size_t kMultiCtasKvStatsPerRow = 2;
     static constexpr size_t kMultiCtasKvPartialOElementSize = 2;
 
-    size_t const headDimV = static_cast<size_t>(mMLAParams.kv_lora_rank);
+    size_t const headDimV = static_cast<size_t>(latentHeadSizeV());
     size_t const maxRows = kMultiCtasKvRowsPerCta * static_cast<size_t>(mMultiProcessorCount);
     size_t const partialStatsSize = sizeof(float) * kMultiCtasKvStatsPerRow * maxRows;
     size_t const partialOSize = kMultiCtasKvPartialOElementSize * maxRows * headDimV;
@@ -3650,7 +3649,7 @@ int MLA::enqueueGeneration(FmhaParams const& p, cudaStream_t stream)
 
     int const num_kv_heads = 1;
     int const head_size = mMLAParams.kv_lora_rank + mMLAParams.qk_rope_head_dim;
-    int const head_size_v = (useSparseMLA() && !mMLAParams.rope_append) ? head_size : mMLAParams.kv_lora_rank;
+    int const head_size_v = latentHeadSizeV();
     int32_t const batch_beam = p.meta.effective_beam_width * p.num_requests;
 
     // The element size of the KV cache.

@@ -5,16 +5,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from ..._utils import get_sm_version
 
 if TYPE_CHECKING:
     from ..configs.deepseek_v41 import DeepseekV41VisionConfig
 
 __all__ = ["DeepseekV41VisionModel", "DeepseekV41Aligner"]
+
+# cuDNN attention has no execution plan for the encoder on SM107; these backends compute the same attention.
+_SM107_SDPA_BACKENDS = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
 def _get_vision_cos_sin(
@@ -82,11 +89,12 @@ class _DeepseekV41VisionAttention(nn.Module):
         )
         query = _apply_vision_rotary(query, cos, sin)
         key = _apply_vision_rotary(key, cos, sin)
-        attended = F.scaled_dot_product_attention(
-            query.transpose(0, 1).unsqueeze(0),
-            key.transpose(0, 1).unsqueeze(0),
-            value.transpose(0, 1).unsqueeze(0),
-        )
+        with sdpa_kernel(_SM107_SDPA_BACKENDS) if get_sm_version() == 107 else nullcontext():
+            attended = F.scaled_dot_product_attention(
+                query.transpose(0, 1).unsqueeze(0),
+                key.transpose(0, 1).unsqueeze(0),
+                value.transpose(0, 1).unsqueeze(0),
+            )
         return self.wo(attended.squeeze(0).transpose(0, 1).reshape(num_patches, -1))
 
 

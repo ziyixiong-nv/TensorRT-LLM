@@ -1,0 +1,4 @@
+{
+  global: PyInit_flash_mla_v41_cpp_tllm;
+  local: *;
+};

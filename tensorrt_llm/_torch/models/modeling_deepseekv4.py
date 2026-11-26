@@ -29,6 +29,7 @@
 # --------------------------------------------------
 
 import copy
+import dataclasses
 import math
 import os
 from collections.abc import Callable
@@ -48,7 +49,7 @@ from transformers import PretrainedConfig
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 from tensorrt_llm._ipc_utils import can_access_peer
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f, is_sm_120f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -60,6 +61,7 @@ from ..attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMet
 from ..attention.mla import MLA
 from ..custom_ops import router_logit_partials as router_partials
 from ..custom_ops.router_logit_partials import RouterLogitPartials
+from ..custom_ops.router_topk import RouterTopK
 from ..custom_ops.torch_custom_ops import router_gemm_autotuned
 from ..distributed import (
     AllReduce,
@@ -79,6 +81,7 @@ from ..modules.linear import Linear, TensorParallelMode, WeightsLoadingConfig
 from ..modules.mhc.hyper_connection import HCHead, HCState, mHC
 from ..modules.multi_stream_utils import (
     do_multi_stream,
+    forks_any_size,
     forks_now,
     maybe_execute_in_parallel,
     maybe_execute_in_parallel_and_combine,
@@ -94,7 +97,7 @@ from ..moe.fused_moe import (
     create_moe,
     is_moe_weight_owner,
 )
-from ..moe.fused_moe.mega_moe import MegaMoECuteDsl
+from ..moe.fused_moe.mega_moe import MegaMoECuteDsl, MegaMoeUnreduced
 from ..moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
 from ..peft.lora.layer import LoraLayer
 from ..pyexecutor.runtime_hooks import RuntimeHooks
@@ -1624,6 +1627,32 @@ class DeepseekV4Gate(nn.Module):
             return router_partials.router_logit_partials(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
+    def routes_in_gemm(self, hidden_states: torch.Tensor) -> bool:
+        """Whether :meth:`route_in_gemm` serves these tokens."""
+        if (
+            self.is_hashed
+            or hidden_states.shape[0] < _ROUTER_GEMM_TOPK_MIN_TOKENS
+            or get_sm_version() != 107
+        ):
+            return False
+        from ..kernels.rubin import router_gemm_topk
+
+        return router_gemm_topk.applies(hidden_states, self.weight, self.top_k)
+
+    def route_in_gemm(self, hidden_states: torch.Tensor) -> RouterTopK:
+        """``routing_method.apply(self(hidden_states))`` from the router GEMM's own launch."""
+        from ..kernels.rubin.router_gemm_topk import router_gemm_topk
+
+        return RouterTopK(
+            *router_gemm_topk(
+                hidden_states,
+                self.weight,
+                self.e_score_correction_bias,
+                self.top_k,
+                self.routed_scaling_factor,
+            )
+        )
+
     def load_weights(self, weights: List[Dict]):
         assert len(weights) == 1
 
@@ -1656,10 +1685,17 @@ class DeepseekV4Gate(nn.Module):
         return self.routing_method.top_k
 
 
+# SM107 routes in the router GEMM's epilogue from this many tokens; below, cuBLAS + gate_forward win.
+_ROUTER_GEMM_TOPK_MIN_TOKENS = 8192  # 8K
+
 # Eager forwards from this many local tokens overlap the shared expert with the routed experts;
 # smaller ones lose to SM contention. Below a full 16K chunk so near-full packed chunks qualify,
 # above the 8K budgets of the other DeepSeek-V4 configs.
 _EAGER_SHARED_EXPERT_OVERLAP_MIN_TOKENS = 12288  # 12K
+
+# SMs a forked shared expert's DeepGEMM GEMMs take beside a fused-comm MegaMoE launch on SM107; with all of
+# them the GEMMs hold SMs the MegaMoE kernels wait for.
+_SHARED_EXPERT_SM107_MEGAMOE_SMS = 48
 
 # Where 128-row weight blocks shard the shared expert over fewer ranks than the TP group (2 of 8 for
 # an intermediate of 2304), forwards of up to this many rows run each rank's own 1/tp piece of it
@@ -1717,9 +1753,7 @@ def full_tp_shared_expert_forward(
     from ..modules.swiglu import swiglu
 
     w13, s13, w2, s2 = weights
-    if is_blackwell_datacenter() and swiglu_out_supported(
-        x.shape[0], x.shape[1], w13, swiglu_limit
-    ):
+    if is_sm_100f() and swiglu_out_supported(x.shape[0], x.shape[1], w13, swiglu_limit):
         # Releases the down GEMM only after x's producer completed (no SwiGLU launch in between).
         hidden = mxfp8_lowm_linear(
             x, w13, s13, swiglu_out_limit=swiglu_limit, release_after_wait=True
@@ -1756,15 +1790,15 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
     ]
     if required and unfusable:
         raise ValueError(
-            f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
-            "fusable FP8 block-scale MLPs, but MegaMoE layers sharing their workspaces already "
-            "fused theirs; turn megamoe_fuse_shared_expert off."
+            "megamoe_fuse_shared_expert: MegaMoE cannot take the shared experts of MoE layers "
+            f"{unfusable}, but MegaMoE layers sharing their workspaces already fused theirs; turn "
+            "megamoe_fuse_shared_expert off."
         )
     if required is False or unfusable:
         if unfusable:
             logger.warning(
-                f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
-                "fusable FP8 block-scale MLPs, so every layer keeps its shared expert separate."
+                "megamoe_fuse_shared_expert: MegaMoE cannot take the shared experts of MoE layers "
+                f"{unfusable}, so every layer keeps its shared expert separate."
             )
         for mlp in mlps:
             mlp.experts.backend.decline_shared_expert()
@@ -1922,7 +1956,11 @@ class DeepseekV4MoE(nn.Module):
             if use_fused_fc12 and self._per_layer_dynamic_eplb_enabled
             else 0
         )
-        shared_mlp_kwargs = {"fc12_reserved_sms": shared_reserved_sms} if use_fused_fc12 else {}
+        shared_mlp_kwargs = (
+            {"fc12_reserved_sms": shared_reserved_sms}
+            if use_fused_fc12
+            else {"use_k64_prefill_fp8": True}
+        )
 
         self.shared_experts = shared_mlp_cls(
             hidden_size=hidden_size,
@@ -2100,12 +2138,19 @@ class DeepseekV4MoE(nn.Module):
         return self._full_tp_shared_weights
 
     def unreduced_output_supported(self, all_rank_num_tokens: Optional[list[int]]) -> bool:
-        """Whether ``forward(do_finalize=False)`` returns unsummed ``MegaMoeUnreduced`` rows."""
+        """Whether ``forward(do_finalize=False)`` returns a ``MegaMoeUnreduced`` for the next split
+        boundary to sum: the fused kernel's unsummed rows, or the routed output and a separate
+        shared expert's output."""
         backend = getattr(self.experts, "backend", None)
+        if self.shared_experts is None:
+            handoff = getattr(backend, "supports_unreduced_output", lambda: False)()
+        else:
+            handoff = not self._per_layer_dynamic_eplb_enabled and isinstance(
+                getattr(self.experts, "scheduler", None), FusedCommMoEScheduler
+            )
         return (
             self.use_dp
-            and self.shared_experts is None
-            and getattr(backend, "supports_unreduced_output", lambda: False)()
+            and handoff
             and not torch.compiler.is_compiling()
             and max(all_rank_num_tokens or (0,)) <= self.experts.moe_max_num_tokens
         )
@@ -2145,12 +2190,19 @@ class DeepseekV4MoE(nn.Module):
                 )
 
         takes_partials = getattr(self.experts, "routes_from_logit_partials", None)
+        takes_topk = getattr(self.experts, "routes_from_router_topk", None)
         if (
             hidden_states_fp4 is None
             and takes_partials is not None
             and takes_partials(routing_aux=image_mask)
         ):
             router_logits = self.gate(hidden_states, partials=True)
+        elif (
+            takes_topk is not None
+            and takes_topk(routing_aux=image_mask)
+            and self.gate.routes_in_gemm(hidden_states)
+        ):
+            router_logits = self.gate.route_in_gemm(hidden_states)
         else:
             router_logits = self.gate(hidden_states)
         if moe_hooks is not None and isinstance(
@@ -2190,9 +2242,13 @@ class DeepseekV4MoE(nn.Module):
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
+        pulled_output: bool = False,
+        shared_fp8_1x128: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip;
-        ``do_finalize=False`` under attention DP returns a ``MegaMoeUnreduced``."""
+        ``do_finalize=False`` under attention DP returns a ``MegaMoeUnreduced``. ``pulled_output``:
+        the caller also takes a ``PulledMoeOutput``, which an EP2 pull combine may return.
+        ``shared_fp8_1x128``: BF16 ``hidden_states``' FP8 1x128 copy for the shared expert."""
         unreduced = not do_finalize and self.unreduced_output_supported(all_rank_num_tokens)
         if not do_finalize:
             assert not self.use_dp or unreduced
@@ -2216,11 +2272,22 @@ class DeepseekV4MoE(nn.Module):
                 )
             return final_hidden_states
 
+        # The next split boundary adds the separate shared expert's output to the routed output,
+        # and also does the routed top-k sum where the backend leaves it to that boundary.
+        shared_handoff = unreduced
+        backend = getattr(self.experts, "backend", None)
+        defers = getattr(backend, "defers_topk_reduce", lambda: False)
+        routed_finalize = not (shared_handoff and defers())
+        if shared_handoff:
+            do_finalize = True
+
         def _compute_shared_output():
             if hidden_states.shape[0] == 0:
                 # Shared experts have no collectives and need no empty GEMMs.
                 return torch.empty_like(hidden_states)
             fp8_1x128 = getattr(hidden_states_fp4, "fp8_1x128", None)
+            if fp8_1x128 is None:
+                fp8_1x128 = shared_fp8_1x128
             weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
             if weights is not None:
                 return full_tp_shared_expert_forward(
@@ -2240,7 +2307,7 @@ class DeepseekV4MoE(nn.Module):
                 hidden_states_fp4,
                 input_ids,
                 all_rank_num_tokens,
-                do_finalize,
+                do_finalize and routed_finalize,
                 image_mask=image_mask,
                 moe_hooks=moe_hooks,
                 unrouted_rows=unrouted_rows,
@@ -2302,9 +2369,8 @@ class DeepseekV4MoE(nn.Module):
             )
             return [shared_output, *routed_output]
         else:
-            fork_in_eager = (
-                self.eager_overlap_min_tokens is not None
-                and hidden_states.shape[0] >= self.eager_overlap_min_tokens
+            fork_in_eager = self.eager_overlap_min_tokens is not None and (
+                forks_any_size() or hidden_states.shape[0] >= self.eager_overlap_min_tokens
             )
             comm = getattr(self.experts, "comm", None)
             if (
@@ -2318,6 +2384,7 @@ class DeepseekV4MoE(nn.Module):
                     _compute_shared_output,
                     _add_shared_output,
                     self.aux_stream is not None and forks_now(fork_in_eager),
+                    pulled_output,
                 )
             routed_fn, shared_fn = _compute_routed_output, _compute_shared_output
             if (
@@ -2326,6 +2393,18 @@ class DeepseekV4MoE(nn.Module):
                 and forks_now(fork_in_eager)
             ):
                 routed_fn, shared_fn = self._fork_after_routing(routed_fn, shared_fn)
+                shared_fn = self._beside_megamoe(shared_fn)
+            if shared_handoff:
+                routed_output, shared_output = maybe_execute_in_parallel(
+                    routed_fn,
+                    shared_fn,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                )
+                if isinstance(routed_output, torch.Tensor):
+                    return MegaMoeUnreduced(routed_output.unsqueeze(1), shared_output)
+                return dataclasses.replace(routed_output, shared=shared_output)
             final_hidden_states = maybe_execute_in_parallel_and_combine(
                 routed_fn,
                 shared_fn,
@@ -2342,6 +2421,26 @@ class DeepseekV4MoE(nn.Module):
                 )
 
             return final_hidden_states
+
+    def _beside_megamoe(self, shared):
+        """Run a forked shared expert's DeepGEMM GEMMs on ``_SHARED_EXPERT_SM107_MEGAMOE_SMS`` SMs
+        when a fused-comm MegaMoE launch runs beside it on SM107."""
+        if get_sm_version() != 107 or not isinstance(
+            getattr(self.experts, "scheduler", None), FusedCommMoEScheduler
+        ):
+            return shared
+
+        def capped():
+            from tensorrt_llm import deep_gemm
+
+            full = deep_gemm.get_num_sms()
+            deep_gemm.set_num_sms(min(_SHARED_EXPERT_SM107_MEGAMOE_SMS, full))
+            try:
+                return shared()
+            finally:
+                deep_gemm.set_num_sms(full)
+
+        return capped
 
     def _fork_after_routing(self, routed, shared):
         """Wrap the routed and shared paths of a forking forward so that the shared expert, on the
@@ -2365,12 +2464,15 @@ class DeepseekV4MoE(nn.Module):
 
         return routed_from_entry, shared_after_routing
 
-    def _forward_shared_into_combine(self, routed, shared, add, fork: bool) -> torch.Tensor:
+    def _forward_shared_into_combine(
+        self, routed, shared, add, fork: bool, pulled_output: bool = False
+    ) -> torch.Tensor:
         """Let the routed path's combine add the shared expert's output; if the combine does not
         take it, add it after. A forking shared expert is issued onto the aux stream right after
-        the routed path's routing (see ``_fork_after_routing``), else it runs first."""
+        the routed path's routing (see ``_fork_after_routing``), else it runs first.
+        ``pulled_output``: the combine may return a ``PulledMoeOutput`` holding the shared output."""
         main = torch.cuda.current_stream()
-        hooks = MoEForwardHooks()
+        hooks = MoEForwardHooks(pulled_output=pulled_output)
         issued = []
 
         def issue():
@@ -2807,9 +2909,14 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         skip_allreduce: bool = False,
         trigger_allreduce_at_end: bool = True,
         unfinalized: bool = False,
+        pulled_output: bool = False,
+        shared_fp8_1x128: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
-        output, or also combines the un-finalized expert rows, itself."""
+        output, or also combines the un-finalized expert rows, itself. ``pulled_output``: it may
+        also take a ``PulledMoeOutput`` (EP2 pull combine partials it sums itself).
+        ``shared_fp8_1x128``: the input's ``fp8_quantize_1x128_packed_ue8m0`` copy, for the shared
+        expert."""
         if hidden_states_normalized and self.fusion_config.PRE_MOE_FUSION:
             raise ValueError("Pre-normalized MoE input cannot use pre-MoE allreduce fusion")
         # A normalized input may also come quantized for the routed experts.
@@ -2836,6 +2943,8 @@ class DeepseekV4DecoderLayer(DecoderLayer):
                 input_ids=input_ids,
                 image_mask=image_mask,
                 unrouted_rows=unrouted_rows,
+                **({"pulled_output": True} if pulled_output else {}),
+                **({"shared_fp8_1x128": shared_fp8_1x128} if shared_fp8_1x128 is not None else {}),
             )
 
         if self.fusion_config.PRE_MOE_FUSION:
@@ -3262,6 +3371,7 @@ class DeepseekV4Model(DecoderModel):
             requests=kwargs.get("context_requests"),
         )
         remote_tail_at = self._remote_tail_boundary(attn_metadata)
+        decode_tail_at = self._decode_tail_boundary(attn_metadata)
         if prologue is not None and (replay_at is not None or remote_tail_at is not None):
             # A row-changing boundary reads the embedding on this stream.
             prologue.join(None)
@@ -3313,6 +3423,8 @@ class DeepseekV4Model(DecoderModel):
             decoder_layer = self.layers[idx]
             if idx:
                 launch_engram_precomputes(idx)
+            if idx == decode_tail_at:
+                self._enter_decode_tail_boundary(attn_metadata)
             if idx == remote_tail_at:
                 boundary_output, hc_state = self._enter_remote_tail_boundary(
                     attn_metadata, hc_state
@@ -3454,6 +3566,14 @@ class DeepseekV4Model(DecoderModel):
     def _remote_tail_boundary(self, attn_metadata) -> Optional[int]:
         """Layer at which a disaggregated remote-tail handoff occurs."""
         return None
+
+    def _decode_tail_boundary(self, attn_metadata) -> Optional[int]:
+        """Layer from which remote tails run as decode rows read decoder state only past their
+        handoff; the rows are unchanged."""
+        return None
+
+    def _enter_decode_tail_boundary(self, attn_metadata) -> None:
+        raise NotImplementedError
 
     def _enter_remote_tail_boundary(
         self, attn_metadata, hc_state: HCState

@@ -876,6 +876,7 @@ class SwapABGatedActEpilogue(KernelComponent):
     # Default for subclasses with their own __init__ (local_mega): the plain combine plane. The
     # gen-phase kernel opts into the bit-inverted, self-validating plane through impl_desc.
     combine_ll_encoded: bool = False
+    fuse_shared: bool = False
 
     _EpilogueSyncWaitBarId = 1  # Arrive and wait only
     _EpilogueAsyncBarIdBase = 4  # Some arrive, the others arrive and wait
@@ -890,6 +891,7 @@ class SwapABGatedActEpilogue(KernelComponent):
     _EpilogueFc1IntermediateDownPerWarp = 16
     smem_scratch_overlay: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.scratch"
     fc1_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.fc1_staging"
+    shared_fc1_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.shared_fc1_staging"
     fc2_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.fc2_staging"
     _Fc2UblkFp8RowStrideBytes = 144
 
@@ -908,6 +910,9 @@ class SwapABGatedActEpilogue(KernelComponent):
             # existing SwiGLU descriptors stay valid unchanged. See _resolve_situ_betas.
             "situ_beta": OptionalRequirement(Optional[float]),
             "situ_linear_beta": OptionalRequirement(Optional[float]),
+            # The fused FP8 shared expert: its intermediate size and SwiGLU clamp.
+            "shared_intermediate_size": OptionalRequirement(Optional[int]),
+            "shared_gate_up_clamp": OptionalRequirement(Optional[float]),
         }
 
     @classmethod
@@ -1082,6 +1087,12 @@ class SwapABGatedActEpilogue(KernelComponent):
         if self.fc1_amax_slot_count * 4 > self.fc1_staging_stage_bytes:
             raise ValueError("The paired amax exchange does not fit in one fc1 staging stage.")
 
+        self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
+        self.shared_gate_up_clamp = problem_desc.get("shared_gate_up_clamp")
+        self.fuse_shared = self.shared_intermediate_size is not None
+        if self.fuse_shared:
+            self._init_shared_expert()
+
         requested_fc2_tma_stages = impl_desc.get("fc2_tma_stages")
         if requested_fc2_tma_stages is not None and not 1 <= requested_fc2_tma_stages <= self.subtile_cnt:
             raise ValueError(f"fc2_tma_stages must be in [1, {self.subtile_cnt}], got {requested_fc2_tma_stages}.")
@@ -1102,6 +1113,43 @@ class SwapABGatedActEpilogue(KernelComponent):
         else:
             self.fc2_tma_stages = 0
             self.fc2_staging_spec = None
+
+    def _init_shared_expert(self) -> None:
+        """The shared expert's gate/up tiles emit MXFP8 through the routed FC1 epilogue path; its down
+        projection stores self-validating BF16 rows into a local plane the standalone top-k reduce adds."""
+        if self.quant_kind is not QuantKind.nvfp4 or self.combine_format.is_quantized:
+            raise ValueError("The fused shared expert requires NVFP4 tiles and a bf16 combine.")
+        if self.reduce_topk_in_epilogue or not (self.fc2_use_ublk and self.combine_ll_encoded):
+            raise ValueError("The fused shared expert requires the polled standalone top-k reduce.")
+        if self.situ_beta is not None:
+            raise ValueError("The fused shared expert runs beside SwiGLU routed experts only.")
+        shared_kind = QuantKind.mxfp8_e4m3
+        if self.shared_intermediate_size % self.cluster_tile_intermediate_downproj != 0:
+            raise ValueError(
+                f"The shared intermediate size {self.shared_intermediate_size} must be a multiple "
+                f"of {self.cluster_tile_intermediate_downproj}."
+            )
+        stage_bytes = (
+            self._EpilogueTokenTileSize * self._EpilogueFc1IntermediateDownTileSize * shared_kind.activation_dtype.width // 8
+        )
+        amax_slot_count = self.fc1_amax_token_chunks * self._EpilogueWarpCnt * 32
+        if amax_slot_count * 4 > stage_bytes:
+            raise ValueError("The shared paired amax exchange does not fit one staging stage.")
+        self.shared_fc1_staging_bytes = self.subtile_cnt * stage_bytes
+        # Attributes a SwapABFc1Epilogue reads from its base, set for the shared expert's tiles.
+        self.shared_fc1_overrides = {
+            "quant_kind": shared_kind,
+            "fc1_output_dtype": shared_kind.activation_dtype,
+            "fc1_output_sf_dtype": shared_kind.sf_dtype,
+            "sf_vec_size": shared_kind.sf_vec_size,
+            "needs_pair_amax_exchange": shared_kind.sf_vec_size > self._EpilogueFc1IntermediateDownPerWarp,
+            "fc1_staging_stage_bytes": stage_bytes,
+            "fc1_amax_slot_count": amax_slot_count,
+            "intermediate_downproj": self.shared_intermediate_size,
+            "gate_up_clamp": self.shared_gate_up_clamp,
+            "swiglu_alpha": None,
+            "swiglu_beta": None,
+        }
 
     @classmethod
     def epilogue_sync_barrier(cls) -> pipeline.NamedBarrier:
@@ -1124,6 +1172,10 @@ class SwapABGatedActEpilogue(KernelComponent):
         overlay.add_lifetime("fc1_staging").register_tensor(
             self.fc1_staging_region, cutlass.Int8, (self.fc1_staging_bytes,), byte_alignment=128
         )
+        if self.fuse_shared:
+            overlay.add_lifetime("shared_fc1_staging").register_tensor(
+                self.shared_fc1_staging_region, cutlass.Int8, (self.shared_fc1_staging_bytes,), byte_alignment=128
+            )
         if self.fc2_staging_spec is not None:
             overlay.add_lifetime("fc2_staging").register_tensor(
                 self.fc2_staging_region,
@@ -1135,10 +1187,10 @@ class SwapABGatedActEpilogue(KernelComponent):
             )
 
     def fc1_staged_smem_layout(
-        self, n_stages: int, without_stage_mode: bool = False
+        self, n_stages: int, without_stage_mode: bool = False, dtype=None
     ) -> Union[cute.Layout, cute.ComposedLayout]:
         layout = sm100_utils.make_smem_layout_epi(
-            self.fc1_output_dtype,
+            self.fc1_output_dtype if dtype is None else dtype,
             utils.LayoutEnum.ROW_MAJOR,
             (self._EpilogueTokenTileSize, self._EpilogueFc1IntermediateDownTileSize),
             n_stages,
@@ -1248,6 +1300,27 @@ class SwapABGatedActEpilogue(KernelComponent):
             fc2_tensor = None
         return fc1_atom, fc1_tensor, fc2_atom, fc2_tensor
 
+    def _is_shared_phase(self, work_tile_info) -> cutlass.Boolean:
+        """Whether the tile belongs to the fused shared expert (never, unless it is fused)."""
+        if self.fuse_shared:
+            return work_tile_info.phase >= cutlass.Int32(BlockPhase.SharedLinear1)
+        return cutlass.Boolean(False)
+
+    def _is_shared_fc1_phase(self, work_tile_info) -> cutlass.Boolean:
+        if self.fuse_shared:
+            return work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear1)
+        return cutlass.Boolean(False)
+
+    def prepare_shared_tma_store_params(self, shared_fc1_output_template: cute.Tensor) -> Tuple[cute.CopyAtom, cute.Tensor]:
+        """Build the TMA store of the shared expert's MXFP8 gate/up output."""
+        dtype = self.shared_fc1_overrides["fc1_output_dtype"]
+        return cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileS2GOp(),
+            shared_fc1_output_template,
+            self.fc1_staged_smem_layout(1, without_stage_mode=True, dtype=dtype),
+            (self._EpilogueTokenTileSize, self._EpilogueFc1IntermediateDownTileSize),
+        )
+
     @cute.jit
     def run(
         self,
@@ -1272,7 +1345,11 @@ class SwapABGatedActEpilogue(KernelComponent):
         fc2_output_sf: Optional[cute.Tensor],
         peer_rank_ptr_mapper: Optional[SymmetricBufferDevice],
         optional_epi_args: Optional[GatedActEpilogueArgs] = None,
+        shared_args: Optional[dict] = None,
+        routed_input_wait=None,
     ):
+        """``routed_input_wait`` (fused shared expert) waits for the dispatch's metadata before the first
+        routed tile instead of before the loop, so the shared expert's tiles do not wait for it."""
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("SwapABGatedActEpilogue.run requires a finalized SmemWorkspace.")
         if cutlass.const_expr(optional_epi_args is None):
@@ -1322,6 +1399,26 @@ class SwapABGatedActEpilogue(KernelComponent):
             peer_rank_ptr_mapper,
             optional_epi_args,
         )
+        if cutlass.const_expr(self.fuse_shared):
+            no_scale_args = GatedActEpilogueArgs(fc1_alpha=None, fc2_alpha=None, fc1_norm_const=None, topk_scores=None)
+            shared_fc1_epi = SwapABFc1Epilogue(
+                self,
+                tidx,
+                smem_workspace.ptr(self.shared_fc1_staging_region, smem_base),
+                shared_args["kernel_extension"],
+                shared_args["fc1_output_tma_atom"],
+                shared_args["fc1_output_tma_tensor"],
+                shared_args["fc1_output_sf"],
+                shared_args["fc1_done_counter"],
+                no_scale_args,
+                overrides=self.shared_fc1_overrides,
+            )
+            # The down projection writes this rank's own (token, 1, hidden) plane: no routing metadata.
+            shared_fc2_epi = SwapABFc2Epilogue(
+                self, tidx, fc2_smem_tensor, None, None, shared_args["output"], None, None, None, None, no_scale_args
+            )
+        if cutlass.const_expr(routed_input_wait is not None):
+            routed_inputs_pending = cutlass.Boolean(True)
 
         acc_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_accumulator_pipeline_stages
@@ -1339,7 +1436,27 @@ class SwapABGatedActEpilogue(KernelComponent):
 
         while work_tile_info.is_valid_tile:
             tmem_acc_current = tmem_acc[None, None, acc_consumer_state.index]
-            if work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):
+            if cutlass.const_expr(routed_input_wait is not None):
+                if routed_inputs_pending and work_tile_info.phase <= cutlass.Int32(BlockPhase.Linear2):
+                    routed_input_wait()
+                    routed_inputs_pending = cutlass.Boolean(False)
+            if self._is_shared_phase(work_tile_info):
+                if cutlass.const_expr(self.fuse_shared):
+                    if work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear1):
+                        shared_fc1_epi(
+                            work_tile_info=work_tile_info,
+                            tmem_acc_tensor=tmem_acc_current,
+                            acc_pipeline=acc_pipeline,
+                            acc_consumer_state=acc_consumer_state,
+                        )
+                    else:
+                        shared_fc2_epi(
+                            work_tile_info=work_tile_info,
+                            tmem_acc_tensor=tmem_acc_current,
+                            acc_pipeline=acc_pipeline,
+                            acc_consumer_state=acc_consumer_state,
+                        )
+            elif work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):
                 fc1_epi(
                     work_tile_info=work_tile_info,
                     tmem_acc_tensor=tmem_acc_current,
@@ -1355,6 +1472,12 @@ class SwapABGatedActEpilogue(KernelComponent):
                 )
             prev_work_tile_info = work_tile_info
             cur_was_linear1 = prev_work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
+            # The shared expert's gate/up output is read back by its down projection, so it drains its writes.
+            cur_drains_writes = cur_was_linear1
+            if cutlass.const_expr(self.fuse_shared):
+                cur_drains_writes = cur_was_linear1 | (
+                    prev_work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear1)
+                )
 
             acc_consumer_state.advance()
 
@@ -1365,7 +1488,7 @@ class SwapABGatedActEpilogue(KernelComponent):
                 # An FC2 tile publishes nothing and its peer stores carry their own
                 # arrival (self-validating plane), so only the scratch reuse needs a
                 # drain: waiting for the reads, not for the NVLink writes to land.
-                if cur_was_linear1:
+                if cur_drains_writes:
                     cute.arch.cp_async_bulk_wait_group(0)
                 else:
                     cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -1375,10 +1498,17 @@ class SwapABGatedActEpilogue(KernelComponent):
             wait_only_named_barrier.arrive_and_wait()
 
             # Publish completion for the work tile snapshotted above.
-            if cur_was_linear1:
+            if self._is_shared_fc1_phase(prev_work_tile_info):
+                if cutlass.const_expr(self.fuse_shared):
+                    flag_tracker = shared_fc1_epi.signal_fc1_done(prev_work_tile_info, work_tile_info, flag_tracker)
+            elif cur_was_linear1:
                 flag_tracker = fc1_epi.signal_fc1_done(prev_work_tile_info, work_tile_info, flag_tracker)
             else:
                 flag_tracker = fc2_epi.signal_fc2_done(prev_work_tile_info, work_tile_info, flag_tracker)
+        if cutlass.const_expr(routed_input_wait is not None):
+            # Also without routed tiles: the tail resets the flag once every CTA has arrived.
+            if routed_inputs_pending:
+                routed_input_wait()
         # Tail flush
         flag_tracker.fire()
         if cutlass.const_expr(self.combine_ll_encoded and not self.token_back_enabled):
@@ -1411,16 +1541,20 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         fc1_output_sf: cute.Tensor,  # fake (m,n,l) domain
         fc1_done_counter: cute.Tensor,  # 1D tensor
         optional_epi_args: GatedActEpilogueArgs,
+        overrides: Optional[dict] = None,
     ):
         self.base = base
+        # Per-instance replacements of base attributes (the fused shared expert's MXFP8 output).
+        for name, value in (overrides or {}).items():
+            setattr(self, name, value)
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
         self.warp_idx = self.tidx // 32
         self.lane_idx = self.tidx % 32
         # (token64, intermediate, stage). The swizzle travels with the layout instead of being
         # spelled out here, so an 8-bit fc1 output picks up its own atom without a code change.
-        staged_layout = base.fc1_staged_smem_layout(base.subtile_cnt)
+        staged_layout = base.fc1_staged_smem_layout(base.subtile_cnt, dtype=self.fc1_output_dtype)
         self.smem_tensor = cute.make_tensor(
-            cute.recast_ptr(staging_pointer, staged_layout.inner, dtype=base.fc1_output_dtype), staged_layout.outer
+            cute.recast_ptr(staging_pointer, staged_layout.inner, dtype=self.fc1_output_dtype), staged_layout.outer
         )
         # Kept unswizzled and untyped so fc1_quant can carve an fp32 amax-exchange view out of one
         # staging stage without going through the staging tensor's swizzle.

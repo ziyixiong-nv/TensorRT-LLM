@@ -1,0 +1,569 @@
+--- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
++++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+@@ -1,5 +1,22 @@
++#include <cstdlib>
+ #include "common.h"
+ 
++// TensorRT-LLM builds only the h_q == 64 op without Q norm (DeepSeek-V4.1 decode under attention DP).
++#undef DISPATCH_NUM_HEADS
++#define DISPATCH_NUM_HEADS(NUM_HEADS, CONSTEXPR_NAME, ...) \
++    [&] () { \
++        TORCH_CHECK(NUM_HEADS == 64, "this build has num_heads_q == 64 only, got ", NUM_HEADS); \
++        static constexpr int CONSTEXPR_NAME = 64; \
++        return __VA_ARGS__(); \
++    } ();
++#undef DISPATCH_BOOLEAN_FLAG
++#define DISPATCH_BOOLEAN_FLAG(FLAG, CONSTEXPR_NAME, ...) \
++    [&] () { \
++        TORCH_CHECK(!(FLAG), "this build has enable_q_norm == False only"); \
++        static constexpr bool CONSTEXPR_NAME = false; \
++        return __VA_ARGS__(); \
++    } ();
++
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+ 
+ #include "params.h"
+@@ -209,7 +226,10 @@
+     uint32_t num_per_channels,
+     bool use_tma_aligned_col_major_sf,
+     bool round_sf,
+-    bool use_packed_ue8m0
++    bool use_packed_ue8m0,
++    bool trtllm_layout,
++    const std::optional<at::Tensor> &block_counters,   // int32 [>= ceil(s_q / 128)], zero; each row adds 1 to its block's
++    int64_t row_rotation                               // job j attends row (j + row_rotation) % s_q
+ ) {
+ #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
+     Arch arch = Arch();
+@@ -335,9 +355,20 @@
+     auto opts = q.options();
+ 
+     TORCH_CHECK(d_v % (num_per_channels * 4) == 0); // 4 is the number of uint8 in uint32, since `use_packed_ue8m0` is `True`
+-    at::Tensor out_fp8 = torch::empty({s_q, n_wv_group, wv_group_size * d_v}, opts.dtype(torch::kFloat8_e4m3fn));
+-    uint32_t out_sf_scale_gran = 32; // Since the weight is per-32 scaled and deep_gemm.einsum requires A and B to have the same scale granularity, the output sf is always stored in a per-32 scaled format (num_per_channels is always 32)
+-    at::Tensor out_sf = allocate_scale_factor(s_q, wv_group_size * d_v, out_sf_scale_gran, opts, n_wv_group).transpose(0, 1);   // [s_q, n_wv_group, wv_group_size * d_v / (out_sf_scale_gran*4)]
++    at::Tensor out_fp8, out_sf;
++    if (trtllm_layout) {
++        // TensorRT-LLM's layouts: q head-major [s_q, h_q, d_qk], and out its token-major grouped MXFP8 O-A input:
++        // E4M3 [s_q, n_wv_group, wv_group_size * d_v] and, per group, UE8M0 scales in CUTLASS's 128x4 layout of a
++        // [pad128(s_q), wv_group_size * d_v / 32] matrix (the kernel zeroes the padding rows)
++        out_fp8 = torch::empty({s_q, (int64_t)n_wv_group, (int64_t)wv_group_size * d_v}, opts.dtype(torch::kFloat8_e4m3fn));
++        const int64_t sf_rows = (s_q + 127) / 128 * 128;
++        const int64_t sf_bytes = (int64_t)n_wv_group * sf_rows * ((int64_t)wv_group_size * d_v / 32);
++        out_sf = torch::empty({sf_bytes}, opts.dtype(torch::kUInt8));
++    } else {
++        out_fp8 = torch::empty({s_q, n_wv_group, wv_group_size * d_v}, opts.dtype(torch::kFloat8_e4m3fn));
++        uint32_t out_sf_scale_gran = 32; // Since the weight is per-32 scaled and deep_gemm.einsum requires A and B to have the same scale granularity, the output sf is always stored in a per-32 scaled format (num_per_channels is always 32)
++        out_sf = allocate_scale_factor(s_q, wv_group_size * d_v, out_sf_scale_gran, opts, n_wv_group).transpose(0, 1);   // [s_q, n_wv_group, wv_group_size * d_v / (out_sf_scale_gran*4)]
++    }
+     at::Tensor lse = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
+     KU_CHECK_CONTIGUOUS(out_fp8);
+     TORCH_CHECK(out_sf.stride(0) == 1);
+@@ -398,10 +429,40 @@
+ 
+         (fp8_e4m3*)out_fp8.data_ptr(),
+         (uint32_t*)out_sf.data_ptr(),
+-        (uint32_t)int64_stride_to_int(out_sf.stride(1)),
+-        (uint32_t)int64_stride_to_int(out_sf.stride(2))
++        trtllm_layout ? 0u : (uint32_t)int64_stride_to_int(out_sf.stride(1)),
++        trtllm_layout ? 0u : (uint32_t)int64_stride_to_int(out_sf.stride(2))
+     };
++    params.trtllm_layout = trtllm_layout;
++    // Temporary A/B switch (TLLM_FLASHMLA_EARLY_TRIGGER=1), off by default
++    static const bool early_trigger = [] {
++        const char *env = std::getenv("TLLM_FLASHMLA_EARLY_TRIGGER");
++        return env != nullptr && env[0] == '1' && env[1] == '\0';
++    }();
++    params.early_trigger = early_trigger;
++    if (block_counters.has_value()) {
++        // The dependent O-A GEMM starts a 128-row block once its counter reaches the block's rows
++        TORCH_CHECK(h_q == 64 && trtllm_layout, "block_counters need 64 heads and trtllm_layout");
++        KU_CHECK_DEVICE(block_counters);
++        KU_CHECK_DTYPE(block_counters, torch::kInt32);
++        KU_CHECK_CONTIGUOUS(block_counters);
++        TORCH_CHECK(block_counters->numel() >= (s_q + 127) / 128, "block_counters needs one counter per 128 rows");
++        params.block_counters = (uint32_t*)block_counters->data_ptr();
++        params.early_trigger = true;
++    }
++    TORCH_CHECK(row_rotation == 0 || (row_rotation > 0 && row_rotation < s_q), "row_rotation must be in [0, s_q)");
++    params.row_rotation = (uint32_t)row_rotation;
+ 
++    // SM107, 64 heads: the raw rows get their own ring (see core_attn config.h)
++    if (h_q == 64 && arch.major == 10 && arch.minor == 7) {
++        DISPATCH_BOOLEAN_FLAG(enable_q_norm, ENABLE_Q_NORM, ([&]() {
++            if (extra_model_type == ModelType::V41_FP4) {
++                sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, 64, ENABLE_Q_NORM, true}>(params);
++            } else {
++                sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41, 64, ENABLE_Q_NORM, true}>(params);
++            }
++        }));
++        return {out_fp8, out_sf, lse};
++    }
+     DISPATCH_NUM_HEADS(h_q, H_Q, ([&]() {
+         DISPATCH_BOOLEAN_FLAG(enable_q_norm, ENABLE_Q_NORM, ([&]() {
+             if (extra_model_type == ModelType::V41_FP4) {
+@@ -551,12 +612,19 @@
+ 
+ 
+ void register_fused_norm_rope_attn_rope_cast_fwd(pybind11::module_& m) {
++    namespace py = pybind11;
+     m.def("fused_norm_rope_attn_rope_cast_fwd", 
+         &fused_norm_rope_attn_rope_cast_fwd, 
+         "Run Fused Norm + RoPE + Core Attn + RoPE + Cast");
+     m.def("fused_norm_rope_attn_rope_cast_decode",
+         &fused_norm_rope_attn_rope_cast_decode,
+-        "Run Fused Norm + RoPE + Core Attn + RoPE + Cast (Decoding, with paged quantized KV cache)");
++        "Run Fused Norm + RoPE + Core Attn + RoPE + Cast (Decoding, with paged quantized KV cache)",
++        py::arg("q"), py::arg("kv"), py::arg("indices"), py::arg("sm_scale"), py::arg("d_v"), py::arg("attn_sink"),
++        py::arg("topk_length"), py::arg("extra_kv"), py::arg("extra_indices"), py::arg("extra_topk_length"),
++        py::arg("enable_q_norm"), py::arg("rms_norm_eps"), py::arg("token_positions"), py::arg("is_rope_neox_style"),
++        py::arg("rope_dim"), py::arg("cos_sin_cache"), py::arg("n_wv_group"), py::arg("num_per_channels"),
++        py::arg("use_tma_aligned_col_major_sf"), py::arg("round_sf"), py::arg("use_packed_ue8m0"),
++        py::arg("trtllm_layout"), py::arg("block_counters") = py::none(), py::arg("row_rotation") = 0);
+     m.def("permute_q_b_proj", &permute_q_b_proj,
+         "Permute q_b_proj weight layout for fused norm rope attn rope cast fwd");
+     m.def("permute_wv_proj", &permute_wv_proj,
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/config.h
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/config.h
+@@ -172,10 +172,16 @@
+ // Decode's WG1 dequantizes a KV block in registers and needs 128. The prefill KV producer issues TMA gathers and uses
+ // about 50, so the 1-CTA prefill kernels give WG0 256 for the software-pipelined O epilogue (EPILOGUE_TILES_AHEAD)
+ static constexpr bool WIDE_WG0 = !IS_DECODE && CLUSTER_SIZE == 1;
++// SM107 decode (CONFIG.RAW_RING): a block's raw rows are gathered into a ring of NUM_RAW_BUFS buffers apart from the
++// bf16 slots, so a gather waits for a raw buffer, which the dequant warps free as soon as they have read it, not for a
++// bf16 slot: gathers run up to NUM_RAW_BUFS blocks ahead of the dequant, also into the next job under the epilogue.
++// Two bf16 slots and two raw buffers keep the plan within the 232,448 B opt-in limit. The dequant warpgroup takes 8
++// more registers, from the softmax one
++static constexpr bool RAW_RING = IS_DECODE && CLUSTER_SIZE == 1 && CONFIG.RAW_RING;
+ static constexpr uint32_t WG0_REGS = WIDE_WG0 ? 256 : 184;
+-static constexpr uint32_t WG1_REGS = WIDE_WG0 ? 56 : 128;
++static constexpr uint32_t WG1_REGS = WIDE_WG0 ? 56 : RAW_RING ? 136 : 128;
+ static constexpr uint32_t WG2_REGS = 72;
+-static constexpr uint32_t WG3_REGS = 128;
++static constexpr uint32_t WG3_REGS = RAW_RING ? 120 : 128;
+ static_assert(WG0_REGS + WG1_REGS + WG2_REGS + WG3_REGS == 4 * 128);
+ // setmaxnreg takes a multiple of 8 in [24, 256]
+ static_assert(WG0_REGS % 8 == 0 && WG1_REGS % 8 == 0 && WG2_REGS % 8 == 0 && WG3_REGS % 8 == 0);
+@@ -218,13 +224,16 @@
+ // pipeline concentrates into a shorter time delay that softmax block
+ static constexpr uint32_t EPILOGUE_TILES_AHEAD = WIDE_WG0 ? std::min(6u, NUM_EPILOGUE_TILES) : 0;
+ 
+-static constexpr uint32_t NUM_KV_SLOTS = 3;
++static constexpr uint32_t NUM_KV_SLOTS = RAW_RING ? 2 : 3;
+ static constexpr uint32_t NUM_INDICES_BUFS = 4;
+ // Raw-gather barriers: an alternating pair, so two gather batches can be issued but not completed at the same
+ // time: the front of block k+1 waits for the dequant warps to be past block k-1, the previous user of
+ // bar_raw_kv_full[(k+1)%2], not past block k. With one barrier the front of block k+1 could be issued only
+ // after block k's rows had arrived, so warp 11's front time added to the transport time of every block
+ static constexpr uint32_t NUM_RAW_BARS = 2;
++static constexpr uint32_t NUM_RAW_BUFS = 2;     // RAW_RING
++static constexpr uint32_t NUM_RAW_STAGES = RAW_RING ? NUM_RAW_BUFS : NUM_RAW_BARS;  // raw-full barriers
++static constexpr uint32_t RAW_BUF_BYTES = B_TOPK / 4 * RAW_KV_GROUP_BYTES;
+ static constexpr uint32_t NUM_P_BUFS = CLUSTER_SIZE == 2 ? 1 : 2;
+ static constexpr uint32_t NEED_TP_EMPTY_BAR = NUM_P_BUFS == 1;  // Don't need to wait for P's emptiness as long as P has >= 2 buffers, since "we are issuing P[i]" <-- "O[i-2] has been issued" <-- "S[i-2] is ready" <-- "P[i-2] is free"
+ 
+@@ -286,13 +295,16 @@
+     transac_bar_t bar_SO_full, bar_SO_empty;
+     transac_bar_t bar_clc_full, bar_clc_empty;
+     transac_bar_t bar_li_mi_full, bar_li_mi_empty;
+-    // Completion of a block's raw gathers; block k uses index k % NUM_RAW_BARS (see NUM_RAW_BARS)
+-    transac_bar_t bar_raw_kv_full[IS_DECODE ? NUM_RAW_BARS : 0];
++    // Completion of a block's raw gathers; block k uses index k % NUM_RAW_STAGES (see NUM_RAW_BARS, RAW_RING)
++    transac_bar_t bar_raw_kv_full[IS_DECODE ? NUM_RAW_STAGES : 0];
+     // Dequant has passed the raw+scale completion wait; warp 11 may reuse this barrier index.
+-    transac_bar_t bar_wg1_past_raw[IS_DECODE ? NUM_RAW_BARS : 0];
++    transac_bar_t bar_wg1_past_raw[IS_DECODE && !RAW_RING ? NUM_RAW_BARS : 0];
++    // RAW_RING: the dequant warps have read raw buffer i
++    transac_bar_t bar_raw_empty[RAW_RING ? NUM_RAW_BUFS : 0];
+ 
+     ku::CLCResponseObj clc_response_obj;
+     array_aligned<uint32_t, 1> tmem_start_addr;
++    CUTE_ALIGNAS(1024) uint8_t raw_bufs[RAW_RING ? NUM_RAW_BUFS : 0][RAW_BUF_BYTES];
+ };
+ static_assert(sizeof(SharedMemoryPlan) <= 227 * 1024);
+ 
+@@ -345,6 +357,7 @@
+     static constexpr int WG3_SYNC = 1;
+     static constexpr int WG3_WARP02_SYNC = 2;
+     static constexpr int WG3_WARP13_SYNC = 3;
++    static constexpr int WG0_STORED_SYNC = 4;   // Decode with block counters: WG0 has stored a job's output
+     static constexpr int WG1_DEQUANT_SYNC = 7;  // The dequant warpgroup, between reading a block's raw rows and writing its bf16 rows back
+ };
+ 
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel.cuh
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cuda_fp8.h>
++#include <cstdlib>
+ #include <cutlass/arch/reg_reconfig.h>
+ #include <cutlass/cluster_launch.hpp>
+ #include <cute/tensor.hpp>
+@@ -188,7 +189,7 @@
+     // bf16 of the e4m3 scale, exact: the product has at most 2 + 4 significant bits). Then the STS.128s, the fence,
+     // and the kv_slot_full arrive. The caller passes the block's slot and indices buffer and advances its own ring state
+     template<uint32_t NUM_FP8_TOKENS>
+-    __device__ __forceinline__ void body(uint32_t kv_slot_idx, uint32_t indices_buf_idx) const {
++    __device__ __forceinline__ void body(uint32_t kv_slot_idx, uint32_t kv_bar_phase, uint32_t raw_buf, uint32_t indices_buf_idx) const {
+         using cutlass::arch::NamedBarrier;
+         auto for_each_token = [&](auto callable) {
+             cute::for_each(cute::make_int_sequence<NUM_TOKENS_PER_THREAD>{}, [&](auto token_idx) {
+@@ -200,6 +201,11 @@
+             });
+         };
+         uint8_t *slot_base = (uint8_t*)smem.kv_slots[kv_slot_idx];
++        // The block's raw rows and their scales: in the slot, or in a raw buffer of the ring (K::RAW_RING)
++        uint8_t *raw_base = slot_base;
++        if constexpr (K::RAW_RING) {
++            raw_base = smem.raw_bufs[raw_buf];
++        }
+ 
+         uint32_t cached_scales[NUM_TOKENS_PER_THREAD][SCALE_WORDS_PER_LANE];
+         for_each_token([&]<typename F>(uint32_t token_idx) {
+@@ -209,7 +215,7 @@
+                     return slot_base + (F::IS_FP4 ? extra_scale_offset : orig_scale_offset) + token_idx * scale_token_stride;
+                 } else {
+                     uint32_t row = get_row_idx(token_idx);
+-                    return slot_base + row / 4 * K::RAW_KV_GROUP_BYTES + row % 4 * F::RAW_TOKEN_SMEM_STRIDE + F::SCALE_OFFSET;
++                    return raw_base + row / 4 * K::RAW_KV_GROUP_BYTES + row % 4 * F::RAW_TOKEN_SMEM_STRIDE + F::SCALE_OFFSET;
+                 }
+             }();
+             if constexpr (F::IS_FP4) {
+@@ -245,13 +251,19 @@
+         uint32_t cached_input[NUM_TOKENS_PER_THREAD][MAX_QUANT_CHUNKS_PER_LANE][4];
+         for_each_token([&]<typename F>(uint32_t token_idx) {
+             uint32_t row = get_row_idx(token_idx);
+-            uint8_t *row_base = slot_base + row / 4 * K::RAW_KV_GROUP_BYTES + row % 4 * F::RAW_TOKEN_SMEM_STRIDE;
++            uint8_t *row_base = raw_base + row / 4 * K::RAW_KV_GROUP_BYTES + row % 4 * F::RAW_TOKEN_SMEM_STRIDE;
+             CUTE_UNROLL
+             for (uint32_t g = 0; g < F::NUM_QUANT_CHUNKS_PER_LANE; ++g) {
+                 *(__int128_t*)(cached_input[token_idx][g]) = ku::ld_shared(row_base + (get_chunk_base<F>(g / 4) + g % 4) * 16);
+             }
+         });
+-        NamedBarrier::arrive_and_wait(128, K::barrier_ids::WG1_DEQUANT_SYNC);  // Make sure everyone has finished reading
++        if constexpr (K::RAW_RING) {
++            // Free the raw buffer for the gather NUM_RAW_BUFS blocks ahead, then wait for the bf16 slot
++            smem.bar_raw_empty[raw_buf].arrive();
++            smem.bar_kv_slot_empty[kv_slot_idx].wait(kv_bar_phase ^ 1);
++        } else {
++            NamedBarrier::arrive_and_wait(128, K::barrier_ids::WG1_DEQUANT_SYNC);  // Make sure everyone has finished reading
++        }
+ 
+         for_each_token([&]<typename F>(uint32_t token_idx) {
+             static constexpr uint32_t NUM_STS_PER_CHUNK = num_sts_per_chunk<F>();
+@@ -303,12 +315,12 @@
+     // Dispatch on this thread's number of fp8 tokens (warp-uniform since topk % 8 == 0) so a token's
+     // conversion code is fixed at compile time by its format. When both caches have the same format
+     // (both caches fp8, or one cache) every token takes the same code, so one body serves every value
+-    __device__ __forceinline__ void run_block(uint32_t num_fp8_tokens, uint32_t kv_slot_idx, uint32_t indices_buf_idx) const {
++    __device__ __forceinline__ void run_block(uint32_t num_fp8_tokens, uint32_t kv_slot_idx, uint32_t kv_bar_phase, uint32_t raw_buf, uint32_t indices_buf_idx) const {
+         if constexpr (std::is_same_v<OrigFormat, ExtraFormat>) {
+-            body<NUM_TOKENS_PER_THREAD>(kv_slot_idx, indices_buf_idx);
++            body<NUM_TOKENS_PER_THREAD>(kv_slot_idx, kv_bar_phase, raw_buf, indices_buf_idx);
+         } else {
+             [&]<uint32_t... Ks>(std::integer_sequence<uint32_t, Ks...>) {
+-                ((num_fp8_tokens == Ks ? body<Ks>(kv_slot_idx, indices_buf_idx) : void()), ...);
++                ((num_fp8_tokens == Ks ? body<Ks>(kv_slot_idx, kv_bar_phase, raw_buf, indices_buf_idx) : void()), ...);
+             }(std::make_integer_sequence<uint32_t, NUM_TOKENS_PER_THREAD + 1>{});
+         }
+     }
+@@ -417,9 +429,13 @@
+         smem.bar_li_mi_empty.init(128); // CTA-local
+         if constexpr (IS_DECODE) {
+             CUTE_UNROLL
+-            for (uint32_t i = 0; i < NUM_RAW_BARS; ++i) {
++            for (uint32_t i = 0; i < NUM_RAW_STAGES; ++i) {
+                 smem.bar_raw_kv_full[i].init(IS_2CTA && cta_idx == 0 ? 33 : 1);  // TMA leader + CTA0's 32 deferred cp.async arrivals
+-                smem.bar_wg1_past_raw[i].init(4);      // CTA-local: one elected arrive per dequant warp
++                if constexpr (RAW_RING) {
++                    smem.bar_raw_empty[i].init(128);   // CTA-local: every dequant thread, after reading its raw rows
++                } else {
++                    smem.bar_wg1_past_raw[i].init(4);  // CTA-local: one elected arrive per dequant warp
++                }
+             }
+         }
+         fence_barrier_init();
+@@ -436,6 +452,14 @@
+     } else {
+         __syncthreads();
+     }
++    // Under programmatic dependent launch the setup above overlaps the previous kernel; its outputs are read only below
++    cudaGridDependencySynchronize();
++    if constexpr (IS_DECODE) {
++        if (params.early_trigger) {
++            // The next kernel (the O-A GEMM) launches once every CTA is past here and waits before reading the output
++            cudaTriggerProgrammaticLaunchCompletion();
++        }
++    }
+ 
+     struct OuterloopArgs {
+         bool is_valid;
+@@ -451,6 +475,9 @@
+     auto _make_outer_loop_args = [&](uint32_t job_idx_mod_2, uint32_t cta_x_idx) -> OuterloopArgs {
+         uint32_t s_q_idx = cta_x_idx / CLUSTER_SIZE;
+         if constexpr (IS_DECODE) {
++            // Job j attends row (j + row_rotation) % s_q
++            s_q_idx += params.row_rotation;
++            s_q_idx -= s_q_idx >= (uint32_t)params.s_q ? (uint32_t)params.s_q : 0u;
+             uint32_t topk_length = params.topk_length ? (uint32_t)__ldg(params.topk_length + s_q_idx) : (uint32_t)params.topk;
+             uint32_t extra_topk_length = params.extra_topk_length ? (uint32_t)__ldg(params.extra_topk_length + s_q_idx) : (uint32_t)params.extra_topk;
+             bool have_extra_kv = params.extra_topk > 0;
+@@ -583,8 +610,10 @@
+                 for (uint32_t i = 0; i < TILE_SIZE / NUM_BF16_PER_LOAD; ++i) {
+                     uint32_t h_q_idx = cta_idx * H_Q_PER_CTA + idx_in_warpgroup % H_Q_PER_CTA;
+                     uint32_t d_q_idx = tile_idx * TILE_SIZE + i * NUM_BF16_PER_LOAD;
++                    // Q is [d_qk / 16][h_q][16] (permute_q_b_proj), or [h_q][d_qk] with the TensorRT-LLM layouts
++                    const uint32_t q_offset = params.trtllm_layout ? h_q_idx * D_QK + d_q_idx : h_q_idx * NUM_BF16_PER_LOAD + d_q_idx * H_Q;
+                     KU_LDG_256(
+-                        q_token_base + h_q_idx * NUM_BF16_PER_LOAD + d_q_idx * H_Q + (GROUP_Q_LOADS ? q_load_dep : 0u), // always 0
++                        q_token_base + q_offset + (GROUP_Q_LOADS ? q_load_dep : 0u), // always 0
+                         cached_q + local_tile_idx * TILE_SIZE + i * NUM_BF16_PER_LOAD,
+                         ".nc", "no_allocate", "evict_first", "256B"
+                     );
+@@ -788,6 +817,24 @@
+                     mma_atom_idx * MMA_ATOM_N + (warp_idx/(H_Q_PER_CTA/32)) * (MMA_ATOM_N/FOLD_FACTOR) :
+                     mma_atom_idx * NUM_O_TMEM_COLS_PER_ATOM + (warp_idx/(H_Q_PER_CTA/32)) * MMA_ATOM_N;
+                 uint32_t head_dim_idx = head_dim_idx_base + epilogue_tile_idx_in_atom * EPILOGUE_TILE_SIZE;
++                if (params.trtllm_layout) {
++                    // E4M3 [s_q, n_wv_group, WV_GROUP_SIZE * D_VO]; per group the 128x4 UE8M0 layout of pad128(s_q) rows
++                    static constexpr uint32_t K_BLOCKS = WV_GROUP_SIZE * D_VO / OUTPUT_SAVE_AS_SCALE_GRAN;
++                    const uint32_t m = cur_job.s_q_idx;
++                    const uint32_t kb = head_idx_in_wv_group * (D_VO / OUTPUT_SAVE_AS_SCALE_GRAN) + head_dim_idx / OUTPUT_SAVE_AS_SCALE_GRAN;
++                    const uint64_t sf_rows = (uint64_t)(params.s_q + 127) / 128 * 128;
++                    uint8_t *sf_group = (uint8_t*)params.out_sf + wv_group_idx * sf_rows * K_BLOCKS + (kb / 4) * 512 + kb % 4;
++                    sf_group[(m / 128) * (K_BLOCKS * 128) + (m % 32) * 16 + ((m % 128) / 32) * 4] = (uint8_t)(exp_sf + 127);
++                    // Zero scales for the padding rows: token m clears rows s_q + m, s_q + m + s_q, ... below sf_rows
++                    for (uint64_t p = (uint64_t)params.s_q + m; p < sf_rows; p += params.s_q)
++                        sf_group[(p / 128) * (K_BLOCKS * 128) + (p % 32) * 16 + ((p % 128) / 32) * 4] = 0;
++                    KU_STG_256(
++                        params.out_fp8 + (uint64_t)m * (H_Q * D_VO) + wv_group_idx * (WV_GROUP_SIZE * D_VO) + head_idx_in_wv_group * D_VO + head_dim_idx,
++                        tile_fp8,
++                        "no_allocate",
++                        "evict_first"
++                    );
++                } else {
+                 uint32_t sf_block_idx = head_idx_in_wv_group + (head_dim_idx/OUTPUT_SAVE_AS_SCALE_GRAN) * WV_GROUP_SIZE;
+                 *((uint8_t*)(params.out_sf + cur_job.s_q_idx + wv_group_idx*params.stride_out_sf_wv_group + (sf_block_idx/4)*params.stride_out_sf_head_dim) + sf_block_idx%4) = (uint8_t)(exp_sf + 127);  // TODO Optimize
+                 KU_STG_256(
+@@ -796,6 +843,7 @@
+                     "no_allocate",
+                     "evict_first"
+                 );
++                }
+             };
+ 
+             if constexpr (EPILOGUE_TILES_AHEAD > 0) {
+@@ -876,6 +924,16 @@
+                 load_q_and_save_to_tmem(next_job);
+             }
+             store_o(cur_job, !next_job.is_valid);
++            if constexpr (IS_DECODE && CLUSTER_SIZE == 1) {
++                if (params.block_counters != nullptr) {
++                    // Count the row in its 128-row block once all of WG0 has stored it: fence + red is a release
++                    NamedBarrier::arrive_and_wait(128, barrier_ids::WG0_STORED_SYNC);
++                    if (idx_in_warpgroup == 0) {
++                        asm volatile("fence.acq_rel.gpu;\n\tred.relaxed.gpu.global.add.u32 [%0], 1;"
++                            :: "l"(params.block_counters + cur_job.s_q_idx / 128) : "memory");
++                    }
++                }
++            }
+             cur_job = next_job;
+         } while (cur_job.is_valid);
+ 
+@@ -885,7 +943,12 @@
+         }
+     } else if (warpgroup_idx == 3) {
+         // Scale & Exp warpgroup
+-        cutlass::arch::warpgroup_reg_alloc<WG3_REGS>();
++        // setmaxnreg.inc may only raise the 128 registers of the launch, .dec only lower them
++        if constexpr (WG3_REGS >= 128) {
++            cutlass::arch::warpgroup_reg_alloc<WG3_REGS>();
++        } else {
++            cutlass::arch::warpgroup_reg_dealloc<WG3_REGS>();
++        }
+ 
+         OuterloopArgs cur_job = get_first_job();
+         uint32_t local_warp_idx = warp_idx - 12;
+@@ -1374,12 +1437,18 @@
+                 // raw gather4s and CTA0 scale copies, both tracked by bar_raw_kv_full[index]
+                 RingBufferState rs;
+                 auto issue_front = [&](const OuterloopArgs &job, uint32_t kv_block_idx) {
+-                    uint32_t raw_buf = rs.get<NUM_RAW_BARS>().first;
++                    auto [raw_buf, raw_bar_phase] = rs.get<NUM_RAW_STAGES>();
+                     auto [kv_slot_idx, kv_bar_phase] = rs.get<NUM_KV_SLOTS>();
+-                    smem.bar_kv_slot_empty[kv_slot_idx].wait(kv_bar_phase^1);
++                    uint8_t *slot_base = (uint8_t*)smem.kv_slots[kv_slot_idx];
++                    if constexpr (RAW_RING) {
++                        // The raw rows go to the ring: wait for the buffer's previous block to be read
++                        smem.bar_raw_empty[raw_buf].wait(raw_bar_phase^1);
++                        slot_base = smem.raw_bufs[raw_buf];
++                    } else {
++                        smem.bar_kv_slot_empty[kv_slot_idx].wait(kv_bar_phase^1);
++                    }
+                     auto [indices_buf_idx, indices_bar_phase] = rs.get<NUM_INDICES_BUFS>();
+                     smem.bar_indices_full[indices_buf_idx].wait(indices_bar_phase);
+-                    uint8_t *slot_base = (uint8_t*)smem.kv_slots[kv_slot_idx];
+ 
+                     // CTA0's lanes prefetch scales while its elected lane issues the raw gathers.
+                     if constexpr (IS_2CTA) {
+@@ -1444,9 +1513,11 @@
+                         // barrier and the next front's arrives cannot complete a phase ahead of one. The barrier is
+                         // at most at that block's phase (the next front has not been issued), so the parity is
+                         // unambiguous
+-                        if (issued_block_idx + 1 >= NUM_RAW_BARS) {
+-                            auto [past_raw_buf, past_raw_phase] = RingBufferState{issued_block_idx + 1 - NUM_RAW_BARS}.get<NUM_RAW_BARS>();
+-                            smem.bar_wg1_past_raw[past_raw_buf].wait(past_raw_phase);
++                        if constexpr (!RAW_RING) {
++                            if (issued_block_idx + 1 >= NUM_RAW_BARS) {
++                                auto [past_raw_buf, past_raw_phase] = RingBufferState{issued_block_idx + 1 - NUM_RAW_BARS}.get<NUM_RAW_BARS>();
++                                smem.bar_wg1_past_raw[past_raw_buf].wait(past_raw_phase);
++                            }
+                         }
+                         bool has_next = true;
+                         if (kv_block_idx + 1 == cur_job.num_kv_blocks) {
+@@ -1484,10 +1555,12 @@
+                     next_job.is_valid = false;
+                     CUTE_NO_UNROLL
+                     for (uint32_t kv_block_idx = 0; kv_block_idx < cur_job.num_kv_blocks; ++kv_block_idx) {
+-                        auto [raw_buf, raw_bar_phase] = rs_back.get<NUM_RAW_BARS>();
++                        auto [raw_buf, raw_bar_phase] = rs_back.get<NUM_RAW_STAGES>();
+                         smem.bar_raw_kv_full[raw_buf].wait(raw_bar_phase);
+-                        if (elect_one_sync()) {
+-                            smem.bar_wg1_past_raw[raw_buf].arrive();
++                        if constexpr (!RAW_RING) {
++                            if (elect_one_sync()) {
++                                smem.bar_wg1_past_raw[raw_buf].arrive();
++                            }
+                         }
+                         if (kv_block_idx + 1 == cur_job.num_kv_blocks) {
+                             next_job = get_next_job(cur_job);
+@@ -1499,7 +1572,7 @@
+                         ) / DQ::NUM_ROWS_PER_WAVEFRONT;
+                         auto [indices_buf_idx, indices_bar_phase] = rs_back.get<NUM_INDICES_BUFS>();
+                         auto [kv_slot_idx, kv_bar_phase] = rs_back.get<NUM_KV_SLOTS>();
+-                        dq_rows.run_block(num_fp8_tokens, kv_slot_idx, indices_buf_idx);
++                        dq_rows.run_block(num_fp8_tokens, kv_slot_idx, kv_bar_phase, raw_buf, indices_buf_idx);
+                         rs_back.update();
+                     }
+                     cur_job = next_job;
+@@ -1662,15 +1735,21 @@
+     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
+     KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+ 
+-    cutlass::ClusterLaunchParams launch_params = {
++    // 1-CTA decode: programmatic dependent launch unless TRTLLM_ENABLE_PDL is 0, as in TensorRT-LLM
++    static const bool launch_with_pdl = IS_DECODE && CLUSTER_SIZE == 1 && [] {
++        const char *env = std::getenv("TRTLLM_ENABLE_PDL");
++        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
++    }();
++    void *kernel_args[] = {(void*)&params, (void*)&tma_params, (void*)&aux_params};
++    KU_CUTLASS_CHECK(cutlass::ClusterLauncher::launch(
+         dim3(params.s_q * CLUSTER_SIZE, 1, 1),
+-        dim3(NUM_THREADS, 1, 1),
+         dim3(CLUSTER_SIZE, 1, 1),
++        dim3(NUM_THREADS, 1, 1),
+         smem_size,
+-        params.stream
+-    };
+-    KU_CUTLASS_CHECK(cutlass::launch_kernel_on_cluster(
+-        launch_params, (void*)kernel, params, tma_params, aux_params
++        params.stream,
++        (void const*)kernel,
++        kernel_args,
++        launch_with_pdl
+     ));
+ }
+ 
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel.h
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel.h
+@@ -15,6 +15,7 @@
+     ModelType EXTRA_MODEL_TYPE;    // Decode only, the format of the extra KV cache. V41 for prefill
+     uint32_t H_Q;
+     bool ENABLE_Q_NORM;
++    bool RAW_RING = false;      // Decode, 64 heads (SM107): raw rows in a ring apart from the bf16 slots (see config.h)
+ };
+ 
+ // Parameters for the fused Q-b-norm + Q RoPE + Core Attention Forward (prefill/decoding) + O RoPE + O Cast kernel
+@@ -42,6 +43,19 @@
+     fp8_e4m3* __restrict__ out_fp8; // [s_q, n_wv_group, wv_group_size * d_v]
+     uint32_t* __restrict__ out_sf;   // [s_q, n_wv_group, (wv_group_size*d_v) / 32 / 4], contiguous on the first (s_q) dim
+     uint32_t stride_out_sf_wv_group, stride_out_sf_head_dim;
++
++    // TensorRT-LLM's layouts (see fused_norm_rope_attn_rope_cast_decode): Q head-major, as Q-B writes it, and the
++    // output as its token-major grouped MXFP8 O-A input
++    bool trtllm_layout;
++
++    // Decode: release the programmatic dependents once every CTA is past the dependency wait
++    bool early_trigger;
++
++    // Decode, 1-CTA jobs: per 128-row block, the number of rows whose output is stored (one release add per row), or null
++    uint32_t* __restrict__ block_counters;
++
++    // Decode: job j attends row (j + row_rotation) % s_q (0: row j)
++    uint32_t row_rotation;
+ };
+ 
+ template<SparseAttnFwdMode FWD_MODE>
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h64_decode_nonorm.cu
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h64_decode_nonorm.cu
+@@ -4,5 +4,6 @@
+ namespace sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+ 
+ template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41, 64, false}>(const ParamT<SparseAttnFwdMode::Decode>& params);
++template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41, 64, false, true}>(const ParamT<SparseAttnFwdMode::Decode>& params);
+ 
+ }
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h64_decode_norm.cu
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41_h64_decode_norm.cu
+@@ -4,5 +4,6 @@
+ namespace sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+ 
+ template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41, 64, true}>(const ParamT<SparseAttnFwdMode::Decode>& params);
++template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41, 64, true, true}>(const ParamT<SparseAttnFwdMode::Decode>& params);
+ 
+ }
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41fp4_h64_decode_nonorm.cu
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41fp4_h64_decode_nonorm.cu
+@@ -4,5 +4,6 @@
+ namespace sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+ 
+ template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, 64, false}>(const ParamT<SparseAttnFwdMode::Decode>& params);
++template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, 64, false, true}>(const ParamT<SparseAttnFwdMode::Decode>& params);
+ 
+ }
+--- a/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41fp4_h64_decode_norm.cu
++++ b/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v41fp4_h64_decode_norm.cu
+@@ -4,5 +4,6 @@
+ namespace sm100::prefill::fused_norm_rope_attn_rope_cast_fwd::core_attn {
+ 
+ template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, 64, true}>(const ParamT<SparseAttnFwdMode::Decode>& params);
++template void run_fused_norm_rope_attn_rope_cast_fwd_kernel<Config{SparseAttnFwdMode::Decode, ModelType::V41, ModelType::V41_FP4, 64, true, true}>(const ParamT<SparseAttnFwdMode::Decode>& params);
+ 
+ }
+--- a/csrc/3rdparty/cutlass/include/cutlass/arch/reg_reconfig.h
++++ b/csrc/3rdparty/cutlass/include/cutlass/arch/reg_reconfig.h
+@@ -58,6 +58,7 @@
+          (__CUDA_ARCH__ == 1000 && CUDA_ARCH_FAMILY(1000))  \
+       || (__CUDA_ARCH__ == 1010 && CUDA_ARCH_FAMILY(1010))  \
+       || (__CUDA_ARCH__ == 1030 && CUDA_ARCH_FAMILY(1030))  \
++      || (__CUDA_ARCH__ == 1070 && CUDA_ARCH_FAMILY(1070))  \
+       || (__CUDA_ARCH__ == 1200 && CUDA_ARCH_FAMILY(1200))  \
+       || (__CUDA_ARCH__ == 1210 && CUDA_ARCH_CONDITIONAL_OR_FAMILY(1210))  \
+     )
+--- a/csrc/3rdparty/cutlass/include/cutlass/arch/config.h
++++ b/csrc/3rdparty/cutlass/include/cutlass/arch/config.h
+@@ -193,6 +193,13 @@
+   #endif
+ #endif
+ 
++// SM107f: SM100f code runs on SM107, so its family-specific build takes the SM100f features
++#if !CUTLASS_CLANG_CUDA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1070 && CUDA_ARCH_FAMILY(1070)
++  #if !defined(CUTLASS_ARCH_MMA_SM100F_ENABLED)
++    #define CUTLASS_ARCH_MMA_SM100F_ENABLED 1
++  #endif
++#endif
++
+ // SM121 and SM121a
+ #if !CUTLASS_CLANG_CUDA && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+   #define CUTLASS_ARCH_MMA_SM121_SUPPORTED 1

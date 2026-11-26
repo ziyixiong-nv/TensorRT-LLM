@@ -144,6 +144,7 @@ class _KVCacheManagerConfigFieldSpec:
     regions: object = None
     host_mem_backing: object = None
     cold_typical_step: object = None
+    cold_private_batch: object = None
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__

@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 import torch
 
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+from tensorrt_llm._torch.custom_ops.router_topk import RouterTopK
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
 from tensorrt_llm._torch.route_capture import get_active_route_capture  # R3
@@ -149,6 +150,8 @@ class MoEForwardHooks:
     addend: Optional[torch.Tensor] = None
     addend_ready: Optional[torch.cuda.Event] = None
     addend_fused: bool = False
+    # The caller also takes a ``PulledMoeOutput`` (a pull combine's partials and the addend).
+    pulled_output: bool = False
 
     def run_post_routing(self) -> None:
         """Run ``post_routing`` once: the first chunk of a chunked forward that routes runs it."""
@@ -214,6 +217,11 @@ class MoEScheduler(ABC):
         logits may come as ``RouterLogitPartials``. A separately routed forward reads them whole."""
         return False
 
+    def routes_from_router_topk(self, routing_aux: Optional[torch.Tensor]) -> bool:
+        """Whether this forward takes ``routing_method.apply``'s result as ``RouterTopK`` in place of
+        the router logits."""
+        return False
+
     @abstractmethod
     def forward(
         self,
@@ -272,7 +280,20 @@ class ExternalCommMoEScheduler(MoEScheduler):
         if isinstance(comm, NVLinkOneSided) and isinstance(
             getattr(moe, "routing_method", None), DeepSeekV4MoeRoutingMethod
         ):
-            comm.enable_pull_combine()
+            comm.enable_pull_combine(zeroed_payload=moe.backend.accepts_zeroed_moe_output())
+
+    def routes_from_router_topk(self, routing_aux: Optional[torch.Tensor]) -> bool:
+        """Take ``routing_method.apply``'s result ready-made unless a routing aux, a router weight on
+        the input, a dynamic or replica-plan balancer, or a cleared ``fused_route_quant_enabled`` needs
+        the logits; a static balancer maps the ids through its slot table after routing."""
+        moe = self.moe
+        return (
+            routing_aux is None
+            and not moe.apply_router_weight_on_input
+            and not moe._using_dynamic_load_balancer()
+            and not moe._load_balancer_uses_replica_plan()
+            and moe.backend.fused_route_quant_enabled
+        )
 
     def forward(
         self,
@@ -640,19 +661,29 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 ):
                     # A fused route+quant reads an unquantized x; a quantized one is only routed.
                     input_ready_event = _wait_input_ready(input_ready_event)
-                fused_result = self._try_fused_route_quant(
-                    x,
-                    router_logits,
-                    routing_aux,
-                    moe._warmup_placement_route_counters(row_offset),
-                )
+                if not isinstance(router_logits, RouterTopK):
+                    fused_result = self._try_fused_route_quant(
+                        x,
+                        router_logits,
+                        routing_aux,
+                        moe._warmup_placement_route_counters(row_offset),
+                    )
             # A routing kernel that also sorts writes tables for the ids it
             # produced, so they hold only if those ids reach this rank as is.
             sorted_result = None
-            if fused_result is None and routing_aux is None and moe.sort_routing_applies:
+            if (
+                fused_result is None
+                and routing_aux is None
+                and moe.sort_routing_applies
+                and not isinstance(router_logits, RouterTopK)
+            ):
                 sorted_result = moe.backend.try_route_with_sort(router_logits)
 
-            if sorted_result is not None:
+            if isinstance(router_logits, RouterTopK):
+                # The router GEMM's launch routed already.
+                token_selected_experts = router_logits.ids
+                token_final_scales = router_logits.weights
+            elif sorted_result is not None:
                 token_selected_experts, token_final_scales, sort_tables = sorted_result
                 # The tables describe exactly these ids; hold on to them past the
                 # perfect-router hook below, which may rebind token_selected_experts.
@@ -743,7 +774,11 @@ class ExternalCommMoEScheduler(MoEScheduler):
         # ========== Step 3: EPLB - Update statistics and route ==========
         if moe.layer_load_balancer and token_selected_experts is not None:
             # Only a fused-comm backend's routing launch counts its own picks (routes_counted).
-            moe._load_balancer_count_warmup(token_selected_experts, router_logits, row_offset)
+            moe._load_balancer_count_warmup(
+                token_selected_experts,
+                None if isinstance(router_logits, RouterTopK) else router_logits,
+                row_offset,
+            )
             moe._load_balancer_done_wait_gpu_stage(is_first_call)
 
             # NVLink two-sided / one-sided gather EPLB stats themselves; skip the
@@ -820,6 +855,12 @@ class ExternalCommMoEScheduler(MoEScheduler):
             # through **kwargs, so the request does not need a comm-side test.
             if moe.backend.input_requirement.requires_sanitized_expert_ids:
                 dispatch_kwargs["enable_sanitize_expert_ids"] = True
+            if self._is_using_nvlink_one_sided():
+                # A pull step's dispatch may zero the combine region the experts then write.
+                dispatch_kwargs["layer_idx"] = moe.layer_idx
+                dispatch_kwargs["zeroed_combine"] = self._zeroed_combine(output_dtype, do_finalize)
+                # A per-layer setting, so both ranks write and read the same row layout.
+                dispatch_kwargs["token_rows"] = getattr(moe, "pull_token_rows", False)
             if isinstance(moe.comm, DeepEPLowLatency):
                 use_deep_ep_direct_metadata = moe.backend.can_use_deep_ep_direct_metadata(
                     supports_post_quant
@@ -942,7 +983,11 @@ class ExternalCommMoEScheduler(MoEScheduler):
                     all_rank_max_num_tokens, moe_hooks.addend.shape[0]
                 )
             ):
-                addend_kwargs = {"addend": moe_hooks.addend, "addend_ready": moe_hooks.addend_ready}
+                addend_kwargs = {
+                    "addend": moe_hooks.addend,
+                    "addend_ready": moe_hooks.addend_ready,
+                    "pulled": moe_hooks.pulled_output,
+                }
                 moe_hooks.addend_fused = True
             final_hidden_states = moe.comm.combine(
                 final_hidden_states,
@@ -1051,6 +1096,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
     ) -> torch.Tensor:
         """Multiple-chunk path with optional aux-stream overlap."""
         moe = self.moe
+        if moe_hooks is not None:
+            # Chunk outputs are concatenated, and a later chunk's dispatch would precede the read.
+            moe_hooks.pulled_output = False
 
         # ========== Chunk preparation ==========
         if moe.use_dp:
@@ -1255,16 +1303,16 @@ class ExternalCommMoEScheduler(MoEScheduler):
         all_rank_num_tokens: Optional[List[int]],
         output_dtype: Optional[torch.dtype],
         do_finalize: bool,
-    ) -> Tuple[Optional[torch.Tensor], bool]:
+    ) -> Tuple[Optional[torch.Tensor], bool, bool]:
         """Decide the NVLinkOneSided combine payload buffer for this forward.
 
-        Returns ``(moe_output, payload_in_workspace)``. Both are decided on
-        every path, including the ones that opt out, so the flag can never be
-        inherited from a previous forward.
+        Returns ``(moe_output, payload_in_workspace, moe_output_zeroed)``. All are
+        decided on every path, including the ones that opt out, so the flags can
+        never be inherited from a previous forward.
         """
         moe = self.moe
         if not isinstance(moe.comm, NVLinkOneSided):
-            return None, False
+            return None, False, False
 
         if not do_finalize:
             # The backend returns the unfinalized triple and writes nothing
@@ -1275,12 +1323,12 @@ class ExternalCommMoEScheduler(MoEScheduler):
             # argument -- is what combine() believes. The finalize that runs
             # before the combine produces a fresh tensor, which has to be
             # staged like any other caller-owned payload.
-            return None, False
+            return None, False, False
 
         if not moe.backend.supports_moe_output_in_alltoall_workspace():
             # Backend emits its own output tensor; a workspace buffer would be
             # left unfilled while combine() read from it.
-            return None, False
+            return None, False, False
 
         # None means "no override": the buffer matches the model output dtype.
         workspace_dtype = moe.backend.input_requirement.onesided_workspace_dtype or output_dtype
@@ -1290,10 +1338,33 @@ class ExternalCommMoEScheduler(MoEScheduler):
         )
         runtime_max_tokens_per_rank = max(all_rank_num_tokens)
 
+        if self._zeroed_combine(output_dtype, do_finalize) is not None:
+            moe_output = moe.comm.zeroed_combine_payload(
+                runtime_max_tokens_per_rank, moe.hidden_size, workspace_dtype, moe.layer_idx
+            )
+            return moe_output, True, True
         moe_output = moe.comm.get_combine_payload_tensor_in_workspace(
             runtime_max_tokens_per_rank, moe.hidden_size, workspace_dtype
         )
-        return moe_output, True
+        moe.comm.invalidate_zeroed_payload()
+        return moe_output, True, False
+
+    def _zeroed_combine(
+        self, output_dtype: Optional[torch.dtype], do_finalize: bool
+    ) -> Optional[Tuple[int, torch.dtype]]:
+        """``(hidden_size, dtype)`` of the zeroed NVLinkOneSided combine payload this forward's experts
+        write (``zeroed_combine_payload``), or None."""
+        moe = self.moe
+        if not (
+            isinstance(moe.comm, NVLinkOneSided)
+            and do_finalize
+            and moe.backend.supports_moe_output_in_alltoall_workspace()
+            and moe.comm.zeroes_combine_payload
+            and moe.backend.accepts_zeroed_moe_output()
+        ):
+            return None
+        dtype = moe.backend.input_requirement.onesided_workspace_dtype or output_dtype
+        return moe.hidden_size, dtype
 
     def _build_run_context(
         self,
@@ -1360,7 +1431,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         # Pre-quant dispatch: SFs arrive swizzled; post-quant dispatch: SFs
         # arrive unswizzled. Backends use this to skip a re-swizzle.
         supports_post_quant = moe.comm is not None and moe.comm.supports_post_quant_dispatch()
-        moe_output, payload_in_workspace = self._plan_onesided_workspace(
+        moe_output, payload_in_workspace, moe_output_zeroed = self._plan_onesided_workspace(
             all_rank_num_tokens=all_rank_num_tokens,
             output_dtype=output_dtype,
             do_finalize=do_finalize,
@@ -1381,6 +1452,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
             enable_alltoall=moe.enable_alltoall,
             moe_output=moe_output,
             payload_in_workspace=payload_in_workspace,
+            moe_output_zeroed=moe_output_zeroed,
+            fc2_row_map=moe.comm.combine_row_map() if moe_output_zeroed else None,
             recv_expert_count=recv_expert_count,
             deep_ep_expert_capacity=deep_ep_expert_capacity,
             use_deep_ep_direct_metadata=use_deep_ep_direct_metadata,
@@ -1411,8 +1484,8 @@ class FusedCommMoEScheduler(MoEScheduler):
        so peers can cross the in-kernel NVLink barrier.
     8. No external Communication.dispatch / Communication.combine.
     9. No multi-stream chunk overlap.
-    10. Reject a backend declaring ``input_requirement.run_moe_reuses_buffers``:
-        chunk outputs are kept, never copied, so such a backend would alias.
+    10. Copy every chunk output but the last when the backend declares
+        ``input_requirement.run_moe_reuses_buffers``: the next launch overwrites it.
 
     ``repeat_idx`` advancement is done by ``ConfigurableMoE.forward_impl``
     after this scheduler returns. The scheduler must not rotate
@@ -1480,19 +1553,6 @@ class FusedCommMoEScheduler(MoEScheduler):
             raise NotImplementedError(
                 "Fused-comm MoE expects BF16 activation; "
                 "quantization happens in backend.quantize_input."
-            )
-
-        # ``run_moe_reuses_buffers`` is an external-comm promise today: this
-        # scheduler already runs its chunks on one stream, but ``_run_chunks``
-        # keeps the tensor each chunk returned, so a backend whose next call
-        # overwrites it would hand ``torch.cat`` the same storage num_chunks
-        # times -- the last chunk's rows, silently, for every chunk. Refuse the
-        # combination rather than honour half of it.
-        if self.moe.backend.input_requirement.run_moe_reuses_buffers:
-            raise NotImplementedError(
-                f"{type(self.moe.backend).__name__} declares "
-                "run_moe_reuses_buffers; the fused-comm (MegaMoE) scheduler "
-                "does not copy chunk outputs and cannot drive it."
             )
 
         x_real, rl_real, input_ids_real, real_all_rank_num_tokens, ep_rank, had_meta = (
@@ -1679,6 +1739,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         NVLink barrier (SymmBuffer collective) can synchronize.
         """
         moe = self.moe
+        # ``forward`` refuses unreduced outputs (``do_finalize=False``) of more than one chunk.
+        reuses_buffers = do_finalize and moe.backend.input_requirement.run_moe_reuses_buffers
         outputs: List[torch.Tensor] = []
         row_offset = 0  # Router Replay: first forward row of the current chunk
         for idx_chunk in range(num_chunks):
@@ -1722,7 +1784,9 @@ class FusedCommMoEScheduler(MoEScheduler):
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
             row_offset += x_chunk.shape[0]
-            outputs.append(out_chunk)
+            # The last chunk needs no copy: ``forward``'s ``torch.cat`` copies it.
+            needs_copy = reuses_buffers and idx_chunk != num_chunks - 1
+            outputs.append(out_chunk.clone() if needs_copy else out_chunk)
         return outputs
 
     def _forward_chunk(

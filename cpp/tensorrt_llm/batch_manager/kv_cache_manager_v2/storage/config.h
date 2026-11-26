@@ -20,6 +20,7 @@
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/config.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include <cstddef>
@@ -52,13 +53,13 @@ using FixedSlotCounts = TypedVec<PoolGroupIndex, std::optional<SlotCount>>;
 
 [[nodiscard]] inline SlotCount slotCountValueFromSize(std::size_t count) noexcept
 {
-    TLLM_CHECK_DEBUG(count <= static_cast<std::size_t>(std::numeric_limits<SlotCount>::max()));
+    KVCM2_CHECK_DEBUG(count <= static_cast<std::size_t>(std::numeric_limits<SlotCount>::max()));
     return static_cast<SlotCount>(count);
 }
 
 [[nodiscard]] inline std::size_t slotCountToSizeT(SlotCount count) noexcept
 {
-    TLLM_CHECK_DEBUG_WITH_INFO(count >= 0, "Slot count must be non-negative for size_t conversion");
+    KVCM2_CHECK_DEBUG_WITH_INFO(count >= 0, "Slot count must be non-negative for size_t conversion");
     return static_cast<std::size_t>(count);
 }
 
@@ -165,7 +166,7 @@ struct SlotDescVariant
         for (auto const& cb : coalescedBuffers)
             out.push_back(cb.size());
         // Coalesced buffers must be sorted in descending size order.
-        TLLM_CHECK_DEBUG(std::is_sorted(out.begin(), out.end(), std::greater<>()));
+        KVCM2_CHECK_DEBUG(std::is_sorted(out.begin(), out.end(), std::greater<>()));
         return out;
     }
 };

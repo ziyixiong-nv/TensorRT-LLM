@@ -200,6 +200,7 @@ else:
         'flash_mla/LICENSE',
         'flash_mla/*.py',
         'flash_mla_cpp_tllm.*.so',
+        'flash_mla_v41_cpp_tllm.*.so',
     ]
 
 package_data += [

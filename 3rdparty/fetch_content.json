@@ -52,7 +52,8 @@
         "patches/deepgemm_paged_mqa_logits_page_mask.patch",
         "patches/deepgemm_mqa_logits_relu_fmax.patch",
         "patches/deepgemm_mega_mhc_tiled_sf.patch",
-        "patches/deepgemm_dsv41_bringup.patch"
+        "patches/deepgemm_dsv41_bringup.patch",
+        "patches/deepgemm_swiglu_fp8_epilogue.patch"
       ]
     },
     {
@@ -69,6 +70,14 @@
       "source_subdir": "dont-add-this-project-with-add-subdirectory",
       "patch_file": "patches/flashmla_release_gil.patch",
       "_comment": "When changing git_tag, check the conditions for releasing the GIL that the comment in patches/flashmla_release_gil.patch lists against the new sources; the patch still applying does not show that they hold."
+    },
+    {
+      "name": "flashmla_v41",
+      "git_repository": "https://github.com/deepseek-ai/FlashMLA.git",
+      "git_tag": "2e5429fc5653bab6e081f09477126f731882a6a9",
+      "patch_file": "patches/flashmla_v41.patch",
+      "git_submodules_recurse": true,
+      "source_subdir": "dont-add-this-project-with-add-subdirectory"
     },
     {
       "name": "fmt",

@@ -757,6 +757,14 @@ class ModelEngine:
             )
         return self._lora_owner
 
+    def set_remote_tail_decode_width(self, width: int) -> bool:
+        """Run remote-tail chunks of ``width`` rows as forced decode verify rows; False if the
+        runner cannot."""
+        if not isinstance(self._runner, DecoderRunner):
+            return False
+        self._runner.set_remote_tail_decode_width(width)
+        return True
+
     def set_lora_model_config(self, lora_model_config: LoraModelConfig) -> None:
         """Share the validated configuration with decoder execution."""
         self.lora_model_config = lora_model_config
@@ -1239,6 +1247,16 @@ class ModelEngine:
             enable_spec_decode=enable_spec_decode,
             runtime_draft_len=runtime_draft_len,
         )
+
+    def adp_padding_sampling_mode(
+        self, graph_batch: ScheduledRequests, *, enable_spec_decode: bool = False
+    ) -> int | None:
+        """The ``sampling_mode`` the forward of ``graph_batch`` sends on the
+        attention-DP padding exchange, or None when it sends none."""
+        mode = getattr(self._runner, "adp_padding_sampling_mode", None)
+        if mode is None:
+            return None
+        return mode(graph_batch, enable_spec_decode=enable_spec_decode)
 
     def _forward_scheduled(
         self,

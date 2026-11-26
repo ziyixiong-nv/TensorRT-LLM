@@ -337,6 +337,11 @@ def set_moe_comm_warmup(in_warmup: bool) -> None:
     _DEFAULT_GUARD.set_warmup(in_warmup)
 
 
+def moe_comm_in_warmup() -> bool:
+    """Whether the engine is in warmup (``set_moe_comm_warmup``)."""
+    return _DEFAULT_GUARD.in_warmup
+
+
 @contextlib.contextmanager
 def moe_comm_serving_timeouts(*, quiet: bool = False) -> Iterator[None]:
     """Apply the serving timeouts in the enclosed block.

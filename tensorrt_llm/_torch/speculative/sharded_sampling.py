@@ -26,7 +26,8 @@ vocabulary index, so every rank perturbs its columns as the full vocabulary woul
 One launch per call: programs ``(row, chunk)`` write the winner of their chunk; the last program
 to finish reduces them per row, stores one 8-byte entry per row into this rank's column of every
 rank's exchange slot (:class:`~tensorrt_llm._torch.distributed.peer_buffers.PeerBuffers`), waits
-for the entries of all ranks and writes the tokens. An entry holds the value bits, the global
+for the entries of all ranks and writes the tokens. ``sample_head``'s GEMV does the same in its last
+CTA. An entry holds the value bits, the global
 index and the launch counter as a tag; every rank launches the same samplers in the same order,
 so the tags agree, and a reader takes only entries of the current launch. Three slots rotate and
 each launch zeroes (tag 0) the slot of the launch before.
@@ -34,6 +35,7 @@ each launch zeroes (tag 0) the slot of the launch before.
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Sequence
 
 import torch
@@ -50,6 +52,11 @@ MAX_ROWS = 256
 _BLOCK = 2048
 _NUM_SLOTS = 3
 _NUM_WARPS = 8
+# Rows of sample_head: the GEMV holds them in one MMA N tile.
+HEAD_MAX_ROWS = 8
+# Weight rows per tile of the sample_head GEMV, and its largest hidden size (activations in registers).
+_HEAD_TILE_ROWS = 16
+_HEAD_MAX_K = 5120
 _NO_INDEX = 2147483647
 # Entry: low word the value bits; high word (launch tag << 18) | global index. Tags run
 # 1 .. _TAG_MOD (a multiple of the slot count) and wrap; an index of _INDEX_MASK is no candidate.
@@ -95,6 +102,78 @@ def _gumbel_scores(x, vocab_ids, row, temp_ptr, seed_ptr, offset_ptr, greedy_thr
     else:
         scores = x
     return scores
+
+
+@triton.jit
+def _exchange_tokens(
+    part_val_ptr,
+    part_idx_ptr,
+    state_ptr,
+    peers_ptr,
+    out_ptr,
+    rows,
+    num_chunks,
+    rank,
+    NRANKS: tl.constexpr,
+    MAX_ROWS: tl.constexpr,
+    ROWS_PAD: tl.constexpr,
+    CHUNKS_PAD: tl.constexpr,
+    NO_INDEX: tl.constexpr,
+):
+    """Each row's best candidate of ``[rows, num_chunks]`` goes to every rank's exchange slot; the
+    tokens are the argmax over the ranks' entries."""
+    r = tl.arange(0, ROWS_PAD)
+    live = r < rows
+    c = tl.arange(0, CHUNKS_PAD)
+    part_mask = live[:, None] & (c[None, :] < num_chunks)
+    part_off = r[:, None] * num_chunks + c[None, :]
+    pv = tl.load(part_val_ptr + part_off, mask=part_mask, other=float("-inf"), volatile=True)
+    pi = tl.load(part_idx_ptr + part_off, mask=part_mask, other=NO_INDEX, volatile=True)
+    cand_val, cand_idx = tl.reduce((pv, pi), 1, prefer_argmax)
+    index_field = tl.where(cand_idx == NO_INDEX, _INDEX_MASK, cand_idx).to(tl.uint32).to(tl.uint64)
+    value_bits = cand_val.to(tl.uint32, bitcast=True).to(tl.uint64)
+
+    tag = tl.load(state_ptr + 1)
+    tag_bits = tag.to(tl.uint64)
+    entry = (((tag_bits << _INDEX_BITS) | index_field) << 32 | value_bits).to(
+        tl.int64, bitcast=True
+    )
+    slot = (tag % 3) * (NRANKS * MAX_ROWS)
+    # One store per (destination rank, row): [NRANKS, ROWS_PAD] holds an element per thread.
+    src = tl.arange(0, NRANKS)
+    entry_mask = (src[:, None] < NRANKS) & live[None, :]
+    dsts = tl.load(peers_ptr + src).to(tl.uint64).to(tl.pointer_type(tl.int64))
+    tl.atomic_xchg(
+        dsts[:, None] + (slot + rank * MAX_ROWS + r)[None, :],
+        tl.broadcast_to(entry[None, :], [NRANKS, ROWS_PAD]),
+        mask=entry_mask,
+        sem="relaxed",
+        scope="sys",
+    )
+    mine = tl.load(peers_ptr + rank).to(tl.uint64).to(tl.pointer_type(tl.int64))
+    previous = ((tag + 2) % 3) * (NRANKS * MAX_ROWS)
+    words = tl.arange(0, NRANKS * MAX_ROWS)
+    tl.store(mine + previous + words, tl.zeros([NRANKS * MAX_ROWS], dtype=tl.int64))
+
+    entry_off = slot + src[:, None] * MAX_ROWS + r[None, :]
+    want = tag.to(tl.int64)
+    got = tl.load(mine + entry_off, mask=entry_mask, other=0, volatile=True)
+    pending = ((got >> (32 + _INDEX_BITS)) & _TAG_MOD) != want
+    waiting = tl.sum((pending & entry_mask).to(tl.int32))
+    while waiting > 0:
+        got = tl.load(mine + entry_off, mask=entry_mask, other=0, volatile=True)
+        pending = ((got >> (32 + _INDEX_BITS)) & _TAG_MOD) != want
+        waiting = tl.sum((pending & entry_mask).to(tl.int32))
+    # Every awaited entry is final: one more load, so all copies of an entry reduce the
+    # same bits.
+    tl.debug_barrier()
+    got = tl.load(mine + entry_off, mask=entry_mask, other=0, volatile=True)
+    vals = tl.where(entry_mask, got.to(tl.int32).to(tl.float32, bitcast=True), float("-inf"))
+    ids = tl.where(entry_mask, ((got >> 32) & _INDEX_MASK).to(tl.int32), _INDEX_MASK)
+    _, token = tl.reduce((vals, ids), 0, prefer_argmax)
+    tl.store(out_ptr + r, token.to(out_ptr.dtype.element_ty), mask=live)
+    tl.store(state_ptr + 1, tag % _TAG_MOD + 1)
+    tl.store(state_ptr, 0)
 
 
 # One binary for every rank of the group.
@@ -148,60 +227,10 @@ def _sharded_argmax_kernel(
     # The last program to arrive sees every partial (acquire) and runs the exchange.
     ticket = tl.atomic_add(state_ptr, 1, sem="acq_rel", scope="gpu")
     if ticket == rows * num_chunks - 1:
-        r = tl.arange(0, ROWS_PAD)
-        live = r < rows
-        c = tl.arange(0, CHUNKS_PAD)
-        part_mask = live[:, None] & (c[None, :] < num_chunks)
-        part_off = r[:, None] * num_chunks + c[None, :]
-        pv = tl.load(part_val_ptr + part_off, mask=part_mask, other=float("-inf"), volatile=True)
-        pi = tl.load(part_idx_ptr + part_off, mask=part_mask, other=NO_INDEX, volatile=True)
-        cand_val, cand_idx = tl.reduce((pv, pi), 1, prefer_argmax)
-        index_field = (
-            tl.where(cand_idx == NO_INDEX, _INDEX_MASK, cand_idx).to(tl.uint32).to(tl.uint64)
-        )
-        value_bits = cand_val.to(tl.uint32, bitcast=True).to(tl.uint64)
-
-        tag = tl.load(state_ptr + 1)
-        tag_bits = tag.to(tl.uint64)
-        entry = (((tag_bits << _INDEX_BITS) | index_field) << 32 | value_bits).to(
-            tl.int64, bitcast=True
-        )
-        slot = (tag % 3) * (NRANKS * MAX_ROWS)
-        # One store per (destination rank, row): [NRANKS, ROWS_PAD] holds an element per thread.
-        src = tl.arange(0, NRANKS)
-        entry_mask = (src[:, None] < NRANKS) & live[None, :]
-        dsts = tl.load(peers_ptr + src).to(tl.uint64).to(tl.pointer_type(tl.int64))
-        tl.atomic_xchg(
-            dsts[:, None] + (slot + rank * MAX_ROWS + r)[None, :],
-            tl.broadcast_to(entry[None, :], [NRANKS, ROWS_PAD]),
-            mask=entry_mask,
-            sem="relaxed",
-            scope="sys",
-        )
-        mine = tl.load(peers_ptr + rank).to(tl.uint64).to(tl.pointer_type(tl.int64))
-        previous = ((tag + 2) % 3) * (NRANKS * MAX_ROWS)
-        words = tl.arange(0, NRANKS * MAX_ROWS)
-        tl.store(mine + previous + words, tl.zeros([NRANKS * MAX_ROWS], dtype=tl.int64))
-
-        entry_off = slot + src[:, None] * MAX_ROWS + r[None, :]
-        want = tag.to(tl.int64)
-        got = tl.load(mine + entry_off, mask=entry_mask, other=0, volatile=True)
-        pending = ((got >> (32 + _INDEX_BITS)) & _TAG_MOD) != want
-        waiting = tl.sum((pending & entry_mask).to(tl.int32))
-        while waiting > 0:
-            got = tl.load(mine + entry_off, mask=entry_mask, other=0, volatile=True)
-            pending = ((got >> (32 + _INDEX_BITS)) & _TAG_MOD) != want
-            waiting = tl.sum((pending & entry_mask).to(tl.int32))
-        # Every awaited entry is final: one more load, so all copies of an entry reduce the
-        # same bits.
-        tl.debug_barrier()
-        got = tl.load(mine + entry_off, mask=entry_mask, other=0, volatile=True)
-        vals = tl.where(entry_mask, got.to(tl.int32).to(tl.float32, bitcast=True), float("-inf"))
-        ids = tl.where(entry_mask, ((got >> 32) & _INDEX_MASK).to(tl.int32), _INDEX_MASK)
-        _, token = tl.reduce((vals, ids), 0, prefer_argmax)
-        tl.store(out_ptr + r, token.to(out_ptr.dtype.element_ty), mask=live)
-        tl.store(state_ptr + 1, tag % _TAG_MOD + 1)
-        tl.store(state_ptr, 0)
+        _exchange_tokens(
+            part_val_ptr, part_idx_ptr, state_ptr, peers_ptr, out_ptr, rows, num_chunks, rank,
+            NRANKS, MAX_ROWS, ROWS_PAD, CHUNKS_PAD, NO_INDEX,
+        )  # fmt: skip
 
 
 class VocabShardedSampler:
@@ -240,6 +269,19 @@ class VocabShardedSampler:
         self._state = torch.tensor([0, 1], dtype=torch.int32, device=device)
         self._part_val = torch.empty(MAX_ROWS * self.num_chunks, dtype=torch.float32, device=device)
         self._part_idx = torch.empty(MAX_ROWS * self.num_chunks, dtype=torch.int32, device=device)
+        # sample_head: one candidate per (row, CTA); the parameters of a greedy call are unread.
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        self._head_ctas = min(sms, triton.cdiv(self.valid_vocab, _HEAD_TILE_ROWS))
+        self._head_part_val = torch.empty(
+            (HEAD_MAX_ROWS, self._head_ctas), dtype=torch.float32, device=device
+        )
+        self._head_part_idx = torch.empty(
+            (HEAD_MAX_ROWS, self._head_ctas), dtype=torch.int32, device=device
+        )
+        self._head_unread = (
+            torch.ones(HEAD_MAX_ROWS, dtype=torch.float32, device=device),
+            torch.zeros(HEAD_MAX_ROWS, dtype=torch.int64, device=device),
+        )
         # The peer allocation and its mappings live as long as the sampler.
         self._keepalive = keepalive
 
@@ -327,6 +369,172 @@ class VocabShardedSampler:
             num_warps=_NUM_WARPS,
         )
         return out
+
+    def supports_head(self, weight: torch.Tensor, rows: int) -> bool:
+        """Whether :meth:`sample_head` takes ``rows`` rows through this rank's head ``weight``."""
+        return (
+            _head_gemv_available()
+            and 0 < rows <= HEAD_MAX_ROWS
+            and weight.dtype == torch.bfloat16
+            and weight.dim() == 2
+            and weight.shape[0] >= self.valid_vocab
+            and weight.shape[1] <= _HEAD_MAX_K
+            and weight.shape[1] % 256 == 0
+            and weight.is_contiguous()
+        )
+
+    def sample_head(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        temperatures: Optional[torch.Tensor] = None,
+        seeds: Optional[torch.Tensor] = None,
+        offsets: Optional[torch.Tensor] = None,
+        logits_out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """:meth:`sample` of the BF16 logits ``x @ weight.T`` without storing them: ``x`` [rows, K] BF16
+        and this rank's head ``weight`` [>= valid vocab, K] BF16. ``logits_out`` [rows, >= valid vocab]
+        BF16, if given, also receives the logits."""
+        out = torch.empty((x.shape[0],), dtype=torch.int64, device=x.device)
+        self._head_candidates(x, weight, temperatures, seeds, offsets, logits_out, tokens=out)
+        return out
+
+    def _head_candidates(self, x, weight, temperatures, seeds, offsets, logits_out, tokens=None):
+        """The GEMV of :meth:`sample_head`: each CTA's best ``(score, global index)`` per row; with
+        ``tokens`` its last CTA also runs the exchange and writes them."""
+        import cuda.bindings.driver as cuda
+        import cutlass
+
+        from ..cute_dsl_utils import graph_safe_cute_tensor
+
+        rows, k = x.shape
+        if (
+            not self.supports_head(weight, rows)
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+        ):
+            raise ValueError(f"unsupported head {tuple(weight.shape)} for rows {tuple(x.shape)}")
+        if weight.shape[1] != k:
+            raise ValueError(f"rows {tuple(x.shape)} do not match the head {tuple(weight.shape)}")
+        sampled = temperatures is not None
+        if sampled and (seeds is None or offsets is None):
+            raise ValueError("temperature sampling needs each row's seed and offset")
+        if not sampled:
+            temperatures, seeds = self._head_unread[0][:rows], self._head_unread[1][:rows]
+            offsets = seeds
+        store_logits = logits_out is not None
+        if store_logits:
+            if logits_out.shape[0] != rows or logits_out.shape[1] < self.valid_vocab:
+                raise ValueError(f"logits_out {tuple(logits_out.shape)} for rows {rows}")
+        else:
+            logits_out = self._head_unread[0][:rows].view(torch.bfloat16)[:rows].view(rows, 1)
+        part_val = self._head_part_val[:rows]
+        part_idx = self._head_part_idx[:rows]
+        exchange = self.nranks if tokens is not None else 0
+        gemv = _compiled_head_gemv(
+            rows,
+            weight.shape[0],
+            k,
+            self._head_ctas,
+            sampled,
+            store_logits,
+            tuple(logits_out.shape),
+            exchange,
+        )
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        folded = ()
+        if exchange:
+            folded = (
+                graph_safe_cute_tensor(self._peers),
+                graph_safe_cute_tensor(self._state),
+                graph_safe_cute_tensor(tokens),
+                cutlass.Int32(self.rank),
+            )
+        gemv(
+            *(
+                graph_safe_cute_tensor(t)
+                for t in (x, weight, temperatures, seeds, offsets, part_val, part_idx)
+            ),
+            graph_safe_cute_tensor(logits_out, assumed_align=2),
+            cutlass.Int32(self.valid_vocab),
+            cutlass.Int32(self.vocab_offset),
+            stream,
+            *folded,
+        )
+        return part_val, part_idx
+
+
+@functools.lru_cache(maxsize=None)
+def _head_gemv_available() -> bool:
+    """The sample_head GEMV runs on SM107 with the CuTe DSL."""
+    from tensorrt_llm._utils import get_sm_version
+
+    from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    return IS_CUTLASS_DSL_AVAILABLE and get_sm_version() == 107
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_head_gemv(
+    rows: int,
+    weight_rows: int,
+    k: int,
+    num_ctas: int,
+    sampled: bool,
+    store_logits: bool,
+    logits_shape: tuple,
+    exchange_ranks: int = 0,
+):
+    """The :class:`BF16HeadSampleGemvKernel` of one call shape, compiled once."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from ..cute_dsl_utils import graph_safe_cute_tensor
+    from ..kernels.blackwell.bf16_head_sample_gemv import BF16HeadSampleGemvKernel
+
+    # K per shared-memory slot: the largest that divides K (a multiple of the warps' 256).
+    chunk_k = next(c for c in (1280, 1024, 768, 512, 256) if k % c == 0)
+    kernel = BF16HeadSampleGemvKernel(
+        num_rows=rows,
+        k_extent=k,
+        num_ctas=num_ctas,
+        chunk_k=chunk_k,
+        sampled=sampled,
+        greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
+        store_logits=store_logits,
+        exchange_ranks=exchange_ranks,
+        exchange_rows=MAX_ROWS,
+    )
+    dev = torch.device("cuda", torch.cuda.current_device())
+    args = (
+        torch.empty((rows, k), dtype=torch.bfloat16, device=dev),
+        torch.empty((weight_rows, k), dtype=torch.bfloat16, device=dev),
+        torch.empty((rows,), dtype=torch.float32, device=dev),
+        torch.empty((rows,), dtype=torch.int64, device=dev),
+        torch.empty((rows,), dtype=torch.int64, device=dev),
+        torch.empty((rows, num_ctas), dtype=torch.float32, device=dev),
+        torch.empty((rows, num_ctas), dtype=torch.int32, device=dev),
+    )
+    logits = torch.empty(logits_shape, dtype=torch.bfloat16, device=dev)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    folded = ()
+    if exchange_ranks:
+        folded = (
+            graph_safe_cute_tensor(torch.empty((exchange_ranks,), dtype=torch.int64, device=dev)),
+            graph_safe_cute_tensor(torch.empty((2,), dtype=torch.int32, device=dev)),
+            graph_safe_cute_tensor(torch.empty((rows,), dtype=torch.int64, device=dev)),
+            cutlass.Int32(0),
+        )
+    return cute.compile(
+        kernel,
+        *(graph_safe_cute_tensor(t) for t in args),
+        graph_safe_cute_tensor(logits, assumed_align=2),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        stream,
+        *folded,
+    )
 
 
 __all__ = ["VocabShardedSampler", "prefer_argmax"]

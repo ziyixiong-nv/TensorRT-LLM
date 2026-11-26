@@ -764,12 +764,29 @@ class DecoderRunner(ScheduledModelRunner):
             enable_spec_decode=enable_spec_decode,
             runtime_draft_len=runtime_draft_len,
         )
+        # Remote-tail chunks promoted to verify rows: their drafts are prompt tokens.
+        decode_tail_requests = [
+            request
+            for request in scheduled_requests.context_requests
+            if request.py_request_id in promoted_context_request_ids
+            and getattr(request, "py_csa2_decode_tail", False)
+        ]
+        if spec_metadata is not None:
+            spec_metadata.force_promoted_rows = bool(self._graphs.remote_tail_decode_width)
+            spec_metadata.promoted_request_ids = (
+                promoted_context_request_ids if decode_tail_requests else frozenset()
+            )
 
         # Attention-DP ranks sampling from shards of a shared head agree on the sampling variant
         # through the padding exchange (sync_group_all_greedy_sample).
         sampling_mode = None
         if samples_from_adp_head_shards(spec_metadata, self._mapping):
-            sampling_mode = one_model_sampling_mode(graph_requests.all_requests(), spec_metadata)
+            # The executor's packed post-schedule exchange already scanned this batch.
+            sampling_mode = self.cuda_graph_runner.adp_hint_sampling_mode()
+            if sampling_mode is None:
+                sampling_mode = one_model_sampling_mode(
+                    graph_requests.all_requests(), spec_metadata
+                )
         with self._graphs.pad_batch(
             graph_requests, resource_manager, runtime_draft_len, sampling_mode=sampling_mode
         ) as padded_graph_requests:
@@ -821,10 +838,14 @@ class DecoderRunner(ScheduledModelRunner):
                 # Every context is a promoted one-row final chunk, so its logits
                 # are decode-sized and need no bounded projection; replay the graph.
                 context_plan = None
+            # Promoted remote-tail chunks are decode rows: they write their boundary GLOBAL themselves.
             can_run_graph = (
                 key is not None
                 and context_plan is None
-                and not (ced_enabled and scheduled_requests.num_context_requests > 0)
+                and not (
+                    ced_enabled
+                    and scheduled_requests.num_context_requests > len(decode_tail_requests)
+                )
             )
             if (
                 key is None
@@ -846,6 +867,15 @@ class DecoderRunner(ScheduledModelRunner):
                     spec_metadata = None
                 execution_requests = scheduled_requests
                 execution_promoted_context_ids = frozenset()
+                # Without a graph the remote-tail chunks run as context steps.
+                for request in decode_tail_requests:
+                    request.py_draft_tokens = []
+                decode_tail_requests = []
+            if spec_metadata is not None:
+                spec_metadata.force_promoted_rows = bool(self._graphs.remote_tail_decode_width)
+                spec_metadata.promoted_request_ids = (
+                    execution_promoted_context_ids if decode_tail_requests else frozenset()
+                )
 
             # Stage in-graph sampling now that the batch is settled: the staged
             # scatter width has to match the batch the forward actually runs on,
@@ -924,7 +954,8 @@ class DecoderRunner(ScheduledModelRunner):
                 # The warmup expert placement counts only the live rows (no attention-DP
                 # dummies or graph padding) and, with min_pos, rows far into their response.
                 moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
-            if execution_promoted_context_ids:
+            # Final one-token contexts count as context work; remote-tail verify rows as decode work.
+            if execution_promoted_context_ids and not decode_tail_requests:
                 self._inputs.record_promoted_iter_states(scheduled_requests)
             self._inputs.record_input_copy()
 
@@ -988,6 +1019,9 @@ class DecoderRunner(ScheduledModelRunner):
             # No-op unless a pack was opened above and the replay did not issue it.
             step_inputs.flush()
             device_copy.flush()
+            # Prompt tokens were drafts of the input rows only; the requests stay contexts.
+            for request in decode_tail_requests:
+                request.py_draft_tokens = []
             if context_plan is not None and context_plan.handled:
                 outputs = dict(outputs) if isinstance(outputs, dict) else {"logits": outputs}
                 outputs["context_logits_handled"] = True
@@ -1350,6 +1384,12 @@ class DecoderRunner(ScheduledModelRunner):
             return defer()
         return contextlib.nullcontext()
 
+    def set_remote_tail_decode_width(self, width: int) -> None:
+        """Run remote-tail chunks of ``width`` rows as forced decode verify rows; 0 runs them as
+        context steps."""
+        self._graphs.remote_tail_decode_width = width
+        self._inputs.remote_tail_decode_width = width
+
     def make_graph_batch(
         self,
         scheduled_requests: ScheduledRequests,
@@ -1379,6 +1419,18 @@ class DecoderRunner(ScheduledModelRunner):
                 getattr(self._model, "model", None), kv_cache_manager
             ),
         )
+
+    def adp_padding_sampling_mode(
+        self, graph_requests: ScheduledRequests, *, enable_spec_decode: bool
+    ) -> int | None:
+        """The ``sampling_mode`` this rank's forward sends on the padding exchange, or None."""
+        if not (
+            enable_spec_decode
+            and self._mapping.enable_attention_dp
+            and self._config.samples_from_vocab_shards
+        ):
+            return None
+        return one_model_sampling_mode(graph_requests.all_requests())
 
     @staticmethod
     def _restore_attention_dp_semantic_outputs(

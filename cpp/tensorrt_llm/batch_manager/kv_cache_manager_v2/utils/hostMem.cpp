@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/utils/hostMem.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -360,7 +361,7 @@ void HostMem::waitUsable(size_t endOffset) const
     {
         return;
     }
-    TLLM_CHECK_DEBUG(endOffset <= mSize);
+    KVCM2_CHECK_DEBUG(endOffset <= mSize);
 
     size_t current = mUsable.load(std::memory_order_acquire);
     while (current < endOffset)

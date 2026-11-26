@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/typedIndex.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -58,7 +59,7 @@ template <typename T>
 template <typename T>
 [[nodiscard]] inline T exactDiv(T x, T y)
 {
-    TLLM_CHECK_DEBUG(x % y == 0);
+    KVCM2_CHECK_DEBUG(x % y == 0);
     return x / y;
 }
 
@@ -89,9 +90,9 @@ template <typename Range, typename Func>
 [[nodiscard]] auto getUniformAttribute(Range&& range, Func&& func) -> decltype(func(*std::ranges::begin(range)))
 {
     auto it = std::ranges::begin(range);
-    TLLM_CHECK_DEBUG(it != std::ranges::end(range));
+    KVCM2_CHECK_DEBUG(it != std::ranges::end(range));
     auto result = func(*it);
-    TLLM_CHECK_DEBUG(std::ranges::all_of(range, [&](auto const& item) { return func(item) == result; }));
+    KVCM2_CHECK_DEBUG(std::ranges::all_of(range, [&](auto const& item) { return func(item) == result; }));
     return result;
 }
 
@@ -141,7 +142,7 @@ template <typename T>
 [[nodiscard]] std::vector<float> normalizeToRatio(std::vector<T> const& values)
 {
     auto total = std::accumulate(values.begin(), values.end(), static_cast<T>(0));
-    TLLM_CHECK_DEBUG(total > 0);
+    KVCM2_CHECK_DEBUG(total > 0);
     std::vector<float> ratio(values.size());
     for (size_t i = 0; i < values.size(); ++i)
         ratio[i] = static_cast<float>(values[i]) / static_cast<float>(total);
@@ -152,7 +153,7 @@ template <typename Index, typename T>
 [[nodiscard]] TypedVec<Index, float> normalizeToRatio(TypedVec<Index, T> const& values)
 {
     auto total = std::accumulate(values.begin(), values.end(), static_cast<T>(0));
-    TLLM_CHECK_DEBUG(total > 0);
+    KVCM2_CHECK_DEBUG(total > 0);
     TypedVec<Index, float> ratio(values.size());
     for (Index index{0}; index < values.size(); ++index)
     {

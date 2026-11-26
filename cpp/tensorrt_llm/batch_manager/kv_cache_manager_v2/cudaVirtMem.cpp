@@ -18,6 +18,7 @@
 #include "kv_cache_manager_v2/cudaVirtMem.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/localityDomain.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/logger.h"
@@ -248,7 +249,7 @@ VirtMem::VirtMem(size_t vmSize, PooledPhysMemAllocator& physMemAllocator, size_t
     , mPhysMemAllocator(physMemAllocator)
     , mMappings(LocalityDomainId{physMemAllocator.numLocalityDomains()})
 {
-    TLLM_CHECK_DEBUG(vmSize % physMemAllocator.physMemSize() == 0);
+    KVCM2_CHECK_DEBUG(vmSize % physMemAllocator.physMemSize() == 0);
 
     cuCheck(cuMemAddressReserve(&mAddr, vmSize, 0, 0, 0));
 
@@ -279,7 +280,7 @@ void VirtMem::push(PooledPhysMemAllocator::PooledPhysMem handle, size_t offset, 
 {
     size_t physSize = mPhysMemAllocator.physMemSize();
     CUdeviceptr ptr = mAddr + offset;
-    TLLM_CHECK_DEBUG(offset + physSize <= mVmSize);
+    KVCM2_CHECK_DEBUG(offset + physSize <= mVmSize);
 
     cuCheck(cuMemMap(ptr, physSize, 0, handle->handle(), 0));
     cuCheck(cuMemSetAccess(ptr, physSize, &mAccessDesc, 1));
@@ -290,7 +291,7 @@ void VirtMem::push(PooledPhysMemAllocator::PooledPhysMem handle, size_t offset, 
 void VirtMem::pop(LocalityDomainId localityDomainId)
 {
     auto& mappings = mMappings[localityDomainId];
-    TLLM_CHECK_DEBUG(!mappings.empty());
+    KVCM2_CHECK_DEBUG(!mappings.empty());
     size_t physSize = mPhysMemAllocator.physMemSize();
     size_t const offset = mappings.back().offset;
     cuCheck(cuMemUnmap(mAddr + offset, physSize));

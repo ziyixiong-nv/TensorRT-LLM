@@ -29,7 +29,7 @@ from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
     _rcp_approx_ftz,
     _to_e4m3x4,
 )
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 
 try:
     from cuda.bindings import driver as cuda
@@ -523,6 +523,6 @@ def dspark_draft_route_mxfp8(
             hidden,
             tiles,
             count,
-            tables is not None and TRTLLM_ENABLE_PDL and is_blackwell_datacenter(),
+            tables is not None and TRTLLM_ENABLE_PDL and is_sm_100f(),
         )(logits, bias, None, None, indices, weights, x, x_fp8, x_sf, tables, first)
     return indices, weights, x_fp8.view(torch.float8_e4m3fn), x_sf, tables

@@ -415,6 +415,13 @@ private:
     [[nodiscard]] size_t getWorkspaceSizeForGeneration(FmhaParams const& p) const noexcept;
     [[nodiscard]] size_t getFmhaMultiCtasKvScratchSize() const noexcept;
 
+    /// The V head size of the latent FMHA kernels: sparse MLA without RoPE append also carries the RoPE dims.
+    [[nodiscard]] int latentHeadSizeV() const
+    {
+        return useSparseMLA() && !mMLAParams.rope_append ? mMLAParams.kv_lora_rank + mMLAParams.qk_rope_head_dim
+                                                         : mMLAParams.kv_lora_rank;
+    }
+
     /// The FP8 output scale, which only FP8 context FMHA quantizes the output with.
     [[nodiscard]] float* getOutQuantScale(FmhaParams const& p) const
     {

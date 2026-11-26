@@ -16,7 +16,8 @@ A V4.1 boundary does two independent things for every token:
 more 8-wide column vectors per thread. Its constant inputs are loaded before
 ``griddepcontrol.wait``, and so is the residual of a post update without ``residual_after_wait``
 (an earlier split boundary's output, read by that boundary's coefficient kernel, which releases this
-launch no earlier than its own dependency wait); everything else after it. The arithmetic and its
+launch no earlier than its own dependency wait); everything else after it. Its dependents may
+launch from that wait on, so their prologues overlap the boundary. The arithmetic and its
 rounding points are those of ``fused_pmap_gemm_fma_ksplit`` (post update, BF16 residual) followed
 by ``mhcBigFuseKernel`` phase 2 (lagged collapse of the BF16 residual, BF16 ``li``, sum of squares
 of the BF16 values, ``bf16(li * rsqrt * w)``).
@@ -37,12 +38,18 @@ from .mhc_boundary import (
     bf16x2_absmax4,
     bf16x2_hi,
     bf16x2_lo,
+    fp8_1x128_block,
     l2_policy,
     ldg_f32,
     ldg_v4_f32,
     ldg_v4_u32,
     ldg_v4_u32_l2,
     ldg_v4_u32_ordered,
+    lds_v4_u32,
+    mbar_expect_tx,
+    mbar_fence_init,
+    mbar_init,
+    mbar_wait,
     mxfp8_block,
     nvfp4_block,
     pack_bf16x2,
@@ -115,6 +122,42 @@ def _add(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def _f32_bits(v: Float32, *, loc=None, ip=None) -> Int32:
+    """The bits of FP32 ``v``."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(v).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bits_f32(v: Int32, *, loc=None, ip=None) -> Float32:
+    """The FP32 value of the bits ``v``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int32(v).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _asm(res, operands, text: str, constraints: str, *, loc=None, ip=None):
     return llvm.inline_asm(
         res,
@@ -160,6 +203,31 @@ def _ld_volatile_v4_or(
         ip=ip,
     )
     return tuple(Int32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ld_relaxed_sys_v4(addr: Int64, *, loc=None, ip=None):
+    """Four 32-bit words at a 16-byte aligned global address, a system-scope relaxed load (peers'
+    stores included), re-read every time."""
+    words = _asm(
+        ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.relaxed.sys.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _nanosleep(ns: int, *, loc=None, ip=None) -> None:
+    _asm(None, [Int32(ns).ir_value(loc=loc, ip=ip)], "nanosleep.u32 $0;", "r", loc=loc, ip=ip)
+
+
+def _zero_half(word: Int32) -> Int32:
+    """Nonzero exactly when one of the word's two 16-bit halves is zero."""
+    return (word - Int32(0x00010001)) & (word ^ Int32(-1)) & Int32(-0x7FFF8000)
 
 
 @dsl_user_op
@@ -213,6 +281,27 @@ def _prefetch_l2_bulk(addr: Int64, nbytes: Int32, *, loc=None, ip=None) -> None:
         [Int64(addr).ir_value(loc=loc, ip=ip), Int32(nbytes).ir_value(loc=loc, ip=ip)],
         "cp.async.bulk.prefetch.L2.global [$0], $1;",
         "l,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _bulk_g2s_hint(
+    dst: Int32, src: Int64, size: Int32, bar: Int32, policy: Int64, *, loc=None, ip=None
+):
+    """``cp.async.bulk`` of ``size`` bytes into this CTA's shared memory with an L2 cache policy."""
+    _asm(
+        None,
+        [
+            Int32(dst).ir_value(loc=loc, ip=ip),
+            Int64(src).ir_value(loc=loc, ip=ip),
+            Int32(size).ir_value(loc=loc, ip=ip),
+            Int32(bar).ir_value(loc=loc, ip=ip),
+            Int64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [$0], [$1], $2, [$3], $4;",
+        "r,l,r,r,l,~{memory}",
         loc=loc,
         ip=ip,
     )
@@ -495,6 +584,13 @@ class MhcPostCollapseNormKernel:
     ``residual_after_wait``: read the residual after the dependency wait even with a post update.
     ``moe_rows``: ``x`` (the shared expert's output) plus the expert rows ``[M, moe_rows, H]`` at
     ``rows_addr``, summed in FP32 from +0 in row order and rounded to BF16 once.
+    ``moe_cells = (top_k, num_experts)``: ``x`` (the shared expert's output) plus a MegaMoE launch's
+    routed output that it left un-reduced: its self-validating combine plane ``[M, top_k, H]`` at
+    ``rows_addr`` (BF16 bits inverted, zero = not arrived) and int32 routes ``[M, top_k]`` at
+    ``ids_addr``. As that launch's polled top-k reduce (``TopkReduce._reduce_bf16_ll``), a slot
+    whose route is outside ``[0, num_experts)`` is never written and adds an exact zero, the others
+    are polled until they arrive, summed in FP32 from +0 in slot order, rounded to BF16 and cleared
+    for the plane's next launch; ``x`` is added in FP32 and the sum rounded to BF16 once more.
     """
 
     def __init__(
@@ -510,13 +606,20 @@ class MhcPostCollapseNormKernel:
         vectors: int = 1,
         residual_after_wait: bool = False,
         moe_rows: int = 0,
+        staged: bool = False,
+        moe_cells: tuple[int, int] | None = None,
+        fp8_1x128: bool = False,
     ):
         if not (post_update or collapse):
             raise ValueError("the kernel needs a post update or a collapse")
+        if moe_cells is not None and (not post_update or moe_rows or not 0 < moe_cells[0] <= 32):
+            raise ValueError("the combine-plane input needs a post update and at most 32 slots")
         if hidden % (32 * VEC * vectors) or hidden // VEC > 1024:
             raise ValueError(f"unsupported hidden size {hidden}")
         if quant not in (None, "mxfp8", "nvfp4"):
             raise ValueError(f"unsupported output quantization {quant}")
+        if fp8_1x128 and (quant == "mxfp8" or hidden % 512 or not collapse):
+            raise ValueError("the FP8 1x128 copy needs a collapse, no MXFP8 and 512 | hidden")
         self.hidden = hidden
         # Also write ``out`` quantized for its consumer, byte for byte what the native quantizer
         # returns for the M rows:
@@ -525,6 +628,10 @@ class MhcPostCollapseNormKernel:
         # "nvfp4": fp4_quantize(out, global scale at ``scale_addr``, 16, False, False), E2M1
         #     [M, H / 2] at ``q_addr`` and row-major E4M3 scales [M, H / 16] at ``sf_addr``.
         self.quant = quant
+        # ``fp8_1x128``: also fp8_quantize_1x128_packed_ue8m0(out, False) for an FP8 consumer: E4M3
+        # [M, H] at ``f8_addr`` and UE8M0 scales packed 4 per int32, MN-major ([H / 512, f8_sld]
+        # int32) at ``f8_sf_addr``; the padding columns are the caller's.
+        self.fp8_1x128 = fp8_1x128
         # 8-wide vectors per thread: more than one leaves registers for several tokens per SM.
         self.vectors = vectors
         self.threads = hidden // VEC // vectors
@@ -538,8 +645,17 @@ class MhcPostCollapseNormKernel:
         self.collapse = collapse
         self.residual_after_wait = residual_after_wait
         self.moe_rows = moe_rows
+        self.moe_cells = moe_cells
         # Cluster boundaries exchange the RMSNorm partials with st.async on an mbarrier per CTA.
         self.mbar_exchange = False
+        # Bulk-copy the token's residual into shared memory (from before the dependency wait when
+        # the residual may be read early) instead of holding it in registers, and load the norm
+        # weight after the reduction: up to 2 vectors per thread then fit 3 CTAs per SM.
+        self.staged = staged
+        if staged and (
+            vectors > 2 or moe_rows or moe_cells or not collapse or HC * hidden * 2 > 46 * 1024
+        ):
+            raise ValueError("the staged critical half takes 1 or 2 vectors with a collapse")
 
     @cute.jit
     def __call__(
@@ -556,6 +672,10 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        ids_addr: Int64,
+        f8_addr: Int64,
+        f8_sf_addr: Int64,
+        f8_sld: Int32,
         stream,
     ) -> None:
         m = cute.size(gRes, mode=[0])
@@ -587,16 +707,33 @@ class MhcPostCollapseNormKernel:
             sf_addr,
             scale_addr,
             rows_addr,
+            ids_addr,
+            f8_addr,
+            f8_sf_addr,
+            f8_sld,
             copy_bf16,
             copy_f32,
             store_bf16,
         ).launch(
             grid=[m, 1, 1],
             block=[self.threads, 1, 1],
-            smem=self.num_warps * 4,
+            smem=self.num_warps * 4 + (HC * self.hidden * 2 + 16 if self.staged else 0),
             stream=stream,
             use_pdl=self.use_pdl,
+            **self._launch_bounds(),
         )
+
+    def _launch_bounds(self) -> dict:
+        """With 2 vectors the staged kernel caps its registers so that 3 CTAs share an SM; with
+        ``moe_cells`` one CTA's registers always fit an SM."""
+        if self.moe_cells is not None:
+            return {"max_number_threads": [self.threads, 1, 1]}
+        if not self.staged:
+            return {}
+        bounds = {"max_number_threads": [self.threads, 1, 1]}
+        if self.vectors == 2:
+            bounds["min_blocks_per_mp"] = 3
+        return bounds
 
     @cute.kernel
     def kernel(
@@ -613,13 +750,17 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        ids_addr: Int64,
+        f8_addr: Int64,
+        f8_sf_addr: Int64,
+        f8_sld: Int32,
         copy_bf16: cute.CopyAtom,
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         tok, _, _ = cute.arch.block_idx()
-        if const_expr(self.vectors > 1):
+        if const_expr(self.vectors > 1 or self.staged):
             self._kernel_vectors(
                 tok,
                 tidx,
@@ -635,6 +776,8 @@ class MhcPostCollapseNormKernel:
                 sf_addr,
                 scale_addr,
                 rows_addr,
+                ids_addr,
+                (f8_addr, f8_sf_addr, f8_sld),
             )
         else:
             self._kernel_single(
@@ -652,9 +795,11 @@ class MhcPostCollapseNormKernel:
                 sf_addr,
                 scale_addr,
                 rows_addr,
+                ids_addr,
                 copy_bf16,
                 copy_f32,
                 store_bf16,
+                (f8_addr, f8_sf_addr, f8_sld),
             )
 
     @cute.jit
@@ -674,9 +819,11 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        ids_addr: Int64,
         copy_bf16: cute.CopyAtom,
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
+        fp8,
     ) -> None:
         vecs: cutlass.Constexpr = self.hidden // VEC
 
@@ -718,19 +865,28 @@ class MhcPostCollapseNormKernel:
 
         if const_expr(self.use_pdl):
             griddepcontrol_wait()
+            griddepcontrol_launch_dependents()
         if const_expr(not res_early):
             for j in cutlass.range_constexpr(HC):
                 cute.copy(copy_bf16, gRes_v[tok, (None, j * vecs + tidx)], r_bf[j, None])
 
         x_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
-        if const_expr(self.post_update and self.moe_rows > 0):
+        if const_expr(self.post_update and self.moe_cells is not None):
+            # Read before the plane is polled, so their round trip overlaps the poll.
+            pre, post, comb = self._load_coefficients(tok, gPost_v, gComb_v, gPre_v, copy_f32)
+            x_words = cute.recast_tensor(x_bf, Int32)
+            words = self._moe_cell_words(tok, tidx, [tidx], gX, rows_addr, ids_addr)[0]
+            for i in cutlass.range_constexpr(VEC // 2):
+                x_words[i] = Int32(words[i])
+        elif const_expr(self.post_update and self.moe_rows > 0):
             x_words = cute.recast_tensor(x_bf, Int32)
             words = self._moe_x_words(tok, tidx, gX, rows_addr)
             for i in cutlass.range_constexpr(VEC // 2):
                 x_words[i] = Int32(words[i])
         elif const_expr(self.post_update):
             cute.copy(copy_bf16, gX_v[tok, (None, tidx)], x_bf)
-        pre, post, comb = self._load_coefficients(tok, gPost_v, gComb_v, gPre_v, copy_f32)
+        if const_expr(self.moe_cells is None):
+            pre, post, comb = self._load_coefficients(tok, gPost_v, gComb_v, gPre_v, copy_f32)
         self._boundary(
             tok,
             tidx,
@@ -745,10 +901,11 @@ class MhcPostCollapseNormKernel:
             gResOut_v,
             gOut_v,
             store_bf16,
-            self.use_pdl,
+            False,
             q_addr,
             sf_addr,
             gscale,
+            fp8=fp8,
         )
 
     @cute.jit
@@ -768,6 +925,8 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         scale_addr: Int64,
         rows_addr: Int64,
+        ids_addr: Int64,
+        fp8,
     ) -> None:
         """``kernel`` with ``vectors`` 8-wide vectors per thread, ``tidx + i * threads``.
 
@@ -793,11 +952,37 @@ class MhcPostCollapseNormKernel:
                 return [ldg_v4_u32_l2(base + j * H * 2, policy) for j in range(HC)]
             return [ldg_v4_u32(base + j * H * 2) for j in range(HC)]
 
+        def load_coefficients():
+            pre = ldg_v4_f32(gPre.iterator.toint() + Int64(tok) * 16)
+            post = (Float32(0.0),) * 4
+            comb = [(Float32(0.0),) * 4] * HC
+            if const_expr(self.post_update):
+                post = ldg_v4_f32(gPost.iterator.toint() + Int64(tok) * 16)
+                comb = [
+                    ldg_v4_f32(gComb.iterator.toint() + Int64(tok) * 64 + k * 16) for k in range(HC)
+                ]
+            return pre, post, comb
+
+        smem = SmemAllocator()
+        s_res = Int32(0)
+        bar = Int32(0)
+        if const_expr(self.staged):
+            # Thread 0 bulk-copies the token's residual, one stream per copy, completing on ``bar``.
+            s_res = smem.allocate(HC * H * 2 + 16, 128).toint()
+            bar = s_res + HC * H * 2
+            if tidx == 0:
+                mbar_init(bar, 1)
+                mbar_fence_init()
+            cute.arch.sync_threads()
+
         r = []
-        if const_expr(res_early):
+        if const_expr(res_early and self.staged):
+            if tidx == 0:
+                self._stage_residual(gRes.iterator.toint() + row * 2, s_res, bar)
+        elif const_expr(res_early):
             r = [load_residual(i) for i in range(V)]
         w = []
-        if const_expr(self.collapse):
+        if const_expr(self.collapse and not self.staged):
             w = [ldg_v4_u32(gW.iterator.toint() + Int64(tidx + i * T) * VEC * 2) for i in range(V)]
         gscale = Float32(0.0)
         if const_expr(self.quant == "nvfp4"):
@@ -805,24 +990,31 @@ class MhcPostCollapseNormKernel:
 
         if const_expr(self.use_pdl):
             griddepcontrol_wait()
-        if const_expr(not res_early):
+            griddepcontrol_launch_dependents()
+        if const_expr(not res_early and self.staged):
+            if tidx == 0:
+                self._stage_residual(gRes.iterator.toint() + row * 2, s_res, bar)
+        elif const_expr(not res_early):
             r = [load_residual(i) for i in range(V)]
         x = []
-        if const_expr(self.post_update and self.moe_rows > 0):
+        if const_expr(self.post_update and self.moe_cells is not None):
+            # Read before the plane is polled, so their round trip overlaps the poll.
+            pre, post, comb = load_coefficients()
+            x = self._moe_cell_words(
+                tok, tidx, [tidx + i * T for i in range(V)], gX, rows_addr, ids_addr
+            )
+        elif const_expr(self.post_update and self.moe_rows > 0):
             x = [self._moe_x_words(tok, tidx + i * T, gX, rows_addr) for i in range(V)]
         elif const_expr(self.post_update):
             x = [
                 ldg_v4_u32(gX.iterator.toint() + (Int64(tok) * H + Int64(tidx + i * T) * VEC) * 2)
                 for i in range(V)
             ]
-        pre = ldg_v4_f32(gPre.iterator.toint() + Int64(tok) * 16)
-        post = (Float32(0.0),) * 4
-        comb = [(Float32(0.0),) * 4] * HC
-        if const_expr(self.post_update):
-            post = ldg_v4_f32(gPost.iterator.toint() + Int64(tok) * 16)
-            comb = [
-                ldg_v4_f32(gComb.iterator.toint() + Int64(tok) * 64 + k * 16) for k in range(HC)
-            ]
+        if const_expr(self.moe_cells is None):
+            pre, post, comb = load_coefficients()
+
+        if const_expr(self.staged):
+            mbar_wait(bar, 0)
 
         # Per vector: new_r[j] = post[j] * x + sum_k comb[k][j] * r[k] (FP32, then BF16), stored
         # stream by stream; li = sum_j pre[j] * new_r[j] in the same order (FP32, then BF16).
@@ -831,6 +1023,11 @@ class MhcPostCollapseNormKernel:
             last = l2_policy("evict_last")
         li = []
         for i in cutlass.range_constexpr(V):
+            if const_expr(self.staged):
+                # One vector's residual at a time from shared memory keeps the register count down.
+                r.append(
+                    [lds_v4_u32(s_res + (k * H + (tidx + i * T) * VEC) * 2) for k in range(HC)]
+                )
             rf = [[bf16x2_lo(r[i][k][p]) for p in range(VEC // 2)] for k in range(HC)]
             rh = [[bf16x2_hi(r[i][k][p]) for p in range(VEC // 2)] for k in range(HC)]
             acc = [Float32(0.0)] * VEC
@@ -864,8 +1061,6 @@ class MhcPostCollapseNormKernel:
             if const_expr(self.collapse):
                 li.append([pack_bf16x2(acc[2 * p], acc[2 * p + 1]) for p in range(VEC // 2)])
 
-        if const_expr(self.use_pdl):
-            griddepcontrol_launch_dependents()
         if const_expr(self.collapse):
             sum_sq = Float32(0.0)
             for i in cutlass.range_constexpr(V):
@@ -874,7 +1069,6 @@ class MhcPostCollapseNormKernel:
                         lf = bf16x2_lo(li[i][p]) if h == 0 else bf16x2_hi(li[i][p])
                         sum_sq = _fma(lf, lf, sum_sq)
             sum_sq = cute.arch.warp_reduction_sum(sum_sq)
-            smem = SmemAllocator()
             red = smem.allocate_tensor(
                 Float32, cute.make_layout((self.num_warps,)), byte_alignment=16
             )
@@ -885,6 +1079,11 @@ class MhcPostCollapseNormKernel:
             for wi in cutlass.range_constexpr(self.num_warps):
                 total = total + red[wi]
             rstd = cute.math.rsqrt(total / Float32(H) + Float32(self.norm_eps))
+            if const_expr(self.staged):
+                w = [
+                    ldg_v4_u32(gW.iterator.toint() + Int64(tidx + i * T) * VEC * 2)
+                    for i in range(V)
+                ]
             for i in cutlass.range_constexpr(V):
                 vi = tidx + i * T
                 out_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
@@ -902,6 +1101,18 @@ class MhcPostCollapseNormKernel:
                     self._store_mxfp8(tok, vi, out_bf, q_addr, sf_addr)
                 elif const_expr(self.quant == "nvfp4"):
                     self._store_nvfp4(tok, vi, out_bf, q_addr, sf_addr, gscale)
+                if const_expr(self.fp8_1x128):
+                    self._store_fp8_1x128(tok, vi, out_bf, *fp8)
+
+    @cute.jit
+    def _stage_residual(self, src: Int64, s_res: Int32, bar: Int32) -> None:
+        """Bulk-copy the token's residual at ``src`` (one stream per copy) into ``s_res``, completing on ``bar``."""
+        hint = l2_policy("evict_first" if const_expr(self.l2_residual) else "evict_normal")
+        mbar_expect_tx(bar, HC * self.hidden * 2)
+        for j in cutlass.range_constexpr(HC):
+            _bulk_g2s_hint(
+                s_res + j * (self.hidden * 2), src + j * self.hidden * 2, self.hidden * 2, bar, hint
+            )
 
     @cute.jit
     def _moe_x_words(self, tok, vi, gX: cute.Tensor, rows_addr: Int64):
@@ -923,6 +1134,98 @@ class MhcPostCollapseNormKernel:
             hi = _add(hi, bf16x2_hi(shared[p]))
             words.append(pack_bf16x2(lo, hi))
         return words
+
+    @cute.jit
+    def _moe_cell_words(
+        self, tok, tidx, vis, gX: cute.Tensor, rows_addr: Int64, ids_addr: Int64
+    ) -> list:
+        """BF16 pairs of ``x`` for the token's vectors ``vis`` from the combine plane (``moe_cells``):
+        the routed sum with the polled reduce's arithmetic, then the shared-expert output as one more
+        row (``moe_rows = 1``)."""
+        H = self.hidden
+        top_k, num_experts = self.moe_cells
+        n = len(vis) * top_k
+        cell = [
+            rows_addr + ((Int64(tok) * top_k + k) * H + Int64(vi) * VEC) * 2
+            for vi in vis
+            for k in range(top_k)
+        ]
+        # Every load before any test, so the cells, routes and shared output share one round trip.
+        got = cute.make_rmem_tensor(cute.make_layout((n, 4), stride=(4, 1)), Int32)
+        for c in cutlass.range_constexpr(n):
+            w0, w1, w2, w3 = _ld_relaxed_sys_v4(cell[c])
+            got[c, 0] = w0
+            got[c, 1] = w1
+            got[c, 2] = w2
+            got[c, 3] = w3
+        shared = [
+            ldg_v4_u32_ordered(gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2)
+            for vi in vis
+        ]
+        # A warp holds one token: lane k reads slot k's route and one ballot is the slot mask.
+        lane = tidx % 32
+        lane_valid = cutlass.Boolean(False)
+        if lane < top_k:
+            route = _ld_relaxed_s32(ids_addr + (Int64(tok) * top_k + Int64(lane)) * 4)
+            lane_valid = cutlass.Uint32(route) < cutlass.Uint32(num_experts)
+        valid = Int32(cute.arch.vote_ballot_sync(lane_valid))
+        # A slot without a real expert is never written: it reads as an encoded zero (-1, decodes to
+        # +0.0) and is neither waited for nor cleared.
+        for c in cutlass.range_constexpr(n):
+            if (valid >> Int32(c % top_k)) & Int32(1) == Int32(0):
+                for i in cutlass.range_constexpr(4):
+                    got[c, i] = Int32(-1)
+        stale = Int32(0)
+        for c in cutlass.range_constexpr(n):
+            for i in cutlass.range_constexpr(4):
+                stale = stale | _zero_half(got[c, i])
+        while stale != Int32(0):
+            # One short sleep per round, then every cell still in flight is read again at once.
+            _nanosleep(128)
+            for c in cutlass.range_constexpr(n):
+                pending = (
+                    _zero_half(got[c, 0])
+                    | _zero_half(got[c, 1])
+                    | _zero_half(got[c, 2])
+                    | _zero_half(got[c, 3])
+                )
+                if pending != Int32(0):
+                    w0, w1, w2, w3 = _ld_relaxed_sys_v4(cell[c])
+                    got[c, 0] = w0
+                    got[c, 1] = w1
+                    got[c, 2] = w2
+                    got[c, 3] = w3
+            stale = Int32(0)
+            for c in cutlass.range_constexpr(n):
+                for i in cutlass.range_constexpr(4):
+                    stale = stale | _zero_half(got[c, i])
+        out = []
+        for v in cutlass.range_constexpr(len(vis)):
+            acc = [Float32(0.0)] * VEC
+            for k in cutlass.range_constexpr(top_k):
+                # An invalid slot's score is dropped too, as the reduce does.
+                score = Float32(1.0)
+                if (valid >> Int32(k)) & Int32(1) == Int32(0):
+                    score = Float32(0.0)
+                for p in cutlass.range_constexpr(VEC // 2):
+                    word = got[v * top_k + k, p] ^ Int32(-1)
+                    acc[2 * p], acc[2 * p + 1] = cute.arch.fma_packed_f32x2(
+                        (bf16x2_lo(word), bf16x2_hi(word)),
+                        (score, score),
+                        (acc[2 * p], acc[2 * p + 1]),
+                    )
+            words = []
+            for p in cutlass.range_constexpr(VEC // 2):
+                routed = pack_bf16x2(acc[2 * p], acc[2 * p + 1])
+                lo = _add(_add(Float32(0.0), bf16x2_lo(routed)), bf16x2_lo(shared[v][p]))
+                hi = _add(_add(Float32(0.0), bf16x2_hi(routed)), bf16x2_hi(shared[v][p]))
+                words.append(pack_bf16x2(lo, hi))
+            out.append(words)
+        # Consumed: the plane's next launch finds these cells zero.
+        for c in cutlass.range_constexpr(n):
+            if (valid >> Int32(c % top_k)) & Int32(1) != Int32(0):
+                _st_v4(cell[c], Int32(0), Int32(0), Int32(0), Int32(0))
+        return out
 
     @cute.jit
     def _load_coefficients(
@@ -965,12 +1268,15 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         gscale: Float32,
         mbar_addr=None,
+        comb_r=None,
+        fp8=None,
     ) -> None:
         """Everything after ``x`` is known: post update, residual store, collapse, RMSNorm.
 
         ``vi`` is the thread's vector within the token; with ``ctas`` > 1 a cluster of that many
         CTAs shares the token and the sum of squares is reduced through distributed shared
-        memory, in the same warp order as one CTA.
+        memory, in the same warp order as one CTA. ``comb_r`` [4, VEC] (FP32), when given, holds
+        ``sum_k comb[k][j] * r[k]`` (``_comb_residual``) and the post update adds ``post[j] * x`` last.
         """
         vecs: cutlass.Constexpr = self.hidden // VEC
 
@@ -979,6 +1285,10 @@ class MhcPostCollapseNormKernel:
             # new_r[j] = post[j] * x + sum_k comb[k][j] * r[k]   (FP32, then BF16)
             for v in cutlass.range_constexpr(VEC):
                 xf = x_bf[v].to(Float32)
+                if const_expr(comb_r is not None):
+                    for j in cutlass.range_constexpr(HC):
+                        res_bf[j, v] = _fma(post[j], xf, comb_r[j, v]).to(BFloat16)
+                    continue
                 acc0 = _mul(post[0], xf)
                 acc1 = _mul(post[1], xf)
                 acc2 = _mul(post[2], xf)
@@ -1029,6 +1339,7 @@ class MhcPostCollapseNormKernel:
                 sf_addr,
                 gscale,
                 mbar_addr,
+                fp8,
             )
 
     @cute.jit
@@ -1047,6 +1358,7 @@ class MhcPostCollapseNormKernel:
         sf_addr: Int64,
         gscale: Float32,
         mbar_addr=None,
+        fp8=None,
     ) -> None:
         warp = tidx // 32
         lane = tidx % 32
@@ -1114,6 +1426,8 @@ class MhcPostCollapseNormKernel:
             self._store_mxfp8(tok, vi, out_bf, q_addr, sf_addr)
         elif const_expr(self.quant == "nvfp4"):
             self._store_nvfp4(tok, vi, out_bf, q_addr, sf_addr, gscale)
+        if const_expr(self.fp8_1x128):
+            self._store_fp8_1x128(tok, vi, out_bf, *fp8)
 
     @cute.jit
     def _store_mxfp8(self, tok, vi, out_bf: cute.Tensor, q_addr: Int64, sf_addr: Int64) -> None:
@@ -1153,6 +1467,25 @@ class MhcPostCollapseNormKernel:
         if vi % 2 == 0:
             stg_u8(sf_addr + Int64(tok) * Int64(self.hidden // 16) + Int64(vi // 2), sf)
 
+    @cute.jit
+    def _store_fp8_1x128(
+        self, tok, vi, out_bf: cute.Tensor, f8_addr: Int64, f8_sf_addr: Int64, f8_sld: Int32
+    ) -> None:
+        """``fp8_quantize_1x128_packed_ue8m0`` of the token's 8 output values: the 16 threads of a
+        128-element block share its absolute maximum, the first stores the scale byte."""
+        vals = [out_bf[v].to(Float32) for v in range(VEC)]
+        amax = Float32(0.0)
+        for v in cutlass.range_constexpr(VEC):
+            amax = cute.arch.fmax(amax, cute.arch.fmax(vals[v], -vals[v]))
+        for mask in (8, 4, 2, 1):
+            amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=mask))
+        lo, hi, scale = fp8_1x128_block(amax, vals)
+        stg_v2_u32(f8_addr + Int64(tok) * Int64(self.hidden) + Int64(vi) * Int64(VEC), lo, hi)
+        if vi % 16 == 0:
+            block = vi // 16
+            offset = (Int64(block // 4) * Int64(f8_sld) + Int64(tok)) * 4 + Int64(block % 4)
+            stg_u8(f8_sf_addr + offset, scale)
+
 
 class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
     """One-shot all-reduce of the sublayer's TP partial output fused with the boundary's critical half.
@@ -1165,7 +1498,9 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
 
     Each CTA (one token) pushes its 16-byte slices to every rank, clears the slot the previous
     launch used, polls its own buffer until the ``N`` slices of the token have arrived, sums them
-    and continues as :class:`MhcPostCollapseNormKernel` with that ``x``.
+    and continues as :class:`MhcPostCollapseNormKernel` with that ``x``. Its post update sums the
+    ``comb[k][j] * r[k]`` terms while the slices are in flight and adds ``post[j] * x`` last: the
+    same terms in another FP32 order.
 
     With ``mnnvl`` the group spans trays and the all-reduce is TensorRT-LLM's MNNVL one-shot
     Lamport protocol on the fabric-memory workspace of ``MNNVLAllReduce``
@@ -1173,8 +1508,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
     ``[local buffer, multicast buffer, flags]``: one store to the multicast buffer reaches every
     rank, the dirty buffer is cleared as the flags describe, BF16 ``-0.0`` inputs are pushed as
     ``+0.0`` and the sum is the FP32 sum in rank order rounded to BF16 once -- the library
-    kernel's -- so the attention boundary equals the MNNVL all-reduce followed by
-    :class:`MhcPostCollapseNormKernel` bit for bit.
+    kernel's -- so ``x`` is the MNNVL all-reduce's output bit for bit.
 
     With ``moe_topk`` the partial is not read from ``gX`` but finalized from an un-finalized MoE
     output (as TensorRT-LLM's MoE-finalize all-reduce): ``sum_k scale[t, k] * fc2[perm[t, k]]`` plus
@@ -1548,6 +1882,32 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
                 self._advance_state(state, grid // self.ctas, flag_addr, layout_addr)
 
     @cute.jit
+    def _comb_residual(self, comb: cute.Tensor, r_bf: cute.Tensor, got: cute.Tensor, rank: Int32):
+        """``sum_k comb[k][j] * r[k]`` (FP32, k in order) between the poll's first probe ``got`` and
+        its loop, while the slices are in flight; returns it and a run-time zero that depends on it."""
+        # Zero at run time (rank < 2**30), but not to the compiler.
+        zero = rank >> 30
+        # The sum depends on the probe's loads, so it is not hoisted above the push.
+        dep = got[0, 0]
+        for r in cutlass.range_constexpr(1, self.nranks):
+            dep = dep | got[r, 0]
+        # -0.0 at run time: fma(a, b, -0.0) is a * b bit for bit.
+        nz = _bits_f32(Int32(_NEG_ZERO) | (dep & zero))
+        cr = cute.make_rmem_tensor(cute.make_layout((HC, VEC), stride=(VEC, 1)), Float32)
+        for v in cutlass.range_constexpr(VEC):
+            for j in cutlass.range_constexpr(HC):
+                acc = _fma(comb[0, j], r_bf[0, v].to(Float32), nz)
+                for k in cutlass.range_constexpr(1, HC):
+                    acc = _fma(comb[k, j], r_bf[k, v].to(Float32), acc)
+                cr[j, v] = acc
+        # The loop's condition depends on the sum, so it is not sunk past the loop.
+        keep = Int32(0)
+        for v in cutlass.range_constexpr(VEC):
+            for j in cutlass.range_constexpr(HC):
+                keep = keep ^ _f32_bits(cr[j, v])
+        return cr, keep & zero
+
+    @cute.jit
     def _ar_token(
         self,
         gX: cute.Tensor,
@@ -1749,7 +2109,22 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
 
         # ---- wait for the token's slice of every rank ----
         got = cute.make_rmem_tensor(cute.make_layout((nranks, 4), stride=(4, 1)), Int32)
-        pending = Int32(1)
+        # The first probe, then comb x residual while the slices are in flight.
+        for r in cutlass.range_constexpr(nranks):
+            at = own + data_off + (Int64(r) * tot + idx) * Int64(16)
+            if const_expr(self.own_slot):
+                p0, p1, p2, p3 = _ld_volatile_v4_or(at, Int32(rank == r), w0, w1, w2, w3)
+            else:
+                p0, p1, p2, p3 = _ld_volatile_v4(at)
+            got[r, 0] = p0
+            got[r, 1] = p1
+            got[r, 2] = p2
+            got[r, 3] = p3
+        comb_r, pending = self._comb_residual(comb, r_bf, got, rank)
+        for r in cutlass.range_constexpr(nranks):
+            for i in cutlass.range_constexpr(4):
+                if got[r, i] == neg0:
+                    pending = Int32(1)
         while pending != 0:
             pending = Int32(0)
             for r in cutlass.range_constexpr(nranks):
@@ -1802,6 +2177,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
             sf_addr,
             gscale,
             mbar_addr,
+            comb_r,
         )
 
         # ---- without the hand-over warp, warp 0 reads the CTA's share of the regions into L2 ----

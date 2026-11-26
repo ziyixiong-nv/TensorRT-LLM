@@ -1,9 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CSA2 Reindex-layer decode: DeepGEMM's sparse candidate logits and the mapped Top-K in one launch,
-one 16- or 8-CTA cluster per query row, bit for bit the two launches' selection."""
+one 16- or 8-CTA cluster per query row, bit for bit the two launches' selection.
+
+Every Reindex layer of a forward scores the same candidate index rows (its candidate source's publication over the
+shared owner's index pages). ``stage_candidate_rows_`` copies them once, per 128-candidate tile in the kernel's
+shared-memory order, so a staged launch loads contiguous tiles instead of resolving pages and gathering."""
 
 import torch
+import triton
+import triton.language as tl
 
 _COMPILED: dict = {}
 THREADS = 512
@@ -13,6 +19,95 @@ PAGE_ROWS = 64
 HEADS = 32
 TOP_K = 512
 _FUSED_SELECT_MAX_ROWS = 19  # one wave of 8-CTA clusters on 152 SMs
+#: A staged 128-candidate tile: the keys' E2M1 rows as the kernel's shared memory holds them, then their UE8M0 scales
+#: in UTCCP order.
+STAGE_TILE_BYTES = 128 * 64 + 128 * 4
+STAGE_TILES = WIDTH // 128
+
+
+@triton.jit
+def _stage_rows_kernel(
+    pages_ptr,
+    page_words,
+    table_ptr,
+    table_stride,
+    req_ptr,
+    blocks_ptr,
+    blocks_stride,
+    stage_ptr,
+    TILE_WORDS: tl.constexpr,
+    PAGE_BLOCKS: tl.constexpr,
+):
+    """Tile ``(row, tile)``: 16 candidate blocks of 8 index rows, as the fused kernel's loads place them."""
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    # The block-table row the fused kernel reads: the first row of this row's pair within its request's run.
+    back = tl.arange(0, 32)
+    prev = row - back
+    req = tl.load(req_ptr + tl.maximum(prev, 0))
+    same = (req == tl.load(req_ptr + row)) & (prev >= 0)
+    run_len = tl.min(tl.where(same, 32, back))
+    table_row = row - (run_len - 1) % 2
+    slot = tl.arange(0, 16)
+    blk = tl.load(blocks_ptr + row.to(tl.int64) * blocks_stride + tile * 16 + slot)
+    page = tl.load(table_ptr + table_row.to(tl.int64) * table_stride + blk // PAGE_BLOCKS)
+    block_words = page.to(tl.int64) * page_words + (blk % PAGE_BLOCKS) * 128
+    dst = stage_ptr + (row.to(tl.int64) * (TILE_WORDS * (16384 // 128)) + tile * TILE_WORDS)
+    # Word w of a block's 512 data bytes: 16-byte chunk ch = w // 4 of key ch // 4, swizzled as the kernel's smem.
+    w = tl.arange(0, 128)
+    ch = w // 4
+    m = slot[:, None] * 8 + ch[None, :] // 4
+    data = tl.load(pages_ptr + block_words[:, None] + w[None, :])
+    tl.store(
+        dst + (m * 64 + ((ch[None, :] % 4) ^ ((m // 2) % 4)) * 16) // 4 + (w[None, :] % 4), data
+    )
+    k = tl.arange(0, 8)
+    mk = slot[:, None] * 8 + k[None, :]
+    scales = tl.load(
+        pages_ptr
+        + page.to(tl.int64)[:, None] * page_words
+        + 1024
+        + (blk % PAGE_BLOCKS)[:, None] * 8
+        + k[None, :]
+    )
+    tl.store(dst + 2048 + (mk % 32) * 4 + mk // 32, scales)
+
+
+def stage_candidate_rows_(
+    pages: torch.Tensor,
+    table: torch.Tensor,
+    row_requests: torch.Tensor,
+    blocks: torch.Tensor,
+    stage: torch.Tensor,
+) -> torch.Tensor:
+    """``stage`` [R, STAGE_TILES * STAGE_TILE_BYTES] uint8: the 16,384 candidate index rows of ``blocks`` [R, 2048]
+    (8-row blocks) of each row from ``pages`` [P, 64, 1, 68], as ``reindex_select_(..., stage=stage)`` reads them."""
+    rows = blocks.shape[0]
+    if (
+        pages.stride(1) != 68
+        or pages.shape[1] != PAGE_ROWS
+        or pages.stride(0) % 4
+        or table.stride(1) != 1
+        or blocks.stride(1) != 1
+        or blocks.shape[1] * SPARSE_BLOCK != WIDTH
+        or stage.shape[0] < rows
+        or stage.stride(0) != STAGE_TILES * STAGE_TILE_BYTES
+    ):
+        raise ValueError("CSA2 candidate staging: unsupported geometry")
+    _stage_rows_kernel[(rows, STAGE_TILES)](
+        pages.view(torch.int32),
+        pages.stride(0) // 4,
+        table,
+        table.stride(0),
+        row_requests,
+        blocks,
+        blocks.stride(0),
+        stage.view(torch.int32),
+        TILE_WORDS=STAGE_TILE_BYTES // 4,
+        PAGE_BLOCKS=PAGE_ROWS // SPARSE_BLOCK,
+        num_warps=4,
+    )
+    return stage
 
 
 def cluster_for_rows(rows: int, num_sms: int) -> int:
@@ -42,7 +137,6 @@ def _kernel_class():
         mapa_shared_cluster,
     )
     from tensorrt_llm._torch.kernels.blackwell.utils import (
-        TRTLLM_ENABLE_PDL,
         griddepcontrol_launch_dependents,
         griddepcontrol_wait,
     )
@@ -183,9 +277,11 @@ def _kernel_class():
         return Uint32(res)
 
     class ReindexSelectKernel(SinglePassMultiCTARadixTopKClusterKernel):
-        def __init__(self, cluster: int, num_sms: int):
+        def __init__(self, cluster: int, num_sms: int, staged: bool = False):
             if cluster not in (8, 16):
                 raise ValueError("CSA2 reindex select: 8 or 16 CTAs per row")
+            # Candidate rows from ``stage_candidate_rows_`` instead of the index pages.
+            self.staged = staged
             super().__init__(
                 cutlass.BFloat16,
                 WIDTH // cluster,
@@ -258,6 +354,7 @@ def _kernel_class():
             counts_ptr: cute.Pointer,
             pos_ptr: cute.Pointer,
             out_ptr: cute.Pointer,
+            stage_ptr: cute.Pointer,
             rows: Int32,
             table_stride: Int32,
             blocks_stride: Int32,
@@ -280,6 +377,7 @@ def _kernel_class():
                 counts_ptr,
                 pos_ptr,
                 out_ptr,
+                stage_ptr,
                 rows,
                 table_stride,
                 blocks_stride,
@@ -290,7 +388,8 @@ def _kernel_class():
                 block=(self.num_threads, 1, 1),
                 cluster=(self.ctas_per_group, 1, 1),
                 stream=stream,
-                use_pdl=TRTLLM_ENABLE_PDL,
+                # An early (PDL) launch leaves clusters waiting for SMs the previous kernel still holds.
+                use_pdl=False,
             )
 
         @cute.kernel
@@ -314,6 +413,7 @@ def _kernel_class():
             counts_ptr: cute.Pointer,
             pos_ptr: cute.Pointer,
             out_ptr: cute.Pointer,
+            stage_ptr: cute.Pointer,
             rows: Int32,
             table_stride: Int32,
             blocks_stride: Int32,
@@ -432,19 +532,21 @@ def _kernel_class():
             # publication pads past the count with valid ids) and the requests of the last 32 rows.
             spw = cutlass.const_expr(16 // self.warps_per_tile)
             pre_block = Int32(0)
-            if lane < spw:
-                blocks_row = cute.make_tensor(
-                    blocks_ptr
-                    + Int64(row_idx) * Int64(blocks_stride)
-                    + cta * (chunk_size // SPARSE_BLOCK),
-                    cute.make_layout(chunk_size // SPARSE_BLOCK),
-                )
-                pre_block = blocks_row[warp * spw + lane]
-            req_t = cute.make_tensor(req_ptr, cute.make_layout(rows))
-            back = row_idx - lane
-            if back < 0:
-                back = Int32(0)
-            pre_req = req_t[back]
+            pre_req = Int32(0)
+            if cutlass.const_expr(not self.staged):
+                if lane < spw:
+                    blocks_row = cute.make_tensor(
+                        blocks_ptr
+                        + Int64(row_idx) * Int64(blocks_stride)
+                        + cta * (chunk_size // SPARSE_BLOCK),
+                        cute.make_layout(chunk_size // SPARSE_BLOCK),
+                    )
+                    pre_block = blocks_row[warp * spw + lane]
+                req_t = cute.make_tensor(req_ptr, cute.make_layout(rows))
+                back = row_idx - lane
+                if back < 0:
+                    back = Int32(0)
+                pre_req = req_t[back]
             counts_t = cute.make_tensor(counts_ptr, cute.make_layout(rows))
             length = counts_t[row_idx]
             if length > width:
@@ -490,6 +592,7 @@ def _kernel_class():
                     w_ptr,
                     pages_ptr,
                     table_ptr,
+                    stage_ptr,
                     pos_row,
                     row_idx,
                     pre_block,
@@ -785,6 +888,7 @@ def _kernel_class():
             w_ptr,
             pages_ptr,
             table_ptr,
+            stage_ptr,
             pos_row,
             row_idx,
             pre_block,
@@ -812,57 +916,86 @@ def _kernel_class():
             full_bar = tiles + 2
             empty_bar = tiles + 2 + acc_stages
 
-            # Lane l holds the request of row (row_idx - l): the parity of this row's offset in its
-            # request gives its Q pair's first row (DeepGEMM's block-table row).
-            mine_req = cute.arch.shuffle_sync(pre_req, 0)
-            same = cute.arch.vote_ballot_sync((pre_req == mine_req) & (lane <= row_idx))
-            run = ~Uint32(same)
-            run_len = Int32(cute.arch.popc((run & (Uint32(0) - run)) - Uint32(1)))
-            table_row = row_idx - ((run_len - 1) % 2)
-
-            # ---- Loads: warp w gathers slots [spw w, spw (w + 1)) (8 keys each) of tile w // wpt
-            # and their scales; the warps of a tile arrive on its barrier.
-            pages = pages_ptr.toint()
             kv_base = sKV.iterator.toint()
             tile = warp // wpt
-            if tile < ntiles:
-                slot0 = warp * spw
-                mine_page = Int32(0)
-                if lane < spw:
-                    if slot0 + lane < nslots:
-                        table = cute.make_tensor(
-                            table_ptr + Int64(table_row) * Int64(table_stride),
-                            cute.make_layout(1 << 30),
-                        )
-                        mine_page = table[pre_block // (PAGE_ROWS // SPARSE_BLOCK)]
-                for p in cutlass.range_constexpr(spw // 2):
-                    j = 2 * p + (lane // 16)
-                    blk = cute.arch.shuffle_sync(pre_block, j)
-                    pg = cute.arch.shuffle_sync(mine_page, j)
-                    if slot0 + j < nslots:
-                        src = pages + Int64(pg) * page_stride + Int64((blk % 8) * 512)
-                        for half in cutlass.range_constexpr(2):
-                            ch = (lane % 16) + 16 * half
-                            m = (slot0 + j) % 16 * 8 + ch // 4
-                            dst = (
-                                kv_base + tile * 8192 + m * 64 + (((ch % 4) ^ ((m // 2) % 4)) * 16)
+            if cutlass.const_expr(self.staged):
+                # ---- Staged loads: the same bytes at the same shared-memory offsets, from one contiguous tile.
+                if tile < ntiles:
+                    slot0 = warp * spw
+                    src_tile = (
+                        stage_ptr.toint()
+                        + Int64(row_idx) * (STAGE_TILES * STAGE_TILE_BYTES)
+                        + Int64((cta * tiles + tile) * STAGE_TILE_BYTES)
+                    )
+                    for p in cutlass.range_constexpr(spw // 2):
+                        j = 2 * p + (lane // 16)
+                        if slot0 + j < nslots:
+                            for half in cutlass.range_constexpr(2):
+                                ch = (lane % 16) + 16 * half
+                                m = (slot0 + j) % 16 * 8 + ch // 4
+                                off = m * 64 + (((ch % 4) ^ ((m // 2) % 4)) * 16)
+                                cp_async_16(kv_base + tile * 8192 + off, src_tile + Int64(off))
+                    sfa_tile = sSFA.toint() + tile * 512
+                    for i in cutlass.range_constexpr(spw * 8 // 32):
+                        mw = i * 32 + lane
+                        if slot0 + mw // 8 < nslots:
+                            m = (slot0 % 16) * 8 + mw
+                            off = ((m % 32) * 4 + m // 32) * 4
+                            cp_async_4(sfa_tile + off, src_tile + Int64(128 * 64 + off))
+                    cp_async_arrive_noinc((bars + tile).toint())
+            if cutlass.const_expr(not self.staged):
+                # Lane l holds the request of row (row_idx - l): the parity of this row's offset in its
+                # request gives its Q pair's first row (DeepGEMM's block-table row).
+                mine_req = cute.arch.shuffle_sync(pre_req, 0)
+                same = cute.arch.vote_ballot_sync((pre_req == mine_req) & (lane <= row_idx))
+                run = ~Uint32(same)
+                run_len = Int32(cute.arch.popc((run & (Uint32(0) - run)) - Uint32(1)))
+                table_row = row_idx - ((run_len - 1) % 2)
+
+                # ---- Loads: warp w gathers slots [spw w, spw (w + 1)) (8 keys each) of tile w // wpt
+                # and their scales; the warps of a tile arrive on its barrier.
+                pages = pages_ptr.toint()
+                if tile < ntiles:
+                    slot0 = warp * spw
+                    mine_page = Int32(0)
+                    if lane < spw:
+                        if slot0 + lane < nslots:
+                            table = cute.make_tensor(
+                                table_ptr + Int64(table_row) * Int64(table_stride),
+                                cute.make_layout(1 << 30),
                             )
-                            cp_async_16(dst, src + Int64(ch * 16))
-                sfa_tile = sSFA.toint() + tile * 512
-                for i in cutlass.range_constexpr(spw * 8 // 32):
-                    mw = i * 32 + lane
-                    j = mw // 8
-                    blk = cute.arch.shuffle_sync(pre_block, j)
-                    pg = cute.arch.shuffle_sync(mine_page, j)
-                    if slot0 + j < nslots:
-                        m = (slot0 % 16) * 8 + mw
-                        src = (
-                            pages
-                            + Int64(pg) * page_stride
-                            + Int64(PAGE_ROWS * 64 + (blk % 8) * 32 + (mw % 8) * 4)
-                        )
-                        cp_async_4(sfa_tile + ((m % 32) * 4 + m // 32) * 4, src)
-                cp_async_arrive_noinc((bars + tile).toint())
+                            mine_page = table[pre_block // (PAGE_ROWS // SPARSE_BLOCK)]
+                    for p in cutlass.range_constexpr(spw // 2):
+                        j = 2 * p + (lane // 16)
+                        blk = cute.arch.shuffle_sync(pre_block, j)
+                        pg = cute.arch.shuffle_sync(mine_page, j)
+                        if slot0 + j < nslots:
+                            src = pages + Int64(pg) * page_stride + Int64((blk % 8) * 512)
+                            for half in cutlass.range_constexpr(2):
+                                ch = (lane % 16) + 16 * half
+                                m = (slot0 + j) % 16 * 8 + ch // 4
+                                dst = (
+                                    kv_base
+                                    + tile * 8192
+                                    + m * 64
+                                    + (((ch % 4) ^ ((m // 2) % 4)) * 16)
+                                )
+                                cp_async_16(dst, src + Int64(ch * 16))
+                    sfa_tile = sSFA.toint() + tile * 512
+                    for i in cutlass.range_constexpr(spw * 8 // 32):
+                        mw = i * 32 + lane
+                        j = mw // 8
+                        blk = cute.arch.shuffle_sync(pre_block, j)
+                        pg = cute.arch.shuffle_sync(mine_page, j)
+                        if slot0 + j < nslots:
+                            m = (slot0 % 16) * 8 + mw
+                            src = (
+                                pages
+                                + Int64(pg) * page_stride
+                                + Int64(PAGE_ROWS * 64 + (blk % 8) * 32 + (mw % 8) * 4)
+                            )
+                            cp_async_4(sfa_tile + ((m % 32) * 4 + m // 32) * 4, src)
+                    cp_async_arrive_noinc((bars + tile).toint())
             if warp == mma_warp:
                 # The query (32 heads x 64 bytes, 64-byte swizzle like the keys) and its scales.
                 q_row = q_ptr.toint() + Int64(row_idx) * 2048
@@ -986,13 +1119,13 @@ def reindex_select_applies(rows: int, width: int, top_k: int) -> bool:
         import cutlass  # noqa: F401
 
         from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
-        from tensorrt_llm._utils import is_blackwell_datacenter
+        from tensorrt_llm._utils import is_sm_100f
 
         from . import decode_select
 
         num_sms = ops._get_num_sms()
         ok = (
-            is_blackwell_datacenter()
+            is_sm_100f()
             and reindex_select_supported(rows, width, top_k, num_sms)
             and width % 32 == 0
             and width <= decode_select._MAX_COLUMNS
@@ -1034,9 +1167,11 @@ def reindex_select_(
     positions: torch.Tensor,
     output: torch.Tensor,
     cluster: int | None = None,
+    stage: torch.Tensor | None = None,
 ) -> bool:
     """Top-512 positions per row into ``output`` [R, 512] int32 from ``q`` [R, 32, 64] MXFP4 and
-    index ``pages`` [P, 64, 1, 68]; False, launching nothing, if a capture would compile it."""
+    index ``pages`` [P, 64, 1, 68] (or their ``stage_candidate_rows_`` copy ``stage`` of these ``blocks``);
+    False, launching nothing, if a capture would compile it."""
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -1059,7 +1194,10 @@ def reindex_select_(
     if positions.stride(0) % 4 or positions.data_ptr() % 16:
         raise ValueError("CSA2 reindex select: 16-byte aligned position rows")
     counts = counts.reshape(-1)
-    key = (num_sms, cluster, q.device.index)
+    staged = stage is not None
+    if staged and (stage.shape[0] < rows or stage.stride(0) != STAGE_TILES * STAGE_TILE_BYTES):
+        raise ValueError("CSA2 reindex select: stage rows of STAGE_TILES staged tiles")
+    key = (num_sms, cluster, q.device.index, staged)
     gmem = cute.AddressSpace.gmem
     args = (
         make_ptr(cutlass.Uint8, q.data_ptr(), gmem, assumed_align=16),
@@ -1072,6 +1210,7 @@ def reindex_select_(
         make_ptr(cutlass.Int32, counts.data_ptr(), gmem, assumed_align=4),
         make_ptr(cutlass.Int32, positions.data_ptr(), gmem, assumed_align=16),
         make_ptr(cutlass.Int32, output.data_ptr(), gmem, assumed_align=4),
+        make_ptr(cutlass.Uint8, (stage if staged else output).data_ptr(), gmem, assumed_align=16),
         cutlass.Int32(rows),
         cutlass.Int32(table.stride(0)),
         cutlass.Int32(blocks.stride(0)),
@@ -1083,6 +1222,6 @@ def reindex_select_(
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
             return False
-        fn = _COMPILED[key] = cute.compile(_kernel_class()(cluster, num_sms), *args)
+        fn = _COMPILED[key] = cute.compile(_kernel_class()(cluster, num_sms, staged), *args)
     fn(*args)
     return True

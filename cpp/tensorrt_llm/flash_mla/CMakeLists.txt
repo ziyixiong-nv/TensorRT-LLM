@@ -299,3 +299,104 @@ target_link_directories(
 # Set targets
 # ===========
 add_dependencies(flash_mla flash_mla_cpp_tllm)
+
+# Build flash_mla_v41_cpp_tllm extension
+# ======================================
+# FlashMLA's fused norm/RoPE/sparse-attention/RoPE/cast op for DeepSeek-V4.1
+# decode (SM100 family), from the second FlashMLA checkout with TensorRT-LLM's
+# layouts (3rdparty/patches/flashmla_v41.patch).
+if(NOT ("100" IN_LIST FLASH_MLA_ARCHS OR "103" IN_LIST FLASH_MLA_ARCHS))
+  return()
+endif()
+
+set(FLASH_MLA_V41_SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/flashmla_v41-src)
+set(FLASH_MLA_V41_FUSED
+    ${FLASH_MLA_V41_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd
+)
+pybind11_add_module(
+  flash_mla_v41_cpp_tllm
+  ${CMAKE_CURRENT_SOURCE_DIR}/flash_mla_v41_binding.cpp
+  ${FLASH_MLA_V41_SOURCE_DIR}/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+  ${FLASH_MLA_V41_FUSED}/core_attn/instantiations/v41_h64_decode_nonorm.cu
+  ${FLASH_MLA_V41_FUSED}/core_attn/instantiations/v41fp4_h64_decode_nonorm.cu
+  ${FLASH_MLA_V41_FUSED}/core_attn/instantiations/v41_h64_prefill_nonorm.cu
+  ${FLASH_MLA_V41_FUSED}/permute_q_b_proj/kernel.cu
+  ${FLASH_MLA_V41_FUSED}/permute_wv_proj/kernel.cu)
+
+set_target_properties(
+  flash_mla_v41_cpp_tllm
+  PROPERTIES CXX_STANDARD_REQUIRED ON
+             CXX_STANDARD 20
+             CXX_SCAN_FOR_MODULES OFF
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+             CUDA_SEPARABLE_COMPILATION OFF
+             LINK_DEPENDS
+             ${CMAKE_CURRENT_SOURCE_DIR}/flash_mla_v41_cpp_tllm.version
+             INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+             BUILD_WITH_INSTALL_RPATH TRUE)
+set_cuda_architectures(flash_mla_v41_cpp_tllm "100f")
+# Native Rubin code too: the normalized architecture list folds 107 into 100f.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4
+   AND "107" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
+  get_property(
+    FLASH_MLA_V41_ARCHS
+    TARGET flash_mla_v41_cpp_tllm
+    PROPERTY CUDA_ARCHITECTURES)
+  list(APPEND FLASH_MLA_V41_ARCHS "107f-real")
+  set_property(TARGET flash_mla_v41_cpp_tllm PROPERTY CUDA_ARCHITECTURES
+                                                      ${FLASH_MLA_V41_ARCHS})
+endif()
+get_property(
+  FLASH_MLA_V41_ARCHS
+  TARGET flash_mla_v41_cpp_tllm
+  PROPERTY CUDA_ARCHITECTURES)
+message(
+  STATUS "flash_mla_v41_cpp_tllm CUDA architectures: ${FLASH_MLA_V41_ARCHS}")
+
+target_compile_options(
+  flash_mla_v41_cpp_tllm
+  PRIVATE ${TORCH_CXX_FLAGS}
+          $<$<COMPILE_LANGUAGE:CXX>:-std=c++20>
+          $<$<COMPILE_LANGUAGE:CXX>:-O3>
+          $<$<COMPILE_LANGUAGE:CXX>:-fPIC>
+          $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-declarations>
+          $<$<COMPILE_LANGUAGE:CXX>:-fno-lto>
+          $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+          $<$<COMPILE_LANGUAGE:CUDA>:-std=c++20>
+          $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_HALF_OPERATORS__>
+          $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_HALF_CONVERSIONS__>
+          $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_HALF2_OPERATORS__>
+          $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT16_CONVERSIONS__>
+          $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+          $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>
+          $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
+          $<$<COMPILE_LANGUAGE:CUDA>:--diag-suppress=445>
+          $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=--register-usage-level=10>)
+
+target_compile_definitions(
+  flash_mla_v41_cpp_tllm
+  PRIVATE TORCH_EXTENSION_NAME=flash_mla_v41_cpp_tllm NDEBUG
+          FLASH_MLA_IS_BUILD_ON_CUDA KERUTILS_IS_BUILD_ON_CUDA)
+
+target_include_directories(
+  flash_mla_v41_cpp_tllm
+  PRIVATE ${CUDA_INCLUDE_DIRS}
+          ${FLASH_MLA_V41_SOURCE_DIR}/csrc
+          ${FLASH_MLA_V41_SOURCE_DIR}/csrc/3rdparty/kerutils/include
+          ${FLASH_MLA_V41_SOURCE_DIR}/csrc/3rdparty/cutlass/include
+          ${FLASH_MLA_V41_SOURCE_DIR}/csrc/3rdparty/cutlass/tools/util/include)
+
+target_link_libraries(
+  flash_mla_v41_cpp_tllm PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB}
+                                 CUDA::cuda_driver CUDA::cudart)
+target_link_options(
+  flash_mla_v41_cpp_tllm
+  PRIVATE
+  -Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/flash_mla_v41_cpp_tllm.version
+  -Wl,--no-undefined-version)
+target_link_directories(
+  flash_mla_v41_cpp_tllm PRIVATE ${CUDA_TOOLKIT_ROOT_DIR}/lib64
+  ${CUDA_TOOLKIT_ROOT_DIR}/lib64/stubs)
+
+add_dependencies(flash_mla flash_mla_v41_cpp_tllm)

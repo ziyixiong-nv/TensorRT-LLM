@@ -63,6 +63,13 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 // ---------------------------------------------------------------------------
 
 // Forward declare so Deleters can reference it.
+// An event to wait on, with the cudaStreamId() of the stream that recorded it.
+struct ReadyEvent
+{
+    CUevent handle = nullptr;
+    uint64_t streamId = 0;
+};
+
 template <typename T, typename Derived = void>
 class SimplePool;
 
@@ -247,8 +254,10 @@ class PooledEvent
 public:
     // Takes the handle out of the PoolItem: from here on it is this object's
     // destructor, not the item's, that returns it.
-    explicit PooledEvent(CudaEventPool::PoolItem item) noexcept
+    PooledEvent(CudaEventPool::PoolItem item, uint64_t streamId, uint64_t serial) noexcept
         : mHandle(item.release())
+        , mStreamId(streamId)
+        , mSerial(serial)
     {
     }
 
@@ -277,10 +286,24 @@ public:
         }
     }
 
+    // cudaStreamId() of the stream that recorded the event.
+    [[nodiscard]] uint64_t streamId() const noexcept
+    {
+        return mStreamId;
+    }
+
+    // Unique per recording, unlike the pooled handle.
+    [[nodiscard]] uint64_t serial() const noexcept
+    {
+        return mSerial;
+    }
+
 private:
     static_assert(std::atomic<CUevent>::is_always_lock_free);
 
     mutable std::atomic<CUevent> mHandle;
+    uint64_t const mStreamId;
+    uint64_t const mSerial;
 };
 
 // ---------------------------------------------------------------------------
@@ -344,8 +367,21 @@ public:
     // Block until complete.
     void synchronize() const;
 
-    // Insert a stream dependency on this event.
+    // Insert a stream dependency on this event (none on the stream that recorded it).
     void waitInStream(CudaStream stream) const;
+
+    // The handle (nullptr when closed) and the cudaStreamId() of the stream that recorded it.
+    [[nodiscard]] ReadyEvent toWait() const noexcept
+    {
+        PooledEvent const* const event = mEvent.get();
+        return event == nullptr ? ReadyEvent{} : ReadyEvent{event->load(), event->streamId()};
+    }
+
+    // Unique per recording; 0 for the NULL sentinel.
+    [[nodiscard]] uint64_t serial() const noexcept
+    {
+        return mEvent ? mEvent->serial() : 0;
+    }
 
     // True if no CUevent is held (NULL or already closed by any copy).
     [[nodiscard]] bool isClosed() const noexcept
@@ -374,6 +410,14 @@ private:
 // ---------------------------------------------------------------------------
 // Stream-level helpers.
 // ---------------------------------------------------------------------------
+
+// The driver's unique id of a stream (cuStreamGetId): equal ids name the same stream, even after
+// a destroyed stream's handle is reused.
+uint64_t cudaStreamId(CudaStream stream);
+
+// Makes ``stream`` wait for ``events``, except those it recorded itself, which stream order already
+// covers. Closed and duplicate events are dropped.
+void streamWaitReadyEvents(CudaStream stream, std::vector<ReadyEvent> const& events);
 
 // Wait for all events on the given stream, skipping nulls and issuing one wait per distinct
 // event. Mirrors Python's stream_wait_events(), which converts to set() before iterating.

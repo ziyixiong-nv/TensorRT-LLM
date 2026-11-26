@@ -81,6 +81,12 @@ struct DispatchKernelPointers
 
     // Host-selected wait budget in clock64() cycles.
     int64_t timeout_cycles{kDefaultTimeoutCycles};
+
+    // Optional local bytes to zero (16-byte aligned, a multiple of 16), split across the dispatching blocks; with
+    // zero_state, only when its decision word (set by the prepare kernel) is nonzero.
+    uint8_t* zero_ptr{nullptr};
+    int64_t zero_bytes{0};
+    int64_t const* zero_state{nullptr};
 };
 
 // Gather one contribution slice per expert rank.
@@ -149,6 +155,17 @@ struct MoeA2ADispatchParams
     int eplb_stats_num_experts;          // Number of experts for EPLB stats
     int const* eplb_local_stats;         // [eplb_stats_num_experts]
     int* eplb_gathered_stats[kMaxRanks]; // [ep_size, eplb_stats_num_experts] per rank
+
+    // Optional: local bytes the dispatch zeroes on the side (e.g. the combine payload the experts will scatter-add
+    // into); 16-byte aligned, a multiple of 16.
+    void* zero_ptr{nullptr};
+    int64_t zero_bytes{0};
+    // Optional int64 [4] device state over the workspace's two combine regions: [0] the region index the last
+    // dispatch's step used (-1: none), [1] this dispatch's decision to zero zero_ptr, [2 + i] region i's zeroed-bytes
+    // tag. The prepare kernel records zero_index in [0] and zeroes zero_ptr (region zero_index) only if the previous
+    // dispatch's step used the other region, whose peer reads then ended before this rank's previous dispatch did.
+    int64_t* zero_state{nullptr};
+    int zero_index{0};
 
     // Whether to instantiate a kernel with active-rank checks.
     // This is a launch-lifetime mode, independent of future execution-abort handling.

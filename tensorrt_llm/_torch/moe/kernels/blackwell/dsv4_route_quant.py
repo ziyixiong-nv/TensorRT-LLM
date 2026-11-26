@@ -41,6 +41,9 @@ CTAS_PER_SM = 8
 ROUTING_TABLES_MAX_TOKENS = 8
 ROUTING_TABLES_MAX_EXPERTS = 1024
 
+# Above that a CTA per token routes and the last routing CTA to finish writes the tables.
+LATE_TABLES_MAX_TOKENS = 64
+
 # TRTLLM-Gen FP4 tiles usable at these sizes: its smallest and the next two (computeSelectedTileN).
 ROUTING_TABLE_TILES = (8, 16, 32)
 
@@ -68,6 +71,44 @@ def _inline_asm(result_type, operands, code: str, constraints: str, loc, ip):
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+def _ordered_asm(result_type, operands, code: str, constraints: str, loc, ip):
+    """Inline PTX kept in program order (memory ordering across CTAs and barriers)."""
+    return llvm.inline_asm(
+        result_type,
+        [operand.ir_value(loc=loc, ip=ip) for operand in operands],
+        code,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_gpu(*, loc=None, ip=None) -> None:
+    _ordered_asm(None, [], "fence.acq_rel.gpu;", "", loc, ip)
+
+
+@dsl_user_op
+def _arrive_gpu(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """Relaxed GPU-scope atomic increment of the int32 at ``addr``; returns the old value."""
+    return Int32(
+        _ordered_asm(
+            T.i32(), [Int64(addr)], "atom.relaxed.gpu.global.add.s32 $0, [$1], 1;", "=r,l", loc, ip
+        )
+    )
+
+
+@dsl_user_op
+def _load_gpu(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """GPU-scope load of an int32 another CTA stored (not from this SM's L1)."""
+    return Int32(
+        _ordered_asm(T.i32(), [Int64(addr)], "ld.relaxed.gpu.global.s32 $0, [$1];", "=r,l", loc, ip)
     )
 
 
@@ -191,7 +232,8 @@ def _to_e2m1x8(v0, v1, v2, v3, v4, v5, v6, v7, *, loc=None, ip=None) -> Uint32:
 
 class DSv4RouteNvfp4QuantKernel:
     """Route each token as ``gate_forward`` and NVFP4-quantize it as ``fp4_quantize``, bitwise;
-    with ``routing_tiles`` one CTA routes every token and also writes TRTLLM-Gen's routing tables.
+    with ``routing_tiles`` one CTA routes every token and also writes TRTLLM-Gen's routing tables; with
+    ``late_tables`` a CTA per token routes and the last one to finish writes them (``done`` counts).
     ``staged`` writes into a launch bucket: ids also in the bucket's index type, and extra CTAs give
     the rows past the tokens expert -1 and weight 0. ``remap`` writes the bucket ids through an
     expert -> slot table, with ``replicas`` a table of copies (``replica_slot_table``). ``count``
@@ -227,10 +269,12 @@ class DSv4RouteNvfp4QuantKernel:
         cta_scoring: bool = True,
         splits: int = 1,
         dynamic_ep: tuple[int, int] = (0, 0),
+        late_tables: bool = False,
     ):
         warp = cute.arch.WARP_SIZE
         num_local = num_experts if num_local is None else num_local
-        self.num_threads = num_experts if routing_tiles else 128
+        one_cta_tables = bool(routing_tiles) and not late_tables
+        self.num_threads = num_experts if one_cta_tables else 128
         if (
             num_experts % warp != 0
             or not 0 < top_k <= warp
@@ -238,8 +282,9 @@ class DSv4RouteNvfp4QuantKernel:
             or not 0 < num_local <= num_experts
             or (routing_tiles and num_experts > ROUTING_TABLES_MAX_EXPERTS)
             # A warp per token picks it.
-            or (routing_tiles and num_experts < warp * ROUTING_TABLES_MAX_TOKENS)
+            or (one_cta_tables and num_experts < warp * ROUTING_TABLES_MAX_TOKENS)
             or (routing_tiles and (staged or count))
+            or (late_tables and (not routing_tiles or not cta_scoring or dynamic_ep[1] > 1))
             or (remap and not staged)
             or (count_mask and not count)
             or (replicas and not remap)
@@ -263,7 +308,11 @@ class DSv4RouteNvfp4QuantKernel:
         self.routed_scaling_factor = routed_scaling_factor
         self.routing_tiles = routing_tiles
         # Plain bools for the DSL's compile-time branches (it rejects a tuple operand).
-        self.has_tables = bool(routing_tiles)
+        self.has_tables = one_cta_tables
+        self.late_tables = late_tables
+        # Picks and experts a thread of the last routing CTA holds while it writes the tables.
+        self.late_picks = -(-LATE_TABLES_MAX_TOKENS * top_k // self.num_threads)
+        self.late_experts = -(-num_local // self.num_threads)
         # Every warp of a token's CTA scores its experts (always with tables), else warp 0 alone.
         self.cta_scoring = self.has_tables or cta_scoring
         # Without the quantization CTAs, the routing CTA is the whole grid.
@@ -306,6 +355,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_row_offset: Int32,
         x_fp8: Optional[cute.Tensor],
         x_sf8: Optional[cute.Tensor],
+        done: Optional[cute.Tensor],
         stream: cuda.CUstream,
     ):
         rows = self.num_rows(logits)
@@ -333,6 +383,7 @@ class DSv4RouteNvfp4QuantKernel:
             count_row_offset,
             x_fp8,
             x_sf8,
+            done,
         ).launch(
             grid=[rows, 1 + self.quant_ctas, 1],
             block=[self.num_threads, 1, 1],
@@ -363,6 +414,7 @@ class DSv4RouteNvfp4QuantKernel:
         count_row_offset: Int32,
         x_fp8: Optional[cute.Tensor],
         x_sf8: Optional[cute.Tensor],
+        done: Optional[cute.Tensor],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         row, part, _ = cute.arch.block_idx()
@@ -396,6 +448,16 @@ class DSv4RouteNvfp4QuantKernel:
             nonzero_s = smem.allocate_tensor(
                 Int32, cute.make_layout(self.num_threads // cute.arch.WARP_SIZE)
             )
+            if cutlass.const_expr(self.late_tables):
+                late_counts_s = smem.allocate_tensor(Int32, cute.make_layout(self.num_local))
+                late_firsts_s = smem.allocate_tensor(Int32, cute.make_layout(self.num_local))
+                late_warps_s = smem.allocate_tensor(
+                    Int32,
+                    cute.make_layout(
+                        (len(self.routing_tiles), self.num_threads // cute.arch.WARP_SIZE)
+                    ),
+                )
+                late_flag_s = smem.allocate_tensor(Int32, cute.make_layout(1))
         if part == 0:
             if cutlass.const_expr(self.has_tables):
                 if row == 0:
@@ -434,6 +496,19 @@ class DSv4RouteNvfp4QuantKernel:
                         count_rows,
                         count_row_offset,
                     )
+                    if cutlass.const_expr(self.late_tables):
+                        self.write_tables_late(
+                            ids,
+                            tables,
+                            local_start,
+                            done,
+                            late_counts_s,
+                            late_firsts_s,
+                            late_warps_s,
+                            late_flag_s,
+                            tidx,
+                            self.num_rows(logits),
+                        )
                 else:
                     if tidx < cute.arch.WARP_SIZE:
                         self.route_warp(
@@ -982,6 +1057,117 @@ class DSv4RouteNvfp4QuantKernel:
             cute.arch.barrier()
 
     @cute.jit
+    def write_tables_late(
+        self,
+        ids: cute.Tensor,
+        tables: cute.Tensor,
+        local_start: Int32,
+        done: cute.Tensor,
+        counts_s: cute.Tensor,
+        firsts_s: cute.Tensor,
+        warps_s: cute.Tensor,
+        flag_s: cute.Tensor,
+        tidx: Int32,
+        num_tokens: Int32,
+    ):
+        """After its token's picks, the last routing CTA to arrive on ``done`` writes ``tables`` from
+        every token's picks, as :meth:`route_with_tables` does, and resets ``done``."""
+        warp_size = cute.arch.WARP_SIZE
+        num_warps = self.num_threads // warp_size
+        warp = tidx // warp_size
+        lane = tidx % warp_size
+        _fence_gpu()
+        cute.arch.barrier()
+        if tidx == 0:
+            last = Int32(0)
+            if _arrive_gpu(done.iterator.toint()) == num_tokens - 1:
+                last = Int32(1)
+                _fence_gpu()
+            flag_s[0] = last
+        cute.arch.barrier()
+        if flag_s[0] != Int32(0):
+            picks = num_tokens * self.top_k
+            for e in cutlass.range(tidx, self.num_local, self.num_threads):
+                counts_s[e] = Int32(0)
+            cute.arch.barrier()
+            # Each thread keeps its picks' local expert and row in the expert's block (atomic
+            # order, as the one-CTA tables), or -1 for another rank's expert.
+            pick_local = []
+            pick_rank = []
+            ids_base = ids.iterator.toint()
+            for j in cutlass.range_constexpr(self.late_picks):
+                pick = tidx + j * self.num_threads
+                local = Int32(-1)
+                rank = Int32(-1)
+                if pick < picks:
+                    local = _load_gpu(ids_base + Int64(pick) * 4) - local_start
+                    if local >= Int32(0):
+                        if local < Int32(self.num_local):
+                            rank = cute.arch.atomic_add(
+                                counts_s.iterator + local, Int32(1), scope="cta"
+                            )
+                pick_local.append(local)
+                pick_rank.append(rank)
+            cute.arch.barrier()
+            # Thread tidx owns late_experts consecutive experts.
+            first_expert = tidx * self.late_experts
+            counts = []
+            for i in cutlass.range_constexpr(self.late_experts):
+                count = Int32(0)
+                if first_expert + i < self.num_local:
+                    count = counts_s[first_expert + i]
+                counts.append(count)
+            for t in cutlass.range_constexpr(len(self.routing_tiles)):
+                tile = self.routing_tiles[t]
+                owned = [(count + tile - 1) // tile for count in counts]
+                mine = owned[0]
+                for i in cutlass.range_constexpr(1, self.late_experts):
+                    mine = mine + owned[i]
+                scanned = mine
+                for offset in (1, 2, 4, 8, 16):
+                    lower = cute.arch.shuffle_sync_up(scanned, offset)
+                    if lane >= offset:
+                        scanned = scanned + lower
+                if lane == warp_size - 1:
+                    warps_s[t, warp] = scanned
+                cute.arch.barrier()
+                first = scanned - mine
+                total = Int32(0)
+                for w in cutlass.range_constexpr(num_warps):
+                    if w < warp:
+                        first = first + warps_s[t, w]
+                    total = total + warps_s[t, w]
+                for i in cutlass.range_constexpr(self.late_experts):
+                    expert = first_expert + i
+                    if expert < self.num_local:
+                        firsts_s[expert] = first
+                        for c in cutlass.range(owned[i]):
+                            cta = first + c
+                            limit = (cta + 1) * tile
+                            end = first * tile + counts[i]
+                            if end < limit:
+                                limit = end
+                            tables[t, 2, cta] = expert
+                            tables[t, 3, cta] = limit
+                    first = first + owned[i]
+                if tidx == 0:
+                    tables[t, 4, 0] = total
+                    tables[t, 4, 1] = total * tile
+                cute.arch.barrier()
+                for j in cutlass.range_constexpr(self.late_picks):
+                    pick = tidx + j * self.num_threads
+                    if pick_rank[j] >= Int32(0):
+                        permuted = firsts_s[pick_local[j]] * tile + pick_rank[j]
+                        tables[t, 0, pick] = permuted
+                        tables[t, 1, permuted] = pick // self.top_k
+                    else:
+                        if pick < picks:
+                            tables[t, 0, pick] = Int32(-1)
+                cute.arch.barrier()
+            if tidx == 0:
+                done[0] = Int32(0)
+
+    @cute.jit
     def clear_tail(
         self,
         num_tokens: Int32,
@@ -1040,9 +1226,15 @@ class DSv4RouteNvfp4QuantKernel:
                 exponent = Int32(254)
             # 2**(127 - exponent): the exact reciprocal of the decode scale.
             encode = _from_bits((Int32(254) - exponent) << 23)
-            scaled8 = [_mul_rn(element, encode) for element in elements]
+            words = cute.make_rmem_tensor((self.group_size // 4,), Uint32)
             for word in cutlass.range_constexpr(self.group_size // 4):
-                x_fp8[row, 4 * group + word] = _to_e4m3x4(*scaled8[4 * word : 4 * word + 4])
+                words[word] = _to_e4m3x4(
+                    *[_mul_rn(element, encode) for element in elements[4 * word : 4 * word + 4]]
+                )
+            # One 16-byte store per group.
+            cute.autovec_copy(
+                words, cute.zipped_divide(x_fp8[row, None], (self.group_size // 4,))[None, group]
+            )
             if group % 2 == 0:
                 block = group // 2
                 x_sf8[
@@ -1078,6 +1270,7 @@ def _compile(
     cta_scoring: bool = True,
     splits: int = 1,
     dynamic_ep: tuple[int, int] = (0, 0),
+    late_tables: bool = False,
 ):
     tokens = cute.sym_int()
     # A launch bucket has its own row count, at least the tokens'.
@@ -1115,7 +1308,7 @@ def _compile(
 
     x_fp8 = x_sf8 = None
     if mxfp8:
-        x_fp8 = rows(Uint32, hidden_size // 4, cute.sym_int())
+        x_fp8 = rows(Uint32, hidden_size // 4, cute.sym_int(), assumed_align=16)
         x_sf8 = cute.runtime.make_fake_compact_tensor(Uint8, (cute.sym_int(),), stride_order=(0,))
     logits = rows(Float32, num_experts)
     if splits > 1:
@@ -1144,6 +1337,7 @@ def _compile(
             cta_scoring=cta_scoring,
             splits=splits,
             dynamic_ep=dynamic_ep,
+            late_tables=late_tables,
         ),
         logits,
         cute.runtime.make_fake_compact_tensor(Float32, (num_experts,), stride_order=(0,)),
@@ -1168,6 +1362,7 @@ def _compile(
         Int32(0),
         x_fp8,
         x_sf8,
+        scalar(late_tables),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )
@@ -1177,7 +1372,7 @@ def can_build_routing_tables(num_tokens: int, num_experts: int, total_experts: i
     """Whether ``dsv4_route_nvfp4_quant`` can also write routing tables for this shape, with
     ``num_experts`` the experts the tables cover out of ``total_experts``."""
     return (
-        0 < num_tokens <= ROUTING_TABLES_MAX_TOKENS
+        0 < num_tokens <= LATE_TABLES_MAX_TOKENS
         and num_experts <= total_experts
         # A thread per expert, and a warp per token.
         and cute.arch.WARP_SIZE * ROUTING_TABLES_MAX_TOKENS
@@ -1221,6 +1416,24 @@ def _local_range(local_experts: Optional[tuple[int, int]], num_experts: int) -> 
     if not (0 <= first and 0 < count and first + count <= num_experts):
         raise ValueError(f"local experts [{first}, {first + count}) not in [0, {num_experts})")
     return first, count
+
+
+_LATE_DONE: dict = {}
+
+
+def _late_done(selection_bias: torch.Tensor) -> torch.Tensor:
+    """The arrival counter of a layer's late-table launches (each launch leaves it at zero)."""
+    key = (selection_bias.device, selection_bias.data_ptr())
+    done = _LATE_DONE.get(key)
+    if done is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Route with late routing tables once before CUDA graph capture")
+        done = _LATE_DONE[key] = torch.zeros(1, dtype=torch.int32, device=selection_bias.device)
+    return done
+
+
+def _late(num_tokens: int, with_routing_tables: bool) -> bool:
+    return with_routing_tables and num_tokens > ROUTING_TABLES_MAX_TOKENS
 
 
 def _routing_tables(
@@ -1282,13 +1495,15 @@ def dsv4_route_nvfp4_quant(
     ``mxfp8`` = (E4M3 rows [>= tokens, hidden], UE8M0 scales in 128x4 atoms) also gets each token as
     MXFP8, exactly as ``mxfp8_quantize_megamoe`` writes it.
 
-    ``router_logits`` may be ``RouterLogitPartials``: the launch routes on their sum, s = 0 .. S-1.
+    ``router_logits`` may be ``RouterLogitPartials``: the launch routes on their sum, s = 0 .. S-1,
+    as a programmatic dependent of their launch when that releases it early.
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
-    logits, splits = router_logits, 1
+    logits, splits, pdl = router_logits, 1, False
     if isinstance(router_logits, RouterLogitPartials):
         logits, splits = router_logits.parts, router_logits.parts.shape[0]
+        pdl = router_logits.programmatic
         if logits.stride(1) != logits.shape[2]:
             raise ValueError("router logit partials need each row contiguous over the experts")
     num_tokens, num_experts = logits.shape[-2:]
@@ -1337,6 +1552,12 @@ def dsv4_route_nvfp4_quant(
         x_fp8 = x_fp8.view(torch.int32)
     local_start, num_local = _local_range(local_experts, num_experts)
     _check_dynamic_ep(dynamic_ep, local_experts, with_routing_tables)
+    late = _late(num_tokens, with_routing_tables)
+    if late and dynamic_ep is not None:
+        raise ValueError(
+            "dynamic expert parallelism takes routing tables up to "
+            f"{ROUTING_TABLES_MAX_TOKENS} tokens"
+        )
     tables = (
         _routing_tables(num_tokens, num_local, top_k, device, num_experts, routing_tiles)
         if with_routing_tables
@@ -1383,9 +1604,11 @@ def dsv4_route_nvfp4_quant(
             mxfp8 is not None,
             replicas,
             num_local=num_local,
-            cta_scoring=_cta_scoring(num_tokens, num_experts),
+            pdl=pdl,
+            cta_scoring=late or _cta_scoring(num_tokens, num_experts),
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
+            late_tables=late,
         )(
             logits,
             selection_bias,
@@ -1406,6 +1629,7 @@ def dsv4_route_nvfp4_quant(
             int(count_row_offset),
             x_fp8,
             x_sf8,
+            _late_done(selection_bias) if late else None,
         )
     if staged is not None:
         rows = slice(0, num_tokens)
@@ -1438,6 +1662,12 @@ def dsv4_route(
     weights = torch.empty((num_tokens, top_k), dtype=weights_dtype, device=device)
     local_start, num_local = _local_range(local_experts, num_experts)
     _check_dynamic_ep(dynamic_ep, local_experts, with_routing_tables)
+    late = _late(num_tokens, with_routing_tables)
+    if late and dynamic_ep is not None:
+        raise ValueError(
+            "dynamic expert parallelism takes routing tables up to "
+            f"{ROUTING_TABLES_MAX_TOKENS} tokens"
+        )
     tables = (
         _routing_tables(num_tokens, num_local, top_k, device, num_experts, routing_tiles)
         if with_routing_tables
@@ -1474,8 +1704,9 @@ def dsv4_route(
             quant=False,
             num_local=num_local,
             pdl=TRTLLM_ENABLE_PDL,
-            cta_scoring=_cta_scoring(num_tokens, num_experts),
+            cta_scoring=late or _cta_scoring(num_tokens, num_experts),
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
+            late_tables=late,
         )(
             router_logits,
             selection_bias,
@@ -1496,5 +1727,6 @@ def dsv4_route(
             0,
             None,
             None,
+            _late_done(selection_bias) if late else None,
         )
     return ids, weights, tables

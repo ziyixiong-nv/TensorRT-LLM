@@ -13,10 +13,15 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from tensorrt_llm._torch.modules.mhc.mhc_pulled_post import (
+    is_pulled_moe_output,
+    mhc_pulled_post_mapping,
+    pulled_post_enabled,
+)
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream, private_stream
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_container
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 
 
 @triton.jit
@@ -60,7 +65,9 @@ class HCState:
     residual: torch.Tensor
     post_mix: Optional[torch.Tensor] = None
     comb_mix: Optional[torch.Tensor] = None
-    # Under attention DP it may be a ``MegaMoeUnreduced``, which a split boundary sums itself.
+    # Under attention DP it may be a ``MegaMoeUnreduced`` or ``MegaMoePolledRows``, which a split
+    # boundary sums itself, or an EP2 pull combine's ``PulledMoeOutput``, which ``fused_hc_lagged``
+    # (or ``post_mapping`` via ``post_mapping_x``) may sum in its launch.
     x_prev: Optional[torch.Tensor] = None
     # V4.1 only: the *previous* sublayer's `pre` coefficients, which this
     # sublayer collapses with (`pre_mapping_lagged`). V4 leaves it None, so
@@ -94,6 +101,17 @@ class HCState:
             self.x_prev = self.x_prev.finalize()
         return self.x_prev
 
+    def post_mapping_x(self):
+        """``x_prev`` for ``post_mapping``: an EP2 pull combine's partials as they are when the pulled post
+        mapping is on (``TLLM_MHC_PULLED_POST``; it sums them in its launch), else ``reduced_x_prev()``."""
+        if (
+            self.x_prev_allreduce is None
+            and pulled_post_enabled()
+            and is_pulled_moe_output(self.x_prev)
+        ):
+            return self.x_prev
+        return self.reduced_x_prev()
+
     @classmethod
     def resolved(cls, residual: torch.Tensor, pre_mix: Optional[torch.Tensor] = None) -> "HCState":
         return cls(residual=residual, pre_mix=pre_mix)
@@ -121,12 +139,13 @@ class HCState:
 
 
 try:
-    from tensorrt_llm._torch.modules.mhc.mhc_cuda import mhc_fused_hc as mhc_fused_hc_cuda
     from tensorrt_llm._torch.modules.mhc.mhc_cuda import (
+        mega_mhc_pulls_x,
         mhc_gemm_rms_fma_cuda,
         mhc_hc_head_cuda,
         mhc_post_mapping_cuda,
     )
+    from tensorrt_llm._torch.modules.mhc.mhc_cuda import mhc_fused_hc as mhc_fused_hc_cuda
     from tensorrt_llm._torch.modules.mhc.mhc_cuda import (
         mhc_pre_mapping_fused as mhc_pre_mapping_fused_cuda,
     )
@@ -134,6 +153,10 @@ try:
     _cuda_available = True
 except Exception as _e:
     _cuda_available = False
+
+    def mega_mhc_pulls_x() -> bool:
+        return False
+
     mhc_hc_head_cuda = None
     mhc_post_mapping_cuda = None
     mhc_pre_mapping_fused_cuda = None
@@ -173,6 +196,9 @@ def _tc_min_rows() -> int:
 
 # Rows up to which the coefficients of a TP-replicated split boundary take one CUDA-core launch.
 FMA_COEFF_MAX_ROWS = 8
+# The row-per-CTA mixer GEMM's shared-memory carveout (percent): the direct decode's and the
+# query projections', whose CTAs share the SMs with it.
+_ROW_GEMM_CARVEOUT = 58
 
 
 # Side streams with deferred Sinkhorn kernels that no consumer of comb has joined yet.
@@ -269,8 +295,8 @@ class mHC(nn.Module):
         # with a prepared copy of `fn` that the post-load hooks build and refresh.
         self.single_pass_boundary = single_pass_boundary
         self._boundary_weight: Optional[torch.Tensor] = None
-        # Arrival counters of the CuTe DSL coefficient kernels (split boundaries from 17 rows,
-        # SM100/SM103).
+        # Arrival counters of the CuTe DSL coefficient kernels (split boundaries from 17 rows on
+        # SM100/SM103, from 65 rows on SM107).
         self._coeff_counters: Optional[torch.Tensor] = None
         # The weight and arrival counters of the tcgen05 coefficient kernel (split boundaries from
         # ``_tc_min_rows()`` rows), built on first use by ``coefficient_kernel_ready``.
@@ -292,7 +318,7 @@ class mHC(nn.Module):
         if not kernel or self.mult != kernel.MULT:
             return
         prepared = kernel.prepare_boundary_weight(self.fn)
-        if self._coeff_counters is None and is_blackwell_datacenter():
+        if self._coeff_counters is None and (is_blackwell_datacenter() or get_sm_version() == 107):
             self._coeff_counters = kernel.coefficient_counters(self.fn.device)
         if self._boundary_weight is None:
             self._boundary_weight = prepared
@@ -310,7 +336,11 @@ class mHC(nn.Module):
         """Build the tcgen05 coefficient kernel's weight and counters; False where it cannot run."""
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
-        if self._coeff_counters is None or not tc.MhcCoefficientTcKernel.supports(self.hidden_size):
+        if (
+            self._coeff_counters is None
+            or not is_blackwell_datacenter()
+            or not tc.MhcCoefficientTcKernel.supports(self.hidden_size)
+        ):
             return False
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         self._tc_weight = kernel.prepare_coefficient_weight(self.fn)
@@ -360,6 +390,8 @@ class mHC(nn.Module):
             )
         ):
             return None
+        if x_prev is not None and not isinstance(x_prev, torch.Tensor):
+            x_prev = x_prev.finalize()
         inputs = [
             None if t is None else t.contiguous()
             for t in (x_prev, residual, post_mix, comb_mix, pre_mix, norm_weight)
@@ -420,6 +452,7 @@ class mHC(nn.Module):
             self.sinkhorn_eps,
             self.post_mult_value,
             self.sinkhorn_iters,
+            attention_tp=self.replicated,
         )
 
         post_mix = post_mix.view(*outer_shape, self.mult, 1)
@@ -568,7 +601,8 @@ class mHC(nn.Module):
         pre_mix: torch.Tensor,
         norm_weight: Optional[torch.Tensor] = None,
         norm_eps: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mxfp8: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """V4.1 pre-mapping: collapse with an *external* ``pre_mix``, return our own.
 
         Args:
@@ -589,7 +623,10 @@ class mHC(nn.Module):
         autotuner, then bigfuse) instantiated with the lagged pre-mix template variant:
         bigfuse collapses with ``pre_mix`` and writes this sublayer's own ``pre``.
         ``norm_weight`` folds the next RMSNorm into ``layer_input``. Up to 4096 tokens with a
-        ``norm_weight``, :meth:`_single_pass_boundary` runs CuTe DSL kernels instead.
+        ``norm_weight``, :meth:`_single_pass_boundary` runs CuTe DSL kernels instead, and above that
+        on SM107 DeepGEMM's ``mega_mhc`` maps the residual in one launch. ``mxfp8`` appends
+        ``layer_input`` as ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)`` returns it when
+        either of those ran, else None.
         """
         if not _cuda_available:
             raise RuntimeError(
@@ -605,10 +642,38 @@ class mHC(nn.Module):
         num_tokens = residual_flat.shape[0]
         pre_mix = pre_mix.reshape(num_tokens, self.mult)
         single = self._single_pass_boundary(
-            None, residual_flat, None, None, pre_mix, norm_weight, norm_eps
+            None, residual_flat, None, None, pre_mix, norm_weight, norm_eps, mxfp8
         )
+        mega = None
+        if single is None and norm_weight is not None and mhc_fused_hc_cuda is not None:
+            mega = mhc_fused_hc_cuda(
+                None,
+                residual_flat,
+                None,
+                None,
+                self.fn.contiguous(),
+                self.scale,
+                self.base,
+                self.mult,
+                self.hidden_size,
+                self.norm_eps,
+                self.eps,
+                self.sinkhorn_eps,
+                self.post_mult_value,
+                self.sinkhorn_iters,
+                norm_weight=norm_weight,
+                norm_eps=norm_eps,
+                pre_mix_ext=pre_mix,
+                deterministic=self.replicated,
+                mxfp8=mxfp8,
+            )
+        layer_input_mxfp8 = None
         if single is not None:
-            _, post_mix, comb_mix, layer_input, pre_own, _ = single
+            _, post_mix, comb_mix, layer_input, pre_own, layer_input_mxfp8 = single
+        elif mega is not None:
+            _, post_mix, comb_mix, layer_input, pre_own, *quantized = mega
+            if mxfp8:
+                layer_input_mxfp8 = quantized[0]
         else:
             post_mix, comb_mix, layer_input, pre_own = mhc_pre_mapping_fused_cuda(
                 residual_flat.view(num_tokens, self.hc_dim),
@@ -626,19 +691,23 @@ class mHC(nn.Module):
                 norm_weight=norm_weight,
                 norm_eps=norm_eps,
                 pre_mix_ext=pre_mix,
+                attention_tp=self.replicated,
             )
-        return (
+        outputs = (
             pre_own.view(*outer_shape, self.mult, 1),
             post_mix.view(*outer_shape, self.mult, 1),
             comb_mix.view(*outer_shape, self.mult, self.mult),
             layer_input.view(*outer_shape, self.hidden_size),
         )
+        return (*outputs, layer_input_mxfp8) if mxfp8 else outputs
 
     def coefficient_kernel_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` can run the CuTe DSL coefficient kernel of
         ``num_tokens`` rows now."""
         from .mhc_lowm import MMA_SYNC_MAX_TOKENS
 
+        if self._sm107_coefficients_ready(num_tokens):
+            return True
         capturing = torch.cuda.is_current_stream_capturing()
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
@@ -652,6 +721,22 @@ class mHC(nn.Module):
             return False
         kernel = _boundary_kernel(self._coeff_counters.device, self.hidden_size)
         return not capturing or kernel.coefficients_compiled(self.hidden_size, self.sinkhorn_iters)
+
+    def _sm107_coefficients_ready(self, num_tokens: int) -> bool:
+        """Whether :meth:`lagged_coefficients` runs ``num_tokens`` rows on the CuTe DSL coefficient
+        kernels, two launches (SM107 split boundaries above ``LOWM_MAX_TOKENS`` rows)."""
+        from .mhc_lowm import LOWM_MAX_TOKENS, split_max_tokens
+
+        if (
+            not LOWM_MAX_TOKENS < num_tokens <= split_max_tokens()
+            or self._coeff_counters is None
+            or get_sm_version() != 107
+        ):
+            return False
+        kernel = _boundary_kernel(self._coeff_counters.device, self.hidden_size)
+        return not torch.cuda.is_current_stream_capturing() or kernel.coefficients_compiled(
+            self.hidden_size, self.sinkhorn_iters
+        )
 
     def _small_coefficients_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` runs ``num_tokens`` rows as one small-batch launch
@@ -668,6 +753,19 @@ class mHC(nn.Module):
             return False
         return not torch.cuda.is_current_stream_capturing() or kernel.small_coefficients_compiled(
             self.hidden_size, self.sinkhorn_iters
+        )
+
+    def _row_coefficients_ready(self, num_tokens: int) -> bool:
+        """Whether :meth:`lagged_coefficients` runs ``num_tokens`` rows on the row-per-CTA mixer GEMM,
+        then bigfuse (SM107 TP-replicated decode rows)."""
+        from .mhc_row_gemm import supports
+
+        return (
+            self.replicated
+            and 0 < num_tokens <= FMA_COEFF_MAX_ROWS
+            and self.mult == 4
+            and supports(self.hc_dim)
+            and get_sm_version() == 107
         )
 
     def tc_rows(self, num_tokens: int) -> bool:
@@ -706,9 +804,10 @@ class mHC(nn.Module):
         """``(pre, post, comb)`` of this boundary from its BF16 residual ``[M, mult, hidden]``.
 
         The coefficient half of a split boundary (see ``split_hc_lagged``), computed from the BF16
-        residual like the reference ``hc_mixes``. Above ``LOWM_MAX_TOKENS`` rows it is one launch of
-        the CuTe DSL coefficient kernel, which is never launched early (no PDL); from
-        ``_tc_min_rows()`` rows that is the tcgen05 kernel. Smaller batches may take one launch
+        residual like the reference ``hc_mixes``. Above ``LOWM_MAX_TOKENS`` rows it runs on the CuTe
+        DSL coefficient kernels (two launches on SM107), which are never launched early (no PDL);
+        from ``_tc_min_rows()`` rows that is the tcgen05 kernel, except on SM107, where the mma.sync
+        ones run every split up to ``split_max_tokens()`` rows. Smaller batches may take one launch
         (:meth:`_small_coefficients_ready`, :meth:`_fma_coefficients_ready`). Otherwise it runs
         the kernels of :meth:`pre_mapping_lagged` (mixer GEMM + sum of squares, then bigfuse);
         bigfuse's collapse output is discarded, so it collapses an 8-column zero stand-in with a
@@ -737,8 +836,46 @@ class mHC(nn.Module):
                 release_after_wait=release_after_wait,
             )
             return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
+        if self._row_coefficients_ready(m):
+            from .mhc_cuda import mhc_big_fuse_cuda, mhc_gemm_rms_fma_cuda
+            from .mhc_row_gemm import mhc_gemm_rms_row
+
+            flat = residual.reshape(m, self.hc_dim)
+            # Bit for bit the pre-mapping's FMA tactic (tile 1), which it falls back to.
+            acc = mhc_gemm_rms_row(flat, self.fn, smem_carveout=_ROW_GEMM_CARVEOUT)
+            if acc is None:
+                acc = mhc_gemm_rms_fma_cuda(
+                    flat, None, m, self.mix_hc, self.hc_dim, w_t=self.fn, tile_n=1, tile_m=1
+                )
+            # As the pre-mapping's FMA tactic does: bigfuse collapses a zero stand-in with ones.
+            post = torch.empty((m, n), dtype=torch.float32, device=residual.device)
+            comb = torch.empty((m, n * n), dtype=torch.float32, device=residual.device)
+            pre = torch.empty((m, n), dtype=torch.float32, device=residual.device)
+            mhc_big_fuse_cuda(
+                *acc,
+                _coefficient_scratch_residual(m, n, residual.device),
+                self.scale,
+                self.base,
+                post,
+                comb,
+                torch.empty(
+                    (m, _COEFF_STANDIN_COLUMNS), dtype=torch.bfloat16, device=residual.device
+                ),
+                m,
+                self.hc_dim,
+                _COEFF_STANDIN_COLUMNS,
+                self.norm_eps,
+                self.eps,
+                self.sinkhorn_eps,
+                self.post_mult_value,
+                self.sinkhorn_iters,
+                pre_mix_ext=_coefficient_scratch_pre(m, n, residual.device),
+                pre_mix_out=pre,
+            )
+            return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
         # Without the tcgen05 weight (another architecture or hidden size) these rows take the
-        # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
+        # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows (split_max_tokens() on SM107), else the
+        # bigfuse path below.
         if self.tc_rows(m):
             from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
@@ -770,7 +907,9 @@ class mHC(nn.Module):
                 self._coeff_counters,
             )
             return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
-        if LOWM_MAX_TOKENS < m <= MMA_SYNC_MAX_TOKENS and self.coefficient_kernel_ready(m):
+        if self._sm107_coefficients_ready(m) or (
+            LOWM_MAX_TOKENS < m <= MMA_SYNC_MAX_TOKENS and self.coefficient_kernel_ready(m)
+        ):
             kernel = _boundary_kernel(residual.device, self.hidden_size)
             pre, post, comb = kernel.mhc_coefficients(
                 residual.view(m, n, self.hidden_size),
@@ -802,6 +941,7 @@ class mHC(nn.Module):
             self.sinkhorn_iters,
             pre_mix_ext=ones,
             bigfuse_residual=standin,
+            attention_tp=self.replicated,
         )
         return pre_own.view(m, n, 1), post_mix.view(m, n, 1), comb_mix.view(m, n, n)
 
@@ -822,6 +962,7 @@ class mHC(nn.Module):
         residual_after_wait: bool = False,
         coefficients_release_after_wait: bool = False,
         l2_prefetch: tuple = (),
+        fp8_1x128: bool = False,
     ) -> tuple:
         """Lagged boundary as a critical half and a coefficient half (decode-sized M).
 
@@ -848,7 +989,9 @@ class mHC(nn.Module):
         MXFP8 values and swizzled scales, as ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)``.
         With an FP32 ``nvfp4_scale [1]``, ``layer_input`` is an unswizzled ``Fp4QuantizedTensor``
         equal to ``fp4_quantize(layer_input, nvfp4_scale)``, the BF16 values in its
-        ``unquantized_hidden_states``.
+        ``unquantized_hidden_states``. ``fp8_1x128`` (not with ``mxfp8`` or ``allreduce``) also
+        writes ``fp8_quantize_1x128_packed_ue8m0(layer_input, False)``: in that tensor's
+        ``fp8_1x128``, or appended as ``(values, scales)`` for BF16 ``layer_input``.
         """
         from .mhc_lowm import (
             MMA_SYNC_MAX_TOKENS,
@@ -898,11 +1041,16 @@ class mHC(nn.Module):
                 mxfp8=mxfp8,
                 nvfp4_scale=nvfp4_scale,
                 residual_after_wait=residual_after_wait,
+                fp8_1x128=fp8_1x128,
             )
         if nvfp4_scale is not None:
-            (fp4, scales), quantized = quantized[0], ()
+            (fp4, scales), fp8, quantized = quantized[0], tuple(quantized[1:2]), ()
             layer_input = Fp4QuantizedTensor(
-                fp4, scales, is_sf_swizzled=False, unquantized_hidden_states=layer_input
+                fp4,
+                scales,
+                is_sf_swizzled=False,
+                unquantized_hidden_states=layer_input,
+                fp8_1x128=fp8[0] if fp8 else None,
             )
         if early:
             return residual, pre, post, comb, layer_input, done, *quantized
@@ -941,7 +1089,8 @@ class mHC(nn.Module):
         deterministic composition runs instead. Up to 1023 tokens with a ``norm_weight``,
         :meth:`_single_pass_boundary` runs CuTe DSL kernels instead.
 
-        Consumes CUDA BF16 ``x_prev [..., hidden]`` and residual
+        Consumes CUDA BF16 ``x_prev [..., hidden]`` (or a ``PulledMoeOutput`` of
+        ``[tokens, hidden]``, see ``mhc_fused_hc``) and residual
         ``[..., 4, hidden]`` with FP32 previous ``post [..., 4, 1]`` and
         ``comb [..., 4, 4]``. The external FP32 ``pre_mix [..., 4, 1]`` belongs
         to the previous sublayer; this module's own pre is returned separately.
@@ -950,7 +1099,8 @@ class mHC(nn.Module):
         the single-pass boundary or ``mega_mhc`` ran, else None. With an FP32 ``nvfp4_scale [1]``,
         ``layer_input`` comes back as an unswizzled ``Fp4QuantizedTensor`` equal to
         ``fp4_quantize(layer_input, nvfp4_scale)``, the BF16 values in its
-        ``unquantized_hidden_states``, when the CuTe DSL kernels run on this device. With
+        ``unquantized_hidden_states``, when ``mega_mhc`` ran on SM107 (which writes them) or the CuTe
+        DSL kernels run on this device. With
         ``fp8_1x128`` as well, from ``FP8_1X128_MIN_ROWS`` rows the same pass fills its ``fp8_1x128``
         with ``fp8_quantize_1x128_packed_ue8m0(layer_input, False)``.
         """
@@ -965,8 +1115,10 @@ class mHC(nn.Module):
         outer_shape = residual_prev.shape[:-2]
         residual_prev_flat = residual_prev.reshape(-1, n, hidden).contiguous()
         B = residual_prev_flat.shape[0]
+        if isinstance(x_prev, torch.Tensor):
+            x_prev = x_prev.reshape(B, hidden)
         single = self._single_pass_boundary(
-            x_prev.reshape(B, hidden),
+            x_prev,
             residual_prev_flat,
             post_mix_prev.reshape(B, n),
             comb_mix_prev.reshape(B, n * n),
@@ -976,11 +1128,12 @@ class mHC(nn.Module):
             mxfp8,
         )
         layer_input_mxfp8 = None
+        moe_quantized = None
         if single is not None:
             residual_cur, post_cur, comb_cur, layer_input, pre_cur, layer_input_mxfp8 = single
         else:
             residual_cur, post_cur, comb_cur, layer_input, pre_cur, *quantized = mhc_fused_hc_cuda(
-                x_prev.reshape(B, hidden).contiguous(),
+                x_prev.contiguous() if isinstance(x_prev, torch.Tensor) else x_prev,
                 residual_prev_flat,
                 post_mix_prev.reshape(B, n),
                 comb_mix_prev.reshape(B, n, n),
@@ -999,12 +1152,18 @@ class mHC(nn.Module):
                 pre_mix_ext=pre_mix.reshape(B, n),
                 deterministic=self.replicated,
                 mxfp8=mxfp8,
+                nvfp4_scale=nvfp4_scale,
+                fp8_1x128=fp8_1x128 and B >= FP8_1X128_MIN_ROWS,
             )
             if mxfp8:
                 layer_input_mxfp8 = quantized[0]
+            if nvfp4_scale is not None:
+                moe_quantized = quantized[-1]
         nvfp4 = None
         fp8 = None
-        if nvfp4_scale is not None:
+        if moe_quantized is not None:
+            *nvfp4, fp8 = moe_quantized
+        elif nvfp4_scale is not None:
             kernel = _boundary_kernel(residual_prev.device, hidden)
             capturing = torch.cuda.is_current_stream_capturing()
             if (
@@ -1138,15 +1297,22 @@ class mHC(nn.Module):
         residual_flat = residual.view(-1, n, hidden)
         B = residual_flat.shape[0]
 
-        if self._coeff_counters is not None and do_multi_stream():
+        if self._coeff_counters is not None and is_blackwell_datacenter() and do_multi_stream():
             from .mhc_lowm import LOWM_MAX_TOKENS, mhc_post_update, split_max_tokens
 
             # Decode batches that take split boundaries above low M: one CuTe DSL launch, the same
             # bits.
             if LOWM_MAX_TOKENS < B <= split_max_tokens():
+                if not isinstance(x, torch.Tensor):
+                    x = x.finalize()
                 return mhc_post_update(x, residual_flat, post_layer_mix, comb_res_mix).view(
                     *outer_shape, n, hidden
                 )
+        if not isinstance(x, torch.Tensor):
+            # An EP2 pull combine's partials (``HCState.post_mapping_x``), summed in this launch
+            return mhc_pulled_post_mapping(
+                x, residual_flat, post_layer_mix.view(B, n), comb_res_mix.view(B, n, n)
+            ).view(*outer_shape, n, hidden)
         out = mhc_post_mapping_cuda(
             residual_flat,
             x.reshape(B, hidden),

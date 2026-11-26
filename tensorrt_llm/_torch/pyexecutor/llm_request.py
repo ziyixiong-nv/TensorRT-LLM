@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import pickle  # nosec B403
+from collections import Counter
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Optional,
-                    Sequence, Union, cast)
+                    Sequence, Tuple, Union, cast)
 
 import numpy as np
 import torch
@@ -961,6 +963,95 @@ class LlmResponse:
             if hasattr(py_result, '_context_logits'):
                 py_result._context_logits = None
 
+    @staticmethod
+    def pack_list(responses: List[Tuple[int, "LlmResponse"]]) -> bytes:
+        """Pickle ``(request id, response)`` pairs with each response flattened to plain attribute dicts.
+
+        Unpickling then builds no PyResult.Diff and calls no LlmResult.__setstate__. Responses of
+        another shape, or sharing a result object, are pickled as they are.
+        """
+        rows = []
+        owned = set()
+        for req_id, response in responses:
+            flat = _flat_response(response)
+            result = response.result if flat is not None else None
+            nested = set() if result is None else {
+                id(obj)
+                for obj in (result, result.__dict__["_py_result"])
+                if obj is not None
+            }
+            if flat is None or owned & nested:
+                return pickle.dumps(list(responses),
+                                    protocol=pickle.HIGHEST_PROTOCOL)
+            owned |= nested
+            rows.append((req_id, *flat))
+        return pickle.dumps(rows, protocol=pickle.HIGHEST_PROTOCOL)
+
+    @staticmethod
+    def unpack_list(payload: bytes) -> List[Tuple[int, "LlmResponse"]]:
+        """Inverse of :meth:`pack_list`."""
+        responses = []
+        for row in pickle.loads(payload):  # nosec B301
+            if len(row) == 2:
+                responses.append(row)
+                continue
+            req_id, response_state, result_state, py_state = row
+            result = None
+            if result_state is not None:
+                py_result = None
+                if py_state is not None:
+                    py_state.setdefault("diff", PyResult.Diff())
+                    py_result = PyResult.__new__(PyResult)
+                    py_result.__dict__.update(py_state)
+                result_state["_py_result"] = py_result
+                result = LlmResult.__new__(LlmResult)
+                result.__dict__.update(result_state)
+            response_state["result"] = result
+            response = LlmResponse.__new__(LlmResponse)
+            response.__dict__.update(response_state)
+            responses.append((req_id, response))
+        return responses
+
+
+_DEFAULT_DIFF_FIELDS = tuple(
+    (diff_field.name, diff_field.default_factory is not MISSING)
+    for diff_field in fields(PyResult.Diff))
+
+
+def _is_default_diff(diff: PyResult.Diff) -> bool:
+    # Default fields are None, False or an empty list.
+    for name, is_list in _DEFAULT_DIFF_FIELDS:
+        value = getattr(diff, name)
+        if is_list:
+            if type(value) is not list or value:
+                return False
+        elif value is not None and value is not False:
+            return False
+    return True
+
+
+def _flat_response(response: LlmResponse) -> Optional[Tuple[dict, ...]]:
+    """The attribute dicts of a response, its result and its PyResult, or None for another shape."""
+    if type(response) is not LlmResponse:
+        return None
+    response_state = dict(response.__dict__)
+    result = response_state.pop("result", None)
+    if result is None:
+        return response_state, None, None
+    if type(result) is not LlmResult or "_py_result" not in result.__dict__:
+        return None
+    result_state = dict(result.__dict__)
+    py_result = result_state.pop("_py_result")
+    if py_result is None:
+        return response_state, result_state, None
+    if type(py_result) is not PyResult:
+        return None
+    py_state = dict(py_result.__dict__)
+    diff = py_state.get("diff")
+    if type(diff) is PyResult.Diff and _is_default_diff(diff):
+        del py_state["diff"]
+    return response_state, result_state, py_state
+
 
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
@@ -1084,6 +1175,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # PyExecutor._handle_responses and LlmResult.spec_dec_totals.
         self.py_total_draft_tokens = 0
         self.py_total_accepted_draft_tokens = 0
+        # (drafted, accepted) -> verified steps not yet added to the counters
+        # above; see PyExecutor._fold_spec_dec_stats.
+        self.py_spec_dec_steps: Counter = Counter()
         self.is_attention_dp_dummy = False
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
@@ -1167,6 +1261,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_prompt_token_bound: Optional[int] = None
         # Set once decoder-tail batching has held this context's final window for a pass.
         self.py_ctx_decoder_held = False
+        # Passes context pass pairing has run this not-started request after the others.
+        self.py_ctx_pair_moves = 0
 
         # In-forward Mamba snapshot point P the scheduler let this context
         # chunk run past (the GDN cache manager consumes it).
@@ -1326,6 +1422,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_csa2_remote_tail_mode = None
         self.py_csa2_remote_tail_start = None
         self.py_csa2_remote_tail_split = None
+        # Whether the remote tail runs as forced decode verify rows instead of context steps.
+        self.py_csa2_decode_tail = False
         self._cached_tokens = 0
         self._cached_tokens_set = False
 

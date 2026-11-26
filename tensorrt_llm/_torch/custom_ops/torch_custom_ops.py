@@ -2460,6 +2460,100 @@ def _(
                                 dtype=output_dtype)
 
 
+# Rows from which a DeepGemm FP8 gate/up projection runs SwiGLU and the 1x128 quantization of its
+# output in the GEMM epilogue.
+FP8_GATE_UP_SWIGLU_MIN_ROWS = 4096
+_FP8_GATE_UP_SWIGLU_OP = "trtllm::fp8_prequantized_gate_up_swiglu::gemm"
+
+
+def fp8_gate_up_swiglu_available() -> bool:
+    return hasattr(deep_gemm, "fp8_gemm_nt_swiglu")
+
+
+def _fp8_gate_up_swiglu_warmup_buckets(max_m: int):
+    """Rows that compile both kernels of the fused GEMM (even and odd 128-row block counts)."""
+    low = FP8_GATE_UP_SWIGLU_MIN_ROWS
+    return (low, low + 128) if max_m >= low + 128 else (low, )
+
+
+class Fp8PrequantizedGateUpSwigluRunner(TunableRunner):
+    """DeepGemm gate/up GEMM over pre-quantized FP8 rows whose epilogue applies SwiGLU and
+    quantizes the result as ``silu_and_mul_fp8_quantize_1x128_packed_ue8m0`` does."""
+
+    tuning_config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(
+            0, 0, _fp8_gate_up_swiglu_warmup_buckets), ),
+        constraint_specs=(ConstraintSpec(
+            1, 0, lambda input_shapes: input_shapes[0][0]), ),
+        exclude_from_cache=True,
+        parallel_jit_warmup=_DEEP_GEMM_JIT_WARMUP_THREADS,
+        share_jit_builds=True,
+    )
+
+    def __init__(self, swiglu_limit: Optional[float]) -> None:
+        self.swiglu_limit = swiglu_limit
+
+    def unique_id(self):
+        return (self.swiglu_limit, )
+
+    def get_valid_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        profile: OptimizationProfile,
+    ) -> List[int]:
+        return [0]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: int = -1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del tactic
+        activation, activation_scale, weight, weight_scale = inputs
+        rows, intermediate = activation.size(0), weight.size(0) // 2
+        scale_m_aligned = fp4_utils.pad_up(rows, 4)
+        if activation_scale.stride() != (1, scale_m_aligned):
+            # Restore the MN-major packed-scale stride that tuning replaces.
+            normalized_scale = torch.empty_strided(
+                activation_scale.shape, (1, scale_m_aligned),
+                dtype=activation_scale.dtype,
+                device=activation_scale.device)
+            normalized_scale.copy_(activation_scale)
+            activation_scale = normalized_scale
+        output = torch.empty((rows, intermediate),
+                             dtype=torch.float8_e4m3fn,
+                             device=activation.device)
+        # Packed UE8M0 scales, MN-major like the activation scales.
+        output_scale = torch.empty(
+            ((intermediate + 511) // 512, scale_m_aligned),
+            dtype=torch.int32,
+            device=activation.device).t()[:rows]
+        deep_gemm.fp8_gemm_nt_swiglu((activation, activation_scale),
+                                     (weight, weight_scale),
+                                     output,
+                                     output_scale,
+                                     swiglu_limit=self.swiglu_limit,
+                                     disable_ue8m0_cast=True)
+        return output, output_scale
+
+
+def fp8_prequantized_gate_up_swiglu(
+    activation: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    swiglu_limit: Optional[float],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """FP8 SwiGLU of ``activation @ weight.T`` for a ``[gate; up]`` weight, with packed 1x128
+    UE8M0 scales: the bytes of the gate/up GEMM followed by
+    ``silu_and_mul_fp8_quantize_1x128_packed_ue8m0``."""
+    runner = Fp8PrequantizedGateUpSwigluRunner(swiglu_limit)
+    inputs = [activation, activation_scale, weight, weight_scale]
+    _, tactic = AutoTuner.get().choose_one(_FP8_GATE_UP_SWIGLU_OP, [runner],
+                                           runner.tuning_config, inputs)
+    return runner(inputs, tactic=tactic)
+
+
 @torch.library.custom_op("trtllm::fp8_swap_ab_gemm", mutates_args=())
 def fp8_swap_ab_gemm(
     input: torch.Tensor,
@@ -2591,7 +2685,8 @@ class RouterGemmRunner(TunableRunner):
     """FP32 router logits of BF16 activations and BF16 weights.
 
     Tactic -1 is ``dsv3_router_gemm_op`` (its per-shape kernel, else cuBLAS); tactic 0 runs the
-    small-M warp-MMA kernel.
+    small-M warp-MMA kernel, the only tactic SM107 offers where it applies: in the decode graph
+    cuBLAS's split-K GEMM and reduce delay the routing behind them, which isolated timing misses.
     """
 
     tuning_config = TuningConfig(
@@ -2611,9 +2706,15 @@ class RouterGemmRunner(TunableRunner):
                 and weight.data_ptr() % 16 == 0
                 and lowm_fp8_mma_fits(input.shape[0], n, k))
 
+    def unique_id(self):
+        # The SM107 small-M-only policy is part of the tactic space.
+        return (True, ) if get_sm_version() == 107 else ()
+
     def get_valid_tactics(self, inputs: List[torch.Tensor],
                           profile: OptimizationProfile, **kwargs) -> List[int]:
-        return [-1, 0] if self.small_m_applies(inputs) else [-1]
+        if not self.small_m_applies(inputs):
+            return [-1]
+        return [0] if get_sm_version() == 107 else [-1, 0]
 
     def forward(self,
                 inputs: List[torch.Tensor],

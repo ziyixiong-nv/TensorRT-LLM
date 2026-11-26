@@ -346,7 +346,6 @@ class LowMFp8MmaGemmKernel:
             or split_n
             or group_n
             or bf16_weights
-            or a_rms_norm
             or rope_head_dim not in (0, PACK_HEAD)
         ):
             raise ValueError("index_pack needs four tiles of an ungrouped FP8 GEMM")

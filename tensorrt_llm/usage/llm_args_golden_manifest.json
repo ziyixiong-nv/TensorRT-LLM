@@ -1764,6 +1764,11 @@
       "path": "scheduler_config.max_gen_init_admissions_per_pass"
     },
     {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.max_num_inflight_kv_loads"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "scheduler_config.use_python_scheduler"

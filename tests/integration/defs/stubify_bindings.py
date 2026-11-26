@@ -96,6 +96,7 @@ _STUB_ROOTS = (
     "tensorrt_llm.deep_gemm_cpp_tllm",
     "tensorrt_llm.flash_mla",
     "tensorrt_llm.flash_mla_cpp_tllm",
+    "tensorrt_llm.flash_mla_v41_cpp_tllm",
     "tensorrt_llm.pg_utils_bindings",
     "tensorrt_llm.tensorrt_llm_transfer_agent_binding",
 )

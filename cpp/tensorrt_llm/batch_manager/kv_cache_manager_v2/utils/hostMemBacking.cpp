@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/utils/hostMemBacking.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/hostMem.h"
 #include "kv_cache_manager_v2/utils/math.h"
 
@@ -355,7 +356,7 @@ void HostMemBacking::commitUpTo(size_t end, bool populated)
 
 void HostMemBacking::open(size_t offset, size_t size)
 {
-    TLLM_CHECK_DEBUG(mAddr != 0 && offset + size <= mSize);
+    KVCM2_CHECK_DEBUG(mAddr != 0 && offset + size <= mSize);
     auto const [openAddr, openSize] = pagesCovering(mAddr + offset, size);
     if (::mprotect(reinterpret_cast<void*>(openAddr), openSize, PROT_READ | PROT_WRITE) != 0)
     {
@@ -365,7 +366,7 @@ void HostMemBacking::open(size_t offset, size_t size)
 
 void HostMemBacking::populate(size_t offset, size_t size) const
 {
-    TLLM_CHECK_DEBUG(mAddr != 0 && offset + size <= mSize);
+    KVCM2_CHECK_DEBUG(mAddr != 0 && offset + size <= mSize);
     // Allocating and zeroing through the kernel's fault path is the point of
     // this backing: it scales across processes, where the driver serializes the
     // same work on a per-process lock.
@@ -418,7 +419,7 @@ void HostMemBacking::recordRegistrationStart(size_t start)
 
 size_t HostMemBacking::innermostRegistrationStart() const noexcept
 {
-    TLLM_CHECK_DEBUG(mRegisteredEnd > 0);
+    KVCM2_CHECK_DEBUG(mRegisteredEnd > 0);
     // A registration never reaches past the chunk boundary above where it began,
     // so the boundary below its last byte is where it began -- unless it began
     // off a boundary, which is the case the stack exists to record.
@@ -520,7 +521,7 @@ void HostMemBacking::discardUncommitted(size_t offset, size_t size) noexcept
     }
     // Never registered -- registration happens in the commit -- so unlike
     // decommitFrom() this only has pages to drop.
-    TLLM_CHECK_DEBUG(offset >= mCommitted);
+    KVCM2_CHECK_DEBUG(offset >= mCommitted);
     auto const [dropAddr, dropSize] = pagesWithin(mAddr + offset, size);
     if (dropSize == 0)
     {

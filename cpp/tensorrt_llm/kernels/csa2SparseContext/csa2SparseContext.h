@@ -71,17 +71,25 @@ struct Csa2SparseContextParams
     int64_t outTokenStride{0};       //!< In elements; a multiple of 8.
     int64_t outHeadStride{0};        //!< In elements; a multiple of 8.
 
-    //! Instead of out, when set: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
-    //! and 128-channel block an FP32 scale max(amax, 1e-12) / 448 and E4M3 values; the last 64 channels of a head are
-    //! rotated back in GPT-J pairs at the token's position first. Head h is head h % headsPerGroup of group
-    //! h / headsPerGroup.
+    //! Instead of out, when set: the o_a projection's input as inverseRopeFp8Quant makes it of out, quantized from the
+    //! FP32 output instead of its BF16 rounding. Per head and 128-channel block an FP32 scale max(amax, 1e-12) / 448
+    //! and E4M3 values; the last 64 channels of a head are rotated back in GPT-J pairs at the token's position first.
+    //! Head h is head h % headsPerGroup of group h / headsPerGroup.
     void* fp8Out{nullptr};     //!< E4M3 [groups, numTokens, headsPerGroup * 512], unit channel stride, 32-B aligned.
     int64_t fp8GroupStride{0}; //!< In bytes; a multiple of 32.
     int64_t fp8TokenStride{0}; //!< In bytes; a multiple of 32.
-    float* fp8Scale{nullptr};  //!< FP32 [groups, headsPerGroup * 4, fp8ScaleRows], unit token stride.
-    int64_t fp8ScaleGroupStride{0};   //!< In elements.
-    int64_t fp8ScaleBlockStride{0};   //!< In elements.
-    int fp8ScaleRows{0};              //!< numTokens rounded up to 4; the rows past numTokens are zeroed.
+    //! FP32 [groups, headsPerGroup * 4, fp8ScaleRows] with unit token stride, or unit block stride (token-major
+    //! storage, written a token at a time).
+    float* fp8Scale{nullptr};
+    int64_t fp8ScaleGroupStride{0}; //!< In elements.
+    int64_t fp8ScaleBlockStride{0}; //!< In elements.
+    int64_t fp8ScaleTokenStride{1}; //!< In elements.
+    int fp8ScaleRows{0}; //!< numTokens rounded up to 4 (128 for mxScale); the rows past numTokens are zeroed.
+    //! Instead of fp8Scale, when set: the input of the grouped MXFP8 o_a projection, i.e. what
+    //! projection.inverse_rope_mxfp8 makes of out (rotated from out's BF16 values, rounded to BF16 again): E4M3 in
+    //! fp8Out's layout and a UE8M0 scale per 32 channels, uint8 [groups][fp8ScaleRows][headsPerGroup * 16] in the
+    //! CUTLASS 128x4 layout per group, 4-B aligned.
+    uint8_t* mxScale{nullptr};
     int headsPerGroup{0};
     void const* positions{nullptr};   //!< int32 or int64 [numTokens] RoPE positions.
     bool positions64{false};

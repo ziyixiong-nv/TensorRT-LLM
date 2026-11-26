@@ -7,6 +7,15 @@ from copy import copy, deepcopy
 
 from .llm_request import LlmRequest, LlmResponse
 
+# The executor's deferred spec-decode counter fold (PyExecutor._fold_spec_dec_stats), run before a response reads them.
+_spec_dec_stats_fold = None
+
+
+def set_spec_dec_stats_fold(fold) -> None:
+    """Register the callable that folds a request's deferred spec-decode counters."""
+    global _spec_dec_stats_fold
+    _spec_dec_stats_fold = fold
+
 
 def publish_execution_metadata(request: LlmRequest) -> None:
     """Publish sampler progress at a caller-selected native consumption boundary.
@@ -42,6 +51,8 @@ def prepare_response(
     result.ctx_computed_tokens = getattr(request, "py_ctx_computed_tokens", 0)
     result.ctx_first_begin = getattr(request, "py_ctx_first_begin", -1)
     result.ctx_num_chunks = getattr(request, "py_ctx_num_chunks", 0)
+    if _spec_dec_stats_fold is not None:
+        _spec_dec_stats_fold(request)
     result.per_pos_drafted = copy(request.py_per_pos_drafted)
     result.per_pos_accepted = copy(request.py_per_pos_accepted)
     if request.py_total_draft_tokens > 0:

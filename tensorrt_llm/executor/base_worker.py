@@ -177,11 +177,12 @@ class BaseWorker(GenerationExecutor):
         if device_count == 0:
             raise no_visible_gpu_error()
         device_id = self.global_rank % device_count
+        # Before the CUDA context exists, so its host allocations land on the GPU's NUMA node.
+        configure_cpu_affinity(device_id)
         # Fail before loading the model: missing optimized kernels for this GPU otherwise
         # surface much later as unrelated errors such as running out of memory.
         check_cuda_architecture_supported(device_id)
         torch.cuda.set_device(device_id)
-        configure_cpu_affinity(device_id)
 
     def setup_engine(self):
         """

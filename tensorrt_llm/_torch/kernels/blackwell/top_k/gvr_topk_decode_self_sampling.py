@@ -491,6 +491,51 @@ def atomic_add_cta(ptr, val):
     return cutlass.Int32(cute.arch.atomic_add(ptr, val, sem="relaxed", scope="cta"))
 
 
+@dsl_user_op
+def _active_lanes(*, loc=None, ip=None):
+    """__activemask(): the lanes that run this instruction together."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [],
+            "activemask.b32 $0;",
+            "=r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _match_any(value, mask, *, loc=None, ip=None):
+    """__match_any_sync(mask, value): the lanes of ``mask`` that hold ``value``."""
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [value.ir_value(loc=loc, ip=ip), mask.ir_value(loc=loc, ip=ip)],
+            "match.any.sync.b32 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def hist_add_one(hist, bin_idx, lane):
+    """atomicAdd(hist + bin_idx, 1) from the lanes running together, one atomic per distinct
+    bin: the candidates of a tied K-th value share a bin and would serialize on one word."""
+    peers = _match_any(cutlass.Int32(bin_idx), _active_lanes())
+    if lane == ffs_m1(peers):
+        atomic_add_cta(hist.iterator + cutlass.Int32(bin_idx), cutlass.Int32(popc(peers)))
+
+
 def atomic_min_cta(ptr, val):
     """shared atomicMin (s_kmin seeds). Unsigned iff val is Uint32."""
     return cute.arch.atomic_min(ptr, val, sem="relaxed", scope="cta")
@@ -3423,6 +3468,110 @@ class GvrMainKernel:
             << cutlass.Int32(3)
         ) + (bp & cutlass.Int32(7))
         return r
+
+    @cute.jit
+    def _bin_run(self, uq, rlo, rhi, sh2u, cur, cnt, s_hist):
+        """Count key ``uq`` in [rlo, rhi] into the thread's run (bin ``cur``, ``cnt`` keys); a new
+        bin flushes the run with one shared-memory add, so a tied class costs one per thread."""
+        if uq >= cutlass.Uint32(rlo):
+            if uq <= cutlass.Uint32(rhi):
+                du = (uq - cutlass.Uint32(rlo)) >> sh2u
+                if du > cutlass.Uint32(self.nbs - 1):
+                    du = cutlass.Uint32(self.nbs - 1)
+                b = cutlass.Int32(du)
+                if b == cur:
+                    cnt = cnt + cutlass.Int32(1)
+                else:
+                    if cnt > cutlass.Int32(0):
+                        C.atomic_add_cta(s_hist.iterator + cur, cnt)
+                    cur = b
+                    cnt = cutlass.Int32(1)
+        return cur, cnt
+
+    @cute.jit
+    def _degen_row_hist_f32(self, x_addr, n, rlo, rhi, sh2u, s_hist, tidx, lane):
+        """Level histogram of a whole FP32 row's keys in [rlo, rhi], eight float4 loads in flight
+        per thread: a scalar pass over a long row waits on every load."""
+        BLK = self.blk
+        nv = (n + cutlass.Int32(3)) >> cutlass.Int32(2)
+        cur = cutlass.Int32(-1)
+        cnt = cutlass.Int32(0)
+        v = tidx
+        while v < nv:
+            vals = []
+            for u in cutlass.range_constexpr(8):
+                vu = v + cutlass.Int32(u * BLK)
+                vc = vu
+                if vc >= nv:
+                    vc = nv - cutlass.Int32(1)
+                vals.append((vu, C._ld_g_nc_v4_f32(x_addr + cutlass.Int64(vc) * cutlass.Int64(16))))
+            for u in cutlass.range_constexpr(8):
+                vu, quad = vals[u]
+                for e in cutlass.range_constexpr(4):
+                    if vu * cutlass.Int32(4) + cutlass.Int32(e) < n:
+                        cur, cnt = self._bin_run(C.fkey(quad[e]), rlo, rhi, sh2u, cur, cnt, s_hist)
+            v = v + cutlass.Int32(8 * BLK)
+        if cnt > cutlass.Int32(0):
+            C.atomic_add_cta(s_hist.iterator + cur, cnt)
+
+    @cute.jit
+    def _degen_staged_hist_f32(self, x_addr, listN, s_cbuf, rlo, rhi, sh2u, s_hist, tidx):
+        """Level histogram of the staged candidates' FP32 keys in [rlo, rhi], four index gathers
+        in flight per thread."""
+        BLK = self.blk
+        cur = cutlass.Int32(-1)
+        cnt = cutlass.Int32(0)
+        i = tidx
+        while i < listN:
+            vals = []
+            for u in cutlass.range_constexpr(4):
+                iu = i + cutlass.Int32(u * BLK)
+                ic = iu
+                if ic >= listN:
+                    ic = listN - cutlass.Int32(1)
+                idv = cutlass.Int32(cutlass.Uint32(s_cbuf[ic]) & cutlass.Uint32(self.idxm))
+                vals.append((iu, C.ldg_f32(x_addr, idv)))
+            for u in cutlass.range_constexpr(4):
+                iu, xv = vals[u]
+                if iu < listN:
+                    cur, cnt = self._bin_run(C.fkey(xv), rlo, rhi, sh2u, cur, cnt, s_hist)
+            i = i + cutlass.Int32(4 * BLK)
+        if cnt > cutlass.Int32(0):
+            C.atomic_add_cta(s_hist.iterator + cur, cnt)
+
+    @cute.jit
+    def _degen_row_emit_f32(self, x_addr, n, ethr, tie_m, nA, nT, out_row, s_scal, tidx, lane):
+        """The degenerate emit over a whole FP32 row, four float4 loads in flight per thread;
+        every lane runs every step (the emit ballots)."""
+        BLK = self.blk
+        nv = (n + cutlass.Int32(3)) >> cutlass.Int32(2)
+        steps = (nv + cutlass.Int32(4 * BLK - 1)) // cutlass.Int32(4 * BLK)
+        it = cutlass.Int32(0)
+        while it < steps:
+            vals = []
+            for u in cutlass.range_constexpr(4):
+                vu = (it * cutlass.Int32(4) + cutlass.Int32(u)) * cutlass.Int32(BLK) + tidx
+                vc = vu
+                if vc >= nv:
+                    vc = nv - cutlass.Int32(1)
+                vals.append((vu, C._ld_g_nc_v4_f32(x_addr + cutlass.Int64(vc) * cutlass.Int64(16))))
+            for u in cutlass.range_constexpr(4):
+                vu, quad = vals[u]
+                for e in cutlass.range_constexpr(4):
+                    i = vu * cutlass.Int32(4) + cutlass.Int32(e)
+                    p1 = cutlass.Int32(0)
+                    p2 = cutlass.Int32(0)
+                    if i < n:
+                        iu = cutlass.Int64(C.fkey(quad[e]))
+                        if iu > ethr:
+                            p1 = cutlass.Int32(1)
+                        if tie_m != cutlass.Int32(0):
+                            if iu == ethr:
+                                p2 = cutlass.Int32(1)
+                    self._ballot_pair_emit(
+                        p1, p2, i, cutlass.Int32(0), nA, nA, nT, out_row, s_scal, lane
+                    )
+            it = it + cutlass.Int32(1)
 
     # ------------------------------------------------------------------
     # two-predicate warp-ballot emit step (shared by P6 and both degen
@@ -7413,59 +7562,67 @@ class GvrMainKernel:
                             if sh2 < cutlass.Int32(0):
                                 sh2 = cutlass.Int32(0)
                             sh2u = cutlass.Uint32(sh2)
-                            i = tidx
-                            while i < listN:
-                                uq = cutlass.Uint32(0)
-                                if cutlass.const_expr(self.vstg):
-                                    vx = cutlass.Int32(0)
-                                    vy = cutlass.Int32(0)
-                                    if cutlass.const_expr(self.split):
-                                        if fromg != cutlass.Int32(0):
-                                            vx, vy = C._ldcg_v2_i32(
-                                                gbuf_row + cutlass.Int64(i) * cutlass.Int64(8)
-                                            )
+                            if cutlass.const_expr(
+                                self.dtype == cutlass.Float32 and not self.vstg and not self.v16
+                            ):
+                                self._degen_staged_hist_f32(
+                                    x_addr, listN, s_cbuf, rlo, rhi, sh2u, s_hist, tidx
+                                )
+                            else:
+                                i = tidx
+                                while i < listN:
+                                    uq = cutlass.Uint32(0)
+                                    if cutlass.const_expr(self.vstg):
+                                        vx = cutlass.Int32(0)
+                                        vy = cutlass.Int32(0)
+                                        if cutlass.const_expr(self.split):
+                                            if fromg != cutlass.Int32(0):
+                                                vx, vy = C._ldcg_v2_i32(
+                                                    gbuf_row + cutlass.Int64(i) * cutlass.Int64(8)
+                                                )
+                                            else:
+                                                pk64 = s_cbuf2[i]
+                                                vx = cutlass.Int32(
+                                                    cutlass.Uint32(
+                                                        pk64 & cutlass.Uint64(0xFFFFFFFF)
+                                                    )
+                                                )
                                         else:
                                             pk64 = s_cbuf2[i]
                                             vx = cutlass.Int32(
                                                 cutlass.Uint32(pk64 & cutlass.Uint64(0xFFFFFFFF))
                                             )
-                                    else:
-                                        pk64 = s_cbuf2[i]
-                                        vx = cutlass.Int32(
-                                            cutlass.Uint32(pk64 & cutlass.Uint64(0xFFFFFFFF))
-                                        )
-                                    if cutlass.const_expr(self.k16):
-                                        uq = key16_of_f32(self.dtype, C.f32_of_i32(vx))
-                                    else:
-                                        uq = C.fkey_bits(Uint32(vx))
-                                else:
-                                    if cutlass.const_expr(self.v16):
-                                        wq = Uint32(s_cbuf[i])
                                         if cutlass.const_expr(self.k16):
-                                            uq = fkey16_of_code16(wq >> Uint32(16))
+                                            uq = key16_of_f32(self.dtype, C.f32_of_i32(vx))
                                         else:
-                                            uq = key_of_hi16(self.dtype, wq)
+                                            uq = C.fkey_bits(Uint32(vx))
                                     else:
-                                        id0 = cutlass.Int32(
-                                            cutlass.Uint32(s_cbuf[i]) & cutlass.Uint32(self.idxm)
-                                        )
-                                        if cutlass.const_expr(self.dtype == cutlass.Float32):
-                                            uq = C.fkey(C.ldg_f32(x_addr, id0))
-                                        elif cutlass.const_expr(self.k16):
-                                            uq = fkey16_of_code16(
-                                                _ld_g_nc_u16(x_addr + Int64(id0) * Int64(2))
-                                            )
+                                        if cutlass.const_expr(self.v16):
+                                            wq = Uint32(s_cbuf[i])
+                                            if cutlass.const_expr(self.k16):
+                                                uq = fkey16_of_code16(wq >> Uint32(16))
+                                            else:
+                                                uq = key_of_hi16(self.dtype, wq)
                                         else:
-                                            uq = C.fkey(ldg_16(self.dtype, x_addr, id0))
-                                if uq >= cutlass.Uint32(rlo):
-                                    if uq <= cutlass.Uint32(rhi):
-                                        du = (uq - cutlass.Uint32(rlo)) >> sh2u
-                                        if du > cutlass.Uint32(NBS - 1):
-                                            du = cutlass.Uint32(NBS - 1)
-                                        C.atomic_add_cta(
-                                            s_hist.iterator + cutlass.Int32(du), cutlass.Int32(1)
-                                        )
-                                i = i + cutlass.Int32(BLK)
+                                            id0 = cutlass.Int32(
+                                                cutlass.Uint32(s_cbuf[i])
+                                                & cutlass.Uint32(self.idxm)
+                                            )
+                                            if cutlass.const_expr(self.dtype == cutlass.Float32):
+                                                uq = C.fkey(C.ldg_f32(x_addr, id0))
+                                            elif cutlass.const_expr(self.k16):
+                                                uq = fkey16_of_code16(
+                                                    _ld_g_nc_u16(x_addr + Int64(id0) * Int64(2))
+                                                )
+                                            else:
+                                                uq = C.fkey(ldg_16(self.dtype, x_addr, id0))
+                                    if uq >= cutlass.Uint32(rlo):
+                                        if uq <= cutlass.Uint32(rhi):
+                                            du = (uq - cutlass.Uint32(rlo)) >> sh2u
+                                            if du > cutlass.Uint32(NBS - 1):
+                                                du = cutlass.Uint32(NBS - 1)
+                                            C.hist_add_one(s_hist, du, lane)
+                                    i = i + cutlass.Int32(BLK)
                             cute.arch.barrier()  # ---- barrier (level hist) ----
                             C.scan_cross0(
                                 s_hist,
@@ -7748,26 +7905,30 @@ class GvrMainKernel:
                             if sh2 < cutlass.Int32(0):
                                 sh2 = cutlass.Int32(0)
                             sh2u = cutlass.Uint32(sh2)
-                            i = tidx + lead_db  # prefill: skip lead lanes
-                            while i < n:  # whole row (window [lead, n))
-                                if cutlass.const_expr(self.dtype == cutlass.Float32):
-                                    uq = C.fkey(C.ldg_f32(x_addr, i))
-                                elif cutlass.const_expr(self.k16):
-                                    uq = fkey16_of_code16(
-                                        _ld_g_nc_u16(x_addr + Int64(i) * Int64(2))
-                                    )
-                                else:
-                                    uq = C.fkey(ldg_16(self.dtype, x_addr, i))
-                                if uq >= cutlass.Uint32(rlo):
-                                    if uq <= cutlass.Uint32(rhi):
-                                        du = (uq - cutlass.Uint32(rlo)) >> sh2u
-                                        if du > cutlass.Uint32(NBS - 1):
-                                            du = cutlass.Uint32(NBS - 1)
-                                        C.atomic_add_cta(
-                                            s_hist.iterator + cutlass.Int32(du),
-                                            cutlass.Int32(1),
+                            if cutlass.const_expr(
+                                self.dtype == cutlass.Float32 and not self.prefill
+                            ):
+                                self._degen_row_hist_f32(
+                                    x_addr, n, rlo, rhi, sh2u, s_hist, tidx, lane
+                                )
+                            else:
+                                i = tidx + lead_db  # prefill: skip lead lanes
+                                while i < n:  # whole row (window [lead, n))
+                                    if cutlass.const_expr(self.dtype == cutlass.Float32):
+                                        uq = C.fkey(C.ldg_f32(x_addr, i))
+                                    elif cutlass.const_expr(self.k16):
+                                        uq = fkey16_of_code16(
+                                            _ld_g_nc_u16(x_addr + Int64(i) * Int64(2))
                                         )
-                                i = i + cutlass.Int32(BLK)
+                                    else:
+                                        uq = C.fkey(ldg_16(self.dtype, x_addr, i))
+                                    if uq >= cutlass.Uint32(rlo):
+                                        if uq <= cutlass.Uint32(rhi):
+                                            du = (uq - cutlass.Uint32(rlo)) >> sh2u
+                                            if du > cutlass.Uint32(NBS - 1):
+                                                du = cutlass.Uint32(NBS - 1)
+                                            C.hist_add_one(s_hist, du, lane)
+                                    i = i + cutlass.Int32(BLK)
                             cute.arch.barrier()  # ---- barrier (level hist) ----
                             C.scan_cross0(
                                 s_hist,
@@ -7924,6 +8085,10 @@ class GvrMainKernel:
                                     det_ph = cutlass.Int32(1)
                             else:
                                 det_ph = cutlass.Int32(2)
+                    elif cutlass.const_expr(self.dtype == cutlass.Float32 and not self.prefill):
+                        self._degen_row_emit_f32(
+                            x_addr, n, ethr, tie_m, nA, nT, out_row, s_scal, tidx, lane
+                        )
                     else:
                         it = cutlass.Int32(0)
                         while it < it2:
@@ -19066,9 +19231,7 @@ class GvrClusKernel:
                                         du = (uq - cutlass.Uint32(rlo)) >> sh2u
                                         if du > cutlass.Uint32(NBS - 1):
                                             du = cutlass.Uint32(NBS - 1)
-                                        C.atomic_add_cta(
-                                            s_hist.iterator + cutlass.Int32(du), cutlass.Int32(1)
-                                        )
+                                        C.hist_add_one(s_hist, du, lane)
                                 i = i + cutlass.Int32(BLK)
                             cute.arch.barrier()  # ---- barrier (level hist) ----
                             # block-parallel scan (ONE internal barrier; only

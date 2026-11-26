@@ -16,6 +16,7 @@
  */
 
 #include "kv_cache_manager_v2/batch.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "kv_cache_manager_v2/batchedPageCopy.h"
 
@@ -989,7 +990,7 @@ void Batch::_stageScratch()
             {
                 continue;
             }
-            TLLM_CHECK_DEBUG_WITH_INFO(range.end.value() - range.beg.value()
+            KVCM2_CHECK_DEBUG_WITH_INFO(range.end.value() - range.beg.value()
                     <= mManager->_maxScratchBlocks(lcId, mMaxBlocksPerSeq, mMaxTotalInputTokens),
                 "A request's scratch range outruns the blocks the batch was sized for");
         }

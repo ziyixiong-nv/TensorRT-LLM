@@ -6,6 +6,7 @@ the generation-block preparation (bonus tokens, captured rows, positions, slot s
 draft block inputs)."""
 
 import functools
+import os
 from typing import Optional
 
 import cutlass
@@ -15,6 +16,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div
 
 try:
@@ -52,21 +54,26 @@ def _warp_max_i64(value: Int64) -> Int64:
 
 
 class DSparkArgmaxPartialKernel:
-    """``torch.argmax`` partials of logits rows, one block per 4096 columns of a row.
+    """``torch.argmax`` partials of logits rows, one block per ``columns`` (default 4096) columns of a
+    row.
 
     Block ``(r, c)`` stores ``(key << 32) | (0xFFFFFFFF - column)`` for the first maximum of
-    columns ``[4096 c, 4096 c + 4096)`` of row ``r``, so the maximum over a row's blocks names
-    its argmax. Maxima compare as ``torch.argmax`` does (the first NaN wins, ``-0.0 == +0.0``),
-    and the int32 key orders them the same way: every NaN above everything else and both zeros
-    alike. A thread reads 16-byte vectors and visits its columns in increasing order.
+    columns ``[columns * c, columns * (c + 1))`` of row ``r``, so the maximum over a row's blocks
+    names its argmax whatever ``columns`` is. Maxima compare as ``torch.argmax`` does (the first NaN
+    wins, ``-0.0 == +0.0``), and the int32 key orders them the same way: every NaN above everything
+    else and both zeros alike. A thread reads 16-byte vectors and visits its columns in increasing
+    order.
     """
 
     threads = 128
     columns = 4096
 
-    def __init__(self, vec: int):
+    def __init__(self, vec: int, columns: int = 4096, threads: int = 128):
+        assert columns % (vec * threads) == 0 and threads % 32 == 0
         self.vec = vec
-        self.items = self.columns // (vec * self.threads)
+        self.columns = columns
+        self.threads = threads
+        self.items = columns // (vec * threads)
 
     @cute.jit
     def __call__(self, logits: cute.Tensor, partial: cute.Tensor, stream: cuda.CUstream):
@@ -131,7 +138,8 @@ class DSparkStrictAcceptKernel:
     row's ``DSparkArgmaxPartialKernel`` partials) into ``accepted``; the count is one plus the
     leading draft tokens that match, or the forced count (``force`` 1), or the forced base plus
     one pool draw below ``frac`` at ``(counter * counter_stride + request * slot_stride) & mask``,
-    capped at ``draft_len + 1`` (``force`` 2).
+    capped at ``draft_len + 1`` (``force`` 2). With ``forced_rows``, a request whose ``forced``
+    byte is set accepts all ``draft_len + 1`` tokens.
     """
 
     def __init__(
@@ -143,6 +151,7 @@ class DSparkStrictAcceptKernel:
         counter_stride: int,
         slot_stride: int,
         pool_mask: int,
+        forced_rows: bool = False,
     ):
         self.draft_len = draft_len
         self.chunks = chunks
@@ -151,6 +160,7 @@ class DSparkStrictAcceptKernel:
         self.counter_stride = counter_stride
         self.slot_stride = slot_stride
         self.pool_mask = pool_mask
+        self.forced_rows = forced_rows
 
     @cute.jit
     def __call__(
@@ -162,9 +172,10 @@ class DSparkStrictAcceptKernel:
         pool: Optional[cute.Tensor],
         counter: Optional[cute.Tensor],
         frac: Float32,
+        forced: Optional[cute.Tensor],
         stream: cuda.CUstream,
     ):
-        self.kernel(target, draft, accepted, num_accepted, pool, counter, frac).launch(
+        self.kernel(target, draft, accepted, num_accepted, pool, counter, frac, forced).launch(
             grid=[draft.shape[0], 1, 1], block=[cute.arch.WARP_SIZE, 1, 1], stream=stream
         )
 
@@ -178,10 +189,11 @@ class DSparkStrictAcceptKernel:
         pool: Optional[cute.Tensor],
         counter: Optional[cute.Tensor],
         frac: Float32,
+        forced: Optional[cute.Tensor],
     ):
         lane, _, _ = cute.arch.thread_idx()
         g, _, _ = cute.arch.block_idx()
-        self.accept(g, lane, target, draft, accepted, num_accepted, pool, counter, frac)
+        self.accept(g, lane, target, draft, accepted, num_accepted, pool, counter, frac, forced)
 
     @cute.jit
     def accept(
@@ -195,6 +207,7 @@ class DSparkStrictAcceptKernel:
         pool: Optional[cute.Tensor],
         counter: Optional[cute.Tensor],
         frac: Float32,
+        forced: Optional[cute.Tensor] = None,
     ):
         """Request ``g`` on one whole warp (``lane`` 0..31); returns its count and this lane's target
         token."""
@@ -232,7 +245,71 @@ class DSparkStrictAcceptKernel:
                 count = count + 1
             if count > width:
                 count = Int32(width)
+        if cutlass.const_expr(self.forced_rows):
+            if forced[g] != Uint8(0):
+                count = Int32(width)
         if lane == 0:
+            num_accepted[g] = count
+        return count, Int32(token)
+
+    @cute.jit
+    def accept_group(
+        self,
+        g: Int32,
+        lane: Int32,
+        valid,
+        group: cutlass.Constexpr,
+        target: cute.Tensor,
+        draft: cute.Tensor,
+        accepted: cute.Tensor,
+        num_accepted: cute.Tensor,
+        pool: Optional[cute.Tensor],
+        counter: Optional[cute.Tensor],
+        frac: Float32,
+        forced: Optional[cute.Tensor] = None,
+    ):
+        """``accept`` of request ``g`` on an aligned group of ``group`` lanes (``lane`` 0..group-1) of a
+        warp whose other groups take other requests; stores only when ``valid``."""
+        width = self.draft_len + 1
+        token = Int64(0)
+        if lane < width:
+            row = g * width + lane
+            if cutlass.const_expr(self.chunks > 0):
+                best = Int64(_INT64_MIN)
+                for chunk in cutlass.range_constexpr(self.chunks):
+                    value = Int64(target[row, chunk])
+                    if value > best:
+                        best = value
+                token = Int64(0xFFFFFFFF) - (best & Int64(0xFFFFFFFF))
+            else:
+                token = Int64(target[row])
+            if valid:
+                accepted[g, lane] = Int32(token)
+        first = Int32(self.draft_len)
+        if lane < self.draft_len:
+            if Int64(draft[g, lane]) != token:
+                first = lane
+        # Butterfly offsets below the group size stay inside the lane's aligned group.
+        for step in cutlass.range_constexpr(group.bit_length() - 1):
+            other = cute.arch.shuffle_sync_bfly(first, offset=1 << step)
+            if other < first:
+                first = other
+        count = first + 1
+        if cutlass.const_expr(self.force == 1):
+            count = Int32(self.force_base)
+        if cutlass.const_expr(self.force == 2):
+            index = (
+                Int64(counter[0]) * Int64(self.counter_stride) + Int64(g) * Int64(self.slot_stride)
+            ) & Int64(self.pool_mask)
+            count = Int32(self.force_base)
+            if Float32(pool[index]) < frac:
+                count = count + 1
+            if count > width:
+                count = Int32(width)
+        if cutlass.const_expr(self.forced_rows):
+            if forced[g] != Uint8(0):
+                count = Int32(width)
+        if valid & (lane == 0):
             num_accepted[g] = count
         return count, Int32(token)
 
@@ -339,8 +416,38 @@ def _compact(dtype, shape):
     )
 
 
+_NOTED: set = set()
+
+
+def _note(message: str) -> None:
+    if message not in _NOTED:
+        _NOTED.add(message)
+        logger.info(message)
+
+
+def _argmax_tile() -> tuple[int, int]:
+    """(columns per block, threads) of the argmax partials: TLLM_DSPARK_ARGMAX_TILE=COLUMNSxTHREADS
+    (default 4096x128); fewer, wider blocks read the logits closer to HBM speed."""
+    value = os.environ.get("TLLM_DSPARK_ARGMAX_TILE", "")
+    if not value:
+        return DSparkArgmaxPartialKernel.columns, DSparkArgmaxPartialKernel.threads
+    columns, threads = (int(part) for part in value.split("x"))
+    _note(f"DSpark argmax partials: {columns} columns per block, {threads} threads")
+    return columns, threads
+
+
+def _accept_group(draft_len: int) -> int:
+    """Lanes per request in the fused accept-prepare: 32, or with TLLM_DSPARK_ACCEPT_GROUPED=1 the
+    next power of two above ``draft_len`` so one warp accepts several requests."""
+    if os.environ.get("TLLM_DSPARK_ACCEPT_GROUPED", "0") != "1":
+        return 32
+    group = 1 << draft_len.bit_length()
+    _note(f"DSpark accept-prepare: {group} lanes per request")
+    return group
+
+
 @functools.cache
-def _compile_argmax_partial(logit_dtype: torch.dtype):
+def _compile_argmax_partial(logit_dtype: torch.dtype, columns: int = 4096, threads: int = 128):
     rows = cute.sym_int()
     vec = 16 // logit_dtype.itemsize
     logits = cute.runtime.make_fake_tensor(
@@ -350,7 +457,7 @@ def _compile_argmax_partial(logit_dtype: torch.dtype):
         assumed_align=16,
     )
     return cute.compile(
-        DSparkArgmaxPartialKernel(vec),
+        DSparkArgmaxPartialKernel(vec, columns, threads),
         logits,
         _compact(Int64, (rows, cute.sym_int())),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -367,6 +474,7 @@ def _compile_strict_accept(
     rng: tuple,
     target_dtype: torch.dtype,
     draft_dtype: torch.dtype,
+    forced_rows: bool = False,
 ):
     gens = cute.sym_int()
     target = (
@@ -374,7 +482,7 @@ def _compile_strict_accept(
         if chunks
         else _compact(_INDEX_DTYPES[target_dtype], (cute.sym_int(),))
     )
-    kernel = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng)
+    kernel = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng, forced_rows)
     return cute.compile(
         kernel,
         target,
@@ -384,6 +492,7 @@ def _compile_strict_accept(
         _compact(Float32, (cute.sym_int(),)) if force == 2 else None,
         _compact(Int64, (1,)) if force == 2 else None,
         Float32(0.0),
+        _compact(Uint8, (gens,)) if forced_rows else None,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )
@@ -432,17 +541,20 @@ def dspark_capture_mean(x: torch.Tensor, out: torch.Tensor) -> None:
         _compile_capture_mean(x.shape[1] // hidden, hidden)(x, out)
 
 
-def dspark_argmax_partials(logits: torch.Tensor) -> torch.Tensor:
-    """``DSparkArgmaxPartialKernel`` partials ``[rows, ceil(vocab / 4096)]`` of ``logits``
-    (``[rows, vocab]``, unit column stride), or ``torch.argmax(logits, -1)`` for rows that are
-    not whole 16-byte vectors."""
+def dspark_argmax_partials(
+    logits: torch.Tensor, tile: Optional[tuple[int, int]] = None
+) -> torch.Tensor:
+    """``DSparkArgmaxPartialKernel`` partials ``[rows, ceil(vocab / columns)]`` of ``logits``
+    (``[rows, vocab]``, unit column stride) with ``tile`` = (columns, threads) (default
+    ``_argmax_tile()``), or ``torch.argmax(logits, -1)`` for rows that are not whole 16-byte
+    vectors."""
     rows, vocab = logits.shape
     vec = 16 // logits.element_size()
     if vocab % vec or logits.stride(0) % vec or logits.data_ptr() % 16:
         return torch.argmax(logits, dim=-1)
-    columns = DSparkArgmaxPartialKernel.columns
+    columns, threads = _argmax_tile() if tile is None else tile
     partial = torch.empty((rows, ceil_div(vocab, columns)), dtype=torch.int64, device=logits.device)
-    _compile_argmax_partial(logits.dtype)(logits, partial)
+    _compile_argmax_partial(logits.dtype, columns, threads)(logits, partial)
     return partial
 
 
@@ -455,6 +567,7 @@ def dspark_strict_accept(
     rng_pool: Optional[torch.Tensor] = None,
     rng_counter: Optional[torch.Tensor] = None,
     rng: tuple = (0, 0, 0),
+    forced: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Strict acceptance of ``G`` generation requests with a uniform verify window
     (``SpecWorkerBase._sample_and_accept_draft_tokens_base``).
@@ -464,6 +577,7 @@ def dspark_strict_accept(
     ``force_base`` / ``force_frac`` / ``rng_*`` mirror ``_apply_force_accepted_tokens`` (same pool,
     counter and hash, so the same draws; ``rng_counter`` already advanced for this call when
     ``force_frac > 0``, ``rng`` = ``(counter_stride, slot_stride, pool_mask)``).
+    ``forced``: optional bool ``[G]``; a set request accepts all ``K + 1`` tokens.
     Returns ``(accepted [G, K + 1] int32, num_accepted [G] int32)``.
     """
     num_gens, draft_len = draft.shape
@@ -474,7 +588,14 @@ def dspark_strict_accept(
         target = dspark_argmax_partials(target)
     chunks = target.shape[1] if target.dim() == 2 else 0
     compiled = _compile_strict_accept(
-        draft_len, chunks, force, force_base or 0, rng, target.dtype, draft.dtype
+        draft_len,
+        chunks,
+        force,
+        force_base or 0,
+        rng,
+        target.dtype,
+        draft.dtype,
+        forced is not None,
     )
     compiled(
         target,
@@ -484,6 +605,7 @@ def dspark_strict_accept(
         rng_pool if force == 2 else None,
         rng_counter if force == 2 else None,
         force_frac,
+        None if forced is None else forced.view(torch.uint8),
     )
     return accepted, num_accepted
 
@@ -751,9 +873,19 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
 
     threads = 1024
 
-    def __init__(self, strict: DSparkStrictAcceptKernel, window: int, position_cap: Optional[int]):
+    def __init__(
+        self,
+        strict: DSparkStrictAcceptKernel,
+        window: int,
+        position_cap: Optional[int],
+        group: int = 32,
+    ):
         super().__init__(strict.draft_len, window, position_cap)
         self.strict = strict
+        # Lanes per request in the acceptance: a whole warp, or an aligned group of
+        # ``next_power_of_2(draft_len + 1)`` lanes so a warp accepts several requests at once.
+        assert 32 % group == 0 and group > strict.draft_len
+        self.group = group
 
     @cute.jit
     def __call__(
@@ -763,6 +895,7 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
         pool: Optional[cute.Tensor],
         counter: Optional[cute.Tensor],
         frac: Float32,
+        forced: Optional[cute.Tensor],
         accepted: cute.Tensor,
         num_accepted: cute.Tensor,
         positions: cute.Tensor,
@@ -788,6 +921,7 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
             pool,
             counter,
             frac,
+            forced,
             accepted,
             num_accepted,
             positions,
@@ -815,6 +949,7 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
         pool: Optional[cute.Tensor],
         counter: Optional[cute.Tensor],
         frac: Float32,
+        forced: Optional[cute.Tensor],
         accepted: cute.Tensor,
         num_accepted: cute.Tensor,
         positions: cute.Tensor,
@@ -853,14 +988,52 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
                 if initialized[slot] != Uint8(0):
                     old = ctx_len[slot]
                 valid = valid_len[slot]
-        for request in cutlass.range(warp, gens, self.threads // cute.arch.WARP_SIZE):
-            request_count, lane_token = self.strict.accept(
-                request, lane, target, draft, accepted, num_accepted, pool, counter, frac
-            )
-            bonus_token = cute.arch.shuffle_sync(lane_token, request_count - 1)
-            if lane == 0:
-                counts[request] = request_count
-                tokens[request] = bonus_token
+        if cutlass.const_expr(self.group == cute.arch.WARP_SIZE):
+            for request in cutlass.range(warp, gens, self.threads // cute.arch.WARP_SIZE):
+                request_count, lane_token = self.strict.accept(
+                    request,
+                    lane,
+                    target,
+                    draft,
+                    accepted,
+                    num_accepted,
+                    pool,
+                    counter,
+                    frac,
+                    forced,
+                )
+                bonus_token = cute.arch.shuffle_sync(lane_token, request_count - 1)
+                if lane == 0:
+                    counts[request] = request_count
+                    tokens[request] = bonus_token
+        else:
+            groups = self.threads // self.group
+            group_lane = tid % self.group
+            group_base = lane - group_lane
+            # Every lane of a warp runs the same rounds so the group shuffles stay converged.
+            for first_request in cutlass.range(0, gens, groups):
+                request = first_request + tid // self.group
+                live = request < gens
+                if request >= gens:
+                    request = gens - 1
+                request_count, lane_token = self.strict.accept_group(
+                    request,
+                    group_lane,
+                    live,
+                    self.group,
+                    target,
+                    draft,
+                    accepted,
+                    num_accepted,
+                    pool,
+                    counter,
+                    frac,
+                    forced,
+                )
+                bonus_token = cute.arch.shuffle_sync(lane_token, group_base + request_count - 1)
+                if live & (group_lane == 0):
+                    counts[request] = request_count
+                    tokens[request] = bonus_token
         if tid == 0:
             ctx_len[scratch] = Int64(0)
             valid_len[scratch] = Int64(0)
@@ -917,6 +1090,8 @@ def _compile_accept_prepare(
     window: int,
     position_cap: Optional[int],
     positions_dtype: torch.dtype,
+    forced_rows: bool = False,
+    group: int = 32,
 ):
     gens = cute.sym_int()
     num_slots = cute.sym_int()
@@ -925,14 +1100,15 @@ def _compile_accept_prepare(
         if chunks
         else _compact(_INDEX_DTYPES[target_dtype], (cute.sym_int(),))
     )
-    strict = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng)
+    strict = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng, forced_rows)
     return cute.compile(
-        DSparkAcceptPrepareKernel(strict, window, position_cap),
+        DSparkAcceptPrepareKernel(strict, window, position_cap, group),
         target,
         _compact(_INDEX_DTYPES[draft_dtype], (gens, draft_len)),
         _compact(Float32, (cute.sym_int(),)) if force == 2 else None,
         _compact(Int64, (1,)) if force == 2 else None,
         Float32(0.0),
+        _compact(Uint8, (gens,)) if forced_rows else None,
         _compact(Int32, (gens, draft_len + 1)),
         _compact(Int32, (gens,)),
         _compact(_INDEX_DTYPES[positions_dtype], (cute.sym_int(),)),
@@ -974,6 +1150,7 @@ def dspark_accept_prepare(
     rng_pool: Optional[torch.Tensor] = None,
     rng_counter: Optional[torch.Tensor] = None,
     rng: tuple = (0, 0, 0),
+    forced: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, ...]:
     """``dspark_strict_accept`` then ``dspark_generation_prepare`` (draft length ``K`` of
     ``draft``) in one launch: their arguments and results, the accepted tokens and counts
@@ -988,6 +1165,7 @@ def dspark_accept_prepare(
             rng_pool=rng_pool,
             rng_counter=rng_counter,
             rng=rng,
+            forced=forced,
         )
         prepared = dspark_generation_prepare(
             *accepted,
@@ -1029,6 +1207,8 @@ def dspark_accept_prepare(
         window,
         position_cap,
         position_ids.dtype,
+        forced is not None,
+        _accept_group(draft_len),
     )
     compiled(
         target,
@@ -1036,6 +1216,7 @@ def dspark_accept_prepare(
         rng_pool if force == 2 else None,
         rng_counter if force == 2 else None,
         force_frac,
+        None if forced is None else forced.view(torch.uint8),
         accepted,
         num_accepted,
         position_ids,

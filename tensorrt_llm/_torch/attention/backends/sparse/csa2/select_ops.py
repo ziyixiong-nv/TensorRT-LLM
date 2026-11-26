@@ -36,6 +36,27 @@ def ld_global_v4(addr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_global_bf16x8(addr: Int64, *, loc=None, ip=None):
+    """The eight BF16 values at 16-B aligned ``addr``, each widened exactly to FP32."""
+    out = asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .b32 w<4>, x<8>;\n\t"
+        "ld.global.nc.v4.b32 {w0, w1, w2, w3}, [$8];\n\t"
+        "shl.b32 x0, w0, 16;\n\tand.b32 x1, w0, 0xffff0000;\n\t"
+        "shl.b32 x2, w1, 16;\n\tand.b32 x3, w1, 0xffff0000;\n\t"
+        "shl.b32 x4, w2, 16;\n\tand.b32 x5, w2, 0xffff0000;\n\t"
+        "shl.b32 x6, w3, 16;\n\tand.b32 x7, w3, 0xffff0000;\n\t"
+        "mov.b32 $0, x0;\n\tmov.b32 $1, x1;\n\tmov.b32 $2, x2;\n\tmov.b32 $3, x3;\n\t"
+        "mov.b32 $4, x4;\n\tmov.b32 $5, x5;\n\tmov.b32 $6, x6;\n\tmov.b32 $7, x7;\n\t}",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(8))
+
+
+@dsl_user_op
 def ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(
         asm(
@@ -277,6 +298,50 @@ def count_key(
         + ("@m min.u32 $2, $2, $4;\n\t@m max.u32 $3, $3, $4;\n\t" if track else "")
         + "}",
         "=r,=r,=r,=r,r,r,r,r,0,1,2,3",
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), out, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), out, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def count_key_at(
+    key, mask, prefix, hist, run_digit, run_count, low, high, shift, *, loc=None, ip=None
+):
+    """``count_key`` at a run-time digit ``shift``, always widening [low, high]."""
+    out = asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [
+            Uint32(key).ir_value(loc=loc, ip=ip),
+            Uint32(mask).ir_value(loc=loc, ip=ip),
+            Uint32(prefix).ir_value(loc=loc, ip=ip),
+            Int32(hist).ir_value(loc=loc, ip=ip),
+            # Plain inputs precede the four tied to the outputs: ``shift`` is $8.
+            Int32(shift).ir_value(loc=loc, ip=ip),
+            Int32(run_digit).ir_value(loc=loc, ip=ip),
+            Int32(run_count).ir_value(loc=loc, ip=ip),
+            Uint32(low).ir_value(loc=loc, ip=ip),
+            Uint32(high).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .pred m, d, f;\n\t.reg .b32 t, g;\n\t"
+        "and.b32 t, $4, $5;\n\t"
+        "setp.eq.u32 m, t, $6;\n\t"
+        "setp.ne.and.u32 m, $4, 0, m;\n\t"
+        "bfe.u32 g, $4, $8, 8;\n\t"
+        "setp.ne.and.u32 d, g, $0, m;\n\t"
+        "setp.ne.and.u32 f, $1, 0, d;\n\t"
+        "@f mad.lo.u32 t, $0, 4, $7;\n\t"
+        "@f red.shared.add.u32 [t], $1;\n\t"
+        "@d mov.b32 $0, g;\n\t"
+        "@d mov.b32 $1, 0;\n\t"
+        "@m add.u32 $1, $1, 1;\n\t"
+        "@m min.u32 $2, $2, $4;\n\t@m max.u32 $3, $3, $4;\n\t}",
+        "=r,=r,=r,=r,r,r,r,r,r,0,1,2,3",
         loc=loc,
         ip=ip,
     )
