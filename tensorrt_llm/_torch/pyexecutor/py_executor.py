@@ -9792,6 +9792,8 @@ class PyExecutor:
             broadcast_kwargs["known_nonempty"] = True
         new_requests = self.request_broadcaster.broadcast(
             new_requests, **broadcast_kwargs)
+        if getattr(self, "kv_cache_transceiver", None) is not None:
+            self.disagg.note_gen_broadcast(new_requests)
         if isinstance(waiting_queue, GenAdmissionWaitingQueue):
             if self._gen_admission.needs_clock:
                 waiting_queue.set_now(self.request_broadcaster.rank0_now,

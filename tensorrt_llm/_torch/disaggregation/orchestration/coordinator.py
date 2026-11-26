@@ -22,6 +22,7 @@ from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.logger import logger
 
@@ -31,6 +32,7 @@ from .interfaces import ActiveRequestRegistry, ExecutorEffects
 if TYPE_CHECKING:
     import torch
 
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 
 _LEGACY_RETIRE_RETRY_INTERVAL = 2
@@ -53,6 +55,108 @@ _RECEIVE_STATES = (
 def is_gen_only_no_context_benchmark() -> bool:
     """Whether the ``gen_only_no_context`` benchmark skips KV transfer."""
     return os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
+
+
+# Rounds between consensus collectives that _GenConsensusGate runs even with nothing pending: bounds
+# the wait of work that reached a rank outside rank 0's request broadcast.
+_GEN_CONSENSUS_TICK = 64
+# Rounds after which a broadcast request still awaiting admission (rejected before activation, or
+# waiting this long for room) stops holding the admission alignment open; the tick still admits it.
+_GEN_CONSENSUS_STALE_ROUNDS = 64 * _GEN_CONSENSUS_TICK
+_GEN_CONSENSUS_LOG_EVERY = 10000
+
+
+class _GenConsensusGate:
+    """Runs a replicated GEN batch's TP admission alignment and cancellation vote only while
+    broadcast work is pending and on tick rounds; ``TLLM_DISAGG_GEN_CONSENSUS_GATE=0`` runs all.
+    """
+
+    # All ranks must skip the same rounds: the env switch and every input must be the same on each
+    # rank (rank 0's broadcast, rounds, vote results); per-rank state such as a clock must never
+    # open a round or decide a vote.
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.enabled = os.getenv("TLLM_DISAGG_GEN_CONSENSUS_GATE", "1") != "0"
+        # GEN-only request ID -> (client ID, admission round of its broadcast), from the broadcast
+        # until admitted on every rank, its cancellation completes or it goes stale.
+        self.unadmitted: Dict[int, Tuple[int, int]] = {}
+        self.admission_rounds = 0
+        self.vote_rounds = 0
+        self.vote_pending = True
+        self.vote_arrival = False
+        self.counts = dict.fromkeys(
+            ("admission_run", "admission_skipped", "vote_run", "vote_skipped", "skipped_with_work"),
+            0,
+        )
+        logger.info(
+            f"[gen consensus gate] rank {rank}: "
+            + (
+                "on (TP GEN admission alignment and cancellation vote)"
+                if self.enabled
+                else "off (TLLM_DISAGG_GEN_CONSENSUS_GATE=0)"
+            )
+        )
+
+    def note_broadcast(self, items: List["RequestQueueItem"]) -> None:
+        for item in items:
+            if item.is_canceled_request or item.is_control_request or item.is_shutdown_request:
+                self.vote_arrival = True
+            elif item.is_normal_request and (
+                getattr(item.request, "request_type", None)
+                == RequestType.REQUEST_TYPE_GENERATION_ONLY
+            ):
+                for request_id in (item.id, *(item.child_req_ids or ())):
+                    self.unadmitted[request_id] = (item.id, self.admission_rounds)
+
+    def admission_round(self) -> bool:
+        self.admission_rounds += 1
+        rounds = self.admission_rounds
+        tick = rounds % _GEN_CONSENSUS_TICK == 0
+        run = not self.enabled or rounds == 1 or bool(self.unadmitted) or tick
+        if tick and self.unadmitted:
+            oldest = rounds - _GEN_CONSENSUS_STALE_ROUNDS
+            self.unadmitted = {
+                request_id: entry
+                for request_id, entry in self.unadmitted.items()
+                if entry[1] > oldest
+            }
+        self.counts["admission_run" if run else "admission_skipped"] += 1
+        if rounds % _GEN_CONSENSUS_LOG_EVERY == 0:
+            counts = self.counts
+            logger.info(
+                f"[gen consensus gate] rank {self.rank}: admission alignments run "
+                f"{counts['admission_run']} skipped {counts['admission_skipped']}; cancellation "
+                f"votes run {counts['vote_run']} skipped {counts['vote_skipped']}; awaiting "
+                f"admission {len(self.unadmitted)}; rounds skipped with local work "
+                f"{counts['skipped_with_work']}"
+            )
+        return run
+
+    def vote_round(self) -> bool:
+        self.vote_rounds += 1
+        run = (
+            not self.enabled
+            or self.vote_pending
+            or self.vote_arrival
+            or self.vote_rounds % _GEN_CONSENSUS_TICK == 0
+        )
+        self.vote_arrival = False
+        self.counts["vote_run" if run else "vote_skipped"] += 1
+        return run
+
+    def admitted(self, request_ids) -> None:
+        for request_id in request_ids:
+            self.unadmitted.pop(request_id, None)
+
+    def voted(self, cancel_ids: Set[int], completed_clients: Set[int]) -> None:
+        self.vote_pending = bool(cancel_ids)
+        if completed_clients and self.unadmitted:
+            self.unadmitted = {
+                request_id: entry
+                for request_id, entry in self.unadmitted.items()
+                if entry[0] not in completed_clients
+            }
 
 
 def uses_async_gen_transfer() -> bool:
@@ -97,6 +201,8 @@ class DisaggTransferCoordinator:
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
+    _gen_consensus_gate: Optional[_GenConsensusGate] = None
+    _gen_consensus_gate_checked = False
 
     def __init__(
         self,
@@ -502,9 +608,34 @@ class DisaggTransferCoordinator:
                     for request in deferred_requests:
                         disagg_diagnostics.emit_kv_rollback(request, dist=self._dist, reason=reason)
 
+    def _tp_consensus_gate(self) -> Optional[_GenConsensusGate]:
+        """The gate of a replicated GEN batch over TP alone (no attention DP, CP or PP) whose
+        cancellations take the vote (it clears cancelled requests from the gate), else None."""
+        if self._gen_consensus_gate_checked:
+            return self._gen_consensus_gate
+        dist = getattr(self, "_dist", None)
+        if (
+            dist is not None
+            and not getattr(self, "_enable_attention_dp", True)
+            and dist.tp_size > 1
+            and dist.cp_size == 1
+            and self.requires_gen_cancellation_consensus
+        ):
+            self._gen_consensus_gate = _GenConsensusGate(getattr(dist, "rank", 0))
+        self._gen_consensus_gate_checked = True
+        return self._gen_consensus_gate
+
+    def note_gen_broadcast(self, items: List["RequestQueueItem"]) -> None:
+        """Record what this round's request broadcast (the same on every rank) delivered."""
+        gate = self._tp_consensus_gate()
+        if gate is not None and items:
+            gate.note_broadcast(items)
+
     def _align_gen_requests(self, requests: List[LlmRequest]) -> List[LlmRequest]:
         """Intersect request IDs over the ranks sharing a generation batch."""
+        gate = None
         if not self._enable_attention_dp and self._dist.tp_size > 1:
+            gate = self._tp_consensus_gate()
             gather = (
                 self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
             )
@@ -512,10 +643,18 @@ class DisaggTransferCoordinator:
             gather = self._dist.cp_allgather
         else:
             return requests
+        if gate is not None and not gate.admission_round():
+            # No unexpired broadcast GEN-only request awaits admission; a candidate here anyway
+            # (expired, or not from the broadcast) waits for the next tick round.
+            if requests:
+                gate.counts["skipped_with_work"] += 1
+            return []
         local_ids = [request.py_request_id for request in requests]
         common_ids = set(local_ids)
         for peer_ids in gather(local_ids, small_payload=True):
             common_ids.intersection_update(peer_ids)
+        if gate is not None:
+            gate.admitted(common_ids)
         return [request for request in requests if request.py_request_id in common_ids]
 
     @nvtx_range("align_gen_admission_across_cp")
@@ -564,6 +703,18 @@ class DisaggTransferCoordinator:
         """
         if not self.requires_gen_cancellation_consensus:
             return ready, cancel_ids, set()
+        gate = self._tp_consensus_gate()
+        if gate is not None and not gate.vote_round():
+            # Cancel IDs enter only through the broadcast, which opens a round, and the last vote
+            # saw none, so no rank holds one: the vote would complete nothing. GEN-only requests
+            # here anyway retire only through an open round.
+            if cancel_ids:
+                gate.counts["skipped_with_work"] += 1
+            return (
+                [request for request in ready if not request.is_generation_only_request],
+                set(cancel_ids),
+                set(),
+            )
         gen_active = {
             request.py_request_id: (
                 request.parent_request_id if request.is_child else request.py_request_id
@@ -617,6 +768,8 @@ class DisaggTransferCoordinator:
             in complete
         ]
         propagated = set(cancel_ids) | (all_cancel_ids & set(requests.values()))
+        if gate is not None:
+            gate.voted(all_cancel_ids, complete)
         return aligned, propagated, complete
 
     def _transfer_window_is_active(self) -> bool:
@@ -1594,6 +1747,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def align_gen_admission_across_cp(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
         return admitted
+
+    def note_gen_broadcast(self, items: List["RequestQueueItem"]) -> None:
+        return None
 
     @property
     def requires_gen_cancellation_consensus(self) -> bool:

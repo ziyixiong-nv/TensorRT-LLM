@@ -62,7 +62,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     SchedulerOutput,
 )
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import FinishReason, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.base_worker import BaseWorker
@@ -2542,3 +2542,129 @@ def test_pending_cancel_idle_hold_needs_the_consensus_vote(
     else:
         broadcast.assert_called_once_with([], prefer_cpu=False)
         assert fetch_probe.last_timeout == timedelta(0)
+
+
+def _run_tp_consensus_rounds(executor: PyExecutor, tp_size: int, rounds: int):
+    """Run a replicated GEN batch's per-round broadcast, votes and admission on fake TP ranks;
+    return each rank's (aligned IDs, cancel IDs, request states) per round and its collectives."""
+    group = FakeDistGroup(world_size=tp_size, tp_size=tp_size)
+
+    def generation_only(request_id: int) -> RequestQueueItem:
+        return RequestQueueItem(
+            request_id, SimpleNamespace(request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)
+        )
+
+    script = {
+        1: [generation_only(1)],
+        4: [generation_only(2)],
+        9: [RequestQueueItem(1, is_canceled_request=True)],
+        12: [generation_only(3)],
+        13: [RequestQueueItem(3, is_canceled_request=True)],
+    }
+    cancel_seen = {}
+
+    # Rank 3's receive of request 1 drains two rounds after its cancel.
+    def drained(rank: int, request: LlmRequest, now: int) -> bool:
+        if request.py_request_id != 1 or rank != 3:
+            return True
+        return now >= cancel_seen.setdefault((rank, 1), now) + 2
+
+    # Rank 2 fits request 2 from round 7 only; rank 1 fits request 3 only after its cancel.
+    def has_room(rank: int, request: LlmRequest, now: int) -> bool:
+        late = {(2, 2): 7, (3, 1): 16}.get((request.py_request_id, rank), 0)
+        return now >= late
+
+    engines = []
+    for rank in range(tp_size):
+        engine = object.__new__(PyExecutor)
+        engine.__dict__.update(executor.__dict__)
+        engine.dist = group.rank(rank)
+        engine.active_requests = []
+        engine.canceled_req_ids = []
+        engine.control_requests = []
+        engine.request_accumulated = []
+        engine.waiting_queue = FCFSWaitingQueue()
+        engine._pending_transfer_responses = []
+        engine._pending_response_terminations = []
+        engine.previous_batch = None
+        transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver.__dict__.update(executor.kv_cache_transceiver.__dict__)
+        transceiver._fp4_mla_bridge_enabled = False
+        transceiver._dist = engine.dist
+        engine.kv_cache_transceiver = transceiver
+        engine._disagg_coordinator = DisaggTransferCoordinator(
+            transceiver=transceiver,
+            transfer_manager=engine.async_transfer_manager,
+            kv_cache_manager=None,
+            dist=engine.dist,
+            effects=PyExecutorEffects(engine),
+            registry=PyExecutorRequestRegistry(engine),
+            enable_attention_dp=False,
+        )
+        engines.append(engine)
+    clock = {"now": 0}
+    for rank, engine in enumerate(engines):
+        engine.disagg.request_cancellation = Mock(
+            side_effect=lambda request, r=rank: drained(r, request, clock["now"])
+        )
+        engine._try_cancel_request = Mock(
+            side_effect=lambda request, r=rank: drained(r, request, clock["now"])
+        )
+
+    def one_round(rank: int):
+        engine = engines[rank]
+        items = script.get(clock["now"], [])
+        engine.disagg.note_gen_broadcast(items)
+        for item in engine._handle_special_queue_items(items):
+            engine.active_requests.append(_request(item.id))
+        engine._cancel_waiting_disagg_requests([])
+        candidates = [
+            request
+            for request in engine.active_requests
+            if request.state == LlmRequestState.DISAGG_GENERATION_INIT
+            and not request.is_finished
+            and has_room(rank, request, clock["now"])
+        ]
+        aligned = engine.disagg.align_gen_admission_across_cp(candidates)
+        for request in aligned:
+            request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        engine._handle_canceled_requests()
+        return (
+            sorted(request.py_request_id for request in aligned),
+            sorted(engine.canceled_req_ids),
+            sorted(
+                (request.py_request_id, request.state.name, request.is_finished)
+                for request in engine.active_requests
+            ),
+        )
+
+    transcript = []
+    for now in range(rounds):
+        clock["now"] = now
+        transcript.append(group.run(one_round))
+    return transcript, [len(engine.dist.calls) for engine in engines]
+
+
+def test_tp_consensus_gate_keeps_every_round_decision(
+    executor: PyExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the GEN consensus gate on, every TP rank takes the same admission and cancellation
+    decisions as with it off, through fewer collectives."""
+    tp_size, rounds = 4, 20
+    monkeypatch.setenv("TLLM_DISAGG_GEN_CONSENSUS_GATE", "0")
+    every_round, calls_every_round = _run_tp_consensus_rounds(executor, tp_size, rounds)
+    monkeypatch.setenv("TLLM_DISAGG_GEN_CONSENSUS_GATE", "1")
+    gated, calls_gated = _run_tp_consensus_rounds(executor, tp_size, rounds)
+
+    assert gated == every_round
+    for per_rank in every_round:
+        aligned = {tuple(ids) for ids, _, _ in per_rank}
+        assert len(aligned) == 1, "every TP rank admits the same requests"
+    admitted = [per_rank[0][0] for per_rank in every_round]
+    assert admitted[1] == [1] and admitted[7] == [2] and [3] not in admitted
+    for _, cancel_ids, states in every_round[-1]:
+        # Requests 1 and 3 retired on every rank together; request 2 keeps receiving.
+        assert cancel_ids == []
+        assert [request_id for request_id, _, _ in states] == [2]
+    assert calls_every_round == [2 * rounds] * tp_size
+    assert all(calls < rounds for calls in calls_gated)

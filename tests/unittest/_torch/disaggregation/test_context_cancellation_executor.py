@@ -121,6 +121,7 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
             "request_cancellation",
             "inflight_cancel_active",
             "requires_gen_cancellation_consensus",
+            "note_gen_broadcast",
         ]
     )
     engine.disagg.supports_logical_context_cancellation.return_value = True
@@ -246,6 +247,7 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     """All CTX ranks join the empty GEN vote without releasing retained CTX ownership."""
     monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
+    monkeypatch.delenv("TLLM_DISAGG_GEN_CONSENSUS_GATE", raising=False)
     group = FakeDistGroup(world_size=2, tp_size=2)
     engines = [_executor(group.rank(rank)) for rank in range(2)]
     requests = [_request() for _ in engines]
@@ -277,7 +279,8 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     group.run(cancel)
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for engine, request in zip(engines, requests):
-        assert engine.dist.calls == [("tp_allgather", ([], {}, [], []))] * 2
+        # Every rank joins the empty vote; with no cancel ID anywhere, none repeats it.
+        assert engine.dist.calls == [("tp_allgather", ([], {}, [], []))]
         assert not engine.active_requests and not engine.canceled_req_ids
         assert request.is_finished_due_to_cancellation
         assert engine.async_transfer_manager.requests_in_transfer() == {11: request}
