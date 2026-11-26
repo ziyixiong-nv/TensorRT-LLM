@@ -143,9 +143,11 @@ def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
         if (getattr(request, "is_dummy_request", False)
                 and not getattr(request, "is_cuda_graph_dummy", False)):
             return None
-        entries.append((request.py_request_id,
-                        request.state == LlmRequestState.GENERATION_IN_PROGRESS,
-                        request.py_seq_slot))
+        entries.append(
+            (request.py_request_id,
+             request.state == LlmRequestState.GENERATION_IN_PROGRESS
+             or request.py_request_id in spec_metadata.promoted_request_ids,
+             request.py_seq_slot))
     return (tuple(entries), spec_metadata.runtime_draft_len,
             spec_metadata.group_all_greedy_sample, spec_metadata.dummy_slot_row)
 
@@ -799,6 +801,11 @@ class SpecMetadata:
     # Total runtime tokens per generation request for the current iteration,
     # Normally, it equals 1 + runtime_draft_len. But for PARD, it equals 2 * runtime_draft_len.
     runtime_tokens_per_gen_step: int = 1
+    # Whether promoted context rows may verify their next prompt tokens as drafts, which the
+    # worker then accepts in full, emitting only the bonus token. Set before every forward.
+    force_promoted_rows: bool = False
+    # Contexts promoted to such generation rows in this forward; laid out like generation rows.
+    promoted_request_ids: frozenset = frozenset()
 
     # Ragged (per-request) verification split, set only when
     # confidence-scheduled verification runs in ragged mode:
@@ -1656,14 +1663,17 @@ class SpecMetadata:
         ragged_verify = self.is_ragged_verify
         default_generation_tokens = 1 + self.runtime_draft_len
 
+        promoted = self.promoted_request_ids
         for request in requests:
             params = OneModelSamplingParams.of_request(request)
 
             # Generation requests contribute one row per verified position,
             # per-request under ragged verification: the buffers are indexed
             # by flat token position, so a fixed stride would apply request
-            # r's sampling params to request r+1's tokens.
-            if request.state == LlmRequestState.GENERATION_IN_PROGRESS:
+            # r's sampling params to request r+1's tokens. Contexts promoted
+            # to generation rows are laid out like generation requests.
+            if (request.state == LlmRequestState.GENERATION_IN_PROGRESS
+                    or request.py_request_id in promoted):
                 num_tokens = (get_request_tokens_per_gen_step(
                     request, default_generation_tokens)
                               if ragged_verify else default_generation_tokens)
