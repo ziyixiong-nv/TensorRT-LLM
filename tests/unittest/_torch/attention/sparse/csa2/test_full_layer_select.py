@@ -15,7 +15,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
 from tensorrt_llm._torch.modules.top_k import TopKImplementation
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.mapping import Mapping
 
 from ._utils import _plan_indexer
@@ -26,8 +26,8 @@ ROWS, TOP_K = 6, 512
 WIDTH = 1 << 19
 
 skip_unless_tp_chain = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_blackwell_datacenter(),
-    reason="Attention-TP selection chain runs on SM100 / SM103",
+    not torch.cuda.is_available() or not is_sm_100f(),
+    reason="Attention-TP selection chain runs on the SM100 family",
 )
 
 

@@ -42,6 +42,7 @@ else:
 from utils.util import skip_pre_blackwell  # noqa: E402
 
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation  # noqa: E402
+from tensorrt_llm._utils import get_sm_version  # noqa: E402
 
 FP4_MQA_NUM_HEADS = [
     pytest.param(
@@ -194,6 +195,83 @@ def test_fp4_mqa_logits_shape_and_topk_intersection(num_heads):
     assert mean_overlap >= 0.80, (
         f"FP4 vs FP8 topk overlap too low: {mean_overlap:.3f}. "
         "Expect >= 0.80 mean overlap on synthetic inputs."
+    )
+
+
+@pytest.mark.skipif(
+    not HAS_DEEP_GEMM or not torch.cuda.is_available() or get_sm_version() not in (100, 103, 107),
+    reason="DeepGEMM SM100-family FP4 MQA logits required",
+)
+@pytest.mark.parametrize("paged", [False, True], ids=["packed", "paged"])
+def test_fp4_mqa_logits_match_decoded_reference(paged):
+    """DeepGEMM's FP4 index logits over many KV splits (packed with compressed rows, paged with
+    next_n = 4) match the FP32 logits of the decoded MXFP4 queries and keys."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
+
+    torch.manual_seed(0x4107)
+    heads, head_dim, page, next_n = 32, 128, 64, 4
+    lengths = [4096 + 192 * r for r in range(4)] if paged else [4096, 5000]
+    keys = torch.randn(sum(lengths), head_dim, device="cuda", dtype=torch.bfloat16)
+    k_fp4, k_scale = _fp4_quantize_sf_transpose(keys)
+    k_scale = k_scale.reshape(-1)
+    rows = next_n if paged else 96
+    q = torch.randn(len(lengths) * rows, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    q_fp4, q_scale = _fp4_quantize_sf_transpose(q)
+    q_scale = q_scale.view(-1, heads)
+    weights = torch.randn(q.shape[0], heads, device="cuda", dtype=torch.float32)
+
+    # Each request's rows see a causal window of its own keys.
+    starts = torch.tensor([sum(lengths[:r]) for r in range(len(lengths))], device="cuda")
+    ends = (starts + torch.tensor(lengths, device="cuda"))[:, None] - (
+        rows - 1 - torch.arange(rows, device="cuda")
+    )
+    row_starts = starts.repeat_interleave(rows).int()
+    row_ends = ends.flatten().int()
+    if paged:
+        # Keys in shuffled 64-row index pages: 64 x 64 data bytes, then 64 x 4 scale bytes.
+        pages_per_request = -(-max(lengths) // page)
+        cache = torch.zeros(
+            len(lengths) * pages_per_request, page * 68, dtype=torch.uint8, device="cuda"
+        )
+        block_table = torch.randperm(cache.shape[0], device="cuda").int().view(len(lengths), -1)
+        for r, length in enumerate(lengths):
+            for p in range(-(-length // page)):
+                lo = sum(lengths[:r]) + p * page
+                hi = min(sum(lengths[: r + 1]), lo + page)
+                block = cache[int(block_table[r, p])]
+                block[: (hi - lo) * 64] = k_fp4[lo:hi].view(torch.uint8).flatten()
+                block[page * 64 : page * 64 + (hi - lo) * 4] = k_scale[lo:hi].view(torch.uint8)
+        context_lens = (row_ends - row_starts).view(len(lengths), next_n)
+        schedule = deep_gemm.get_paged_mqa_logits_metadata(
+            context_lens, page, deep_gemm.get_num_sms()
+        )
+        logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            (
+                q_fp4.view(len(lengths), next_n, heads, -1),
+                q_scale.view(len(lengths), next_n, heads),
+            ),
+            cache.view(-1, page, 1, 68),
+            weights,
+            context_lens,
+            block_table,
+            schedule,
+            max(lengths),
+            False,
+        )
+    else:
+        # Compressed rows: column j of a row is key j of its window.
+        logits = deep_gemm.fp8_fp4_mqa_logits(
+            (q_fp4, q_scale), (k_fp4, k_scale), weights, row_starts, row_ends, False, max(lengths)
+        )
+
+    q_ref = Indexer._decode_mxfp4(q_fp4, q_scale)
+    k_ref = Indexer._decode_mxfp4(k_fp4, k_scale)
+    expected = torch.einsum("thd,kd->thk", q_ref, k_ref).relu().mul(weights[:, :, None]).sum(1)
+    columns = torch.arange(max(lengths), device="cuda")[None, :]
+    expected = expected.gather(1, (row_starts[:, None] + columns).clamp(max=k_ref.shape[0] - 1))
+    valid = columns < (row_ends - row_starts)[:, None]
+    torch.testing.assert_close(
+        logits[:, : max(lengths)][valid], expected[valid], rtol=1e-5, atol=1e-3
     )
 
 

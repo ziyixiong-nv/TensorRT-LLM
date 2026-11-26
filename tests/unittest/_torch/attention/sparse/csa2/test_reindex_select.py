@@ -14,11 +14,12 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2Trtl
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2ForwardState
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
 from tensorrt_llm._torch.modules.top_k import TopKImplementation
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.mapping import Mapping
 
 from ._utils import _plan_indexer
 from .test_indexer import (
+    _index_pages_from_rows,
     _projected,
     _sparse_candidate_layout,
     _sparse_kernels_available,
@@ -30,16 +31,16 @@ NBLK, SB, TOP_K = 2048, 8, 512
 
 @skip_pre_blackwell
 @pytest.mark.skipif(
-    not _sparse_kernels_available() or not is_blackwell_datacenter(),
-    reason="DeepGEMM sparse MQA and the fused select on SM100 / SM103",
+    not _sparse_kernels_available() or not is_sm_100f(),
+    reason="DeepGEMM sparse MQA and the fused select on the SM100 family",
 )
+@pytest.mark.parametrize("requests,next_n", [(1, 1), (1, 4), (1, 6), (2, 6), (3, 6), (19, 1)])
 @torch.inference_mode()
-def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
-    """A Reindex layer's decode in the fused launch, its source skipping the sparse logits schedule,
-    selects what two launches select, eagerly and in graphs."""
+def test_indexer_consumer_fused_equals_two_launches(monkeypatch, requests, next_n):
+    """A Reindex layer's decode in the fused launch, its source skipping the sparse logits schedule and
+    staging the candidate rows, selects what two launches select, eagerly and in graphs."""
     torch.manual_seed(4402)
-    requests, tokens, page = 2, 6, 128
-    next_n = tokens // requests
+    tokens, page = requests * next_n, 128
     width = 24576
     layout = _sparse_candidate_layout(NBLK, SB, topk=TOP_K)
     manager = _StridedOwner(
@@ -91,7 +92,7 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
     original = rs.reindex_select_
 
     def counting(*args, **kwargs):
-        calls.append(args[0].shape[0])
+        calls.append((args[0].shape[0], kwargs.get("stage") is not None))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(rs, "reindex_select_", counting)
@@ -124,7 +125,7 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
         calls.clear()
         prebuilds.clear()
         plain, fused = both()
-        assert calls == [tokens]
+        assert calls == [(tokens, True)]
         assert prebuilds == [0]
         assert torch.equal(fused, plain)
         assert int((plain >= 0).sum()) == tokens * TOP_K
@@ -132,9 +133,19 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         plain, fused = both()
-    for trial in range(3):
-        q.neg_() if trial % 2 else q.mul_(0.5)
-        graph.replay()
+    original_visible = visible.clone()
+    for trial in range(4):
+        q.copy_(torch.randn_like(q))
+        weights.copy_(torch.rand_like(weights))
+        manager.index_pages.copy_(
+            _index_pages_from_rows(
+                pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
+            )
+        )
+        table.copy_(table.roll(7 + trial, 1))
+        visible.copy_(original_visible.clamp_max(4096 + trial * 4093))
+        for _ in range(16):
+            graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(fused, plain), trial
         assert int((plain >= 0).sum()) == tokens * TOP_K, trial

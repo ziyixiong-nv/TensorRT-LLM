@@ -208,6 +208,10 @@ candidate source, also publishes the candidates. It ranks 32-position blocks,
 then 8-position blocks, then positions, ties lowest index first at every level,
 so it selects the masked TopK's positions up to the choice among exact ties at
 the k-th logit (and the publication's blocks up to ties at the k-th block).
+On SM107, for batches of more than two rows per SM (`bf16_block_select_logits`), the
+scorer of those batches reduces its head sums in BF16 and writes BF16 logits, as
+vLLM's MQA logits do on the SM100 family; the selection reads them widened exactly
+to FP32.
 
 TopK is exact by default: eligible prefill of at least 8192 score columns uses
 the single-pass self-sampling engine, narrower prefill and decode the radix

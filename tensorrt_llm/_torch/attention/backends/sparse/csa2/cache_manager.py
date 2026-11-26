@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import functools
 import math
+import operator
+import os
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -18,7 +21,7 @@ import torch
 from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
-from tensorrt_llm._torch.host_staging import copy_host_to_device
+from tensorrt_llm._torch.host_staging import PinnedUpload, copy_host_to_device
 from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
@@ -38,7 +41,7 @@ from tensorrt_llm._utils import (
     TensorWrapper,
     convert_to_torch_tensor,
     current_cuda_stream,
-    is_blackwell_datacenter,
+    is_sm_100f,
     nvtx_range,
     prefer_pinned,
 )
@@ -133,13 +136,19 @@ def _changed_rows(current, previous) -> np.ndarray | None:
         )
     ):
         return None
-    changed = (rows != previous_rows) | (np.asarray(versions) != np.asarray(previous_versions))
-    changed |= np.fromiter(
-        (cache is not other for cache, other in zip(caches, previous_caches)),
-        dtype=bool,
-        count=len(caches),
-    )
+    count = len(caches)
+    changed = rows != previous_rows
+    changed |= np.fromiter(map(operator.ne, versions, previous_versions), dtype=bool, count=count)
+    changed |= np.fromiter(map(operator.is_not, caches, previous_caches), dtype=bool, count=count)
     return np.flatnonzero(changed)
+
+
+@functools.cache
+def _kernel():
+    """The CSA2 kernel module, imported on first use."""
+    from . import kernel
+
+    return kernel
 
 
 def _validate_context_swa_layer_limit(limit: int | None, num_layers: int) -> None:
@@ -374,6 +383,8 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._csa2_linear_speculation = spec_config is not None
         self._csa2_request_epoch_counter = 0
         self._csa2_request_epochs = {}
+        # Request ID -> copy row (index-mapper slot x max beam width) of its live cache.
+        self._request_rows = {}
         layer_mask = kwargs.get("layer_mask")
         if layer_mask is not None and not all(layer_mask):
             raise ValueError("CSA2 cache does not support disabled layers in layer_mask")
@@ -452,6 +463,8 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._encoder_optional_groups: tuple[int, ...] = ()
         self._global_buffers: dict[tuple[int, int, CSA2CacheRole], torch.Tensor] = {}
         self._pool_views = {}
+        # Layer -> (SWA pool, its row view); one view object per pool keeps staging checks cheap.
+        self._swa_views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         super().__init__(
             kv_cache_config,
             kv_cache_type,
@@ -711,7 +724,19 @@ class CSA2CacheManager(KVCacheManagerV2):
         if cache is not None:
             self._csa2_request_epoch_counter += 1
             self._csa2_request_epochs[request_id] = self._csa2_request_epoch_counter
+            # A cache keeps its index-mapper slot until _remove_kv_cache or release_index_slot.
+            self._request_rows[request_id] = (
+                self.index_mapper.get_index(request_id) * self.max_beam_width
+            )
         return cache
+
+    def _remove_kv_cache(self, request_id: int) -> None:
+        self._request_rows.pop(request_id, None)
+        super()._remove_kv_cache(request_id)
+
+    def release_index_slot(self, request_id: int) -> None:
+        self._request_rows.pop(request_id, None)
+        super().release_index_slot(request_id)
 
     def request_epoch(self, request_id: int) -> int:
         """Distinguish a recycled request ID from its previous cache lifetime."""
@@ -1094,7 +1119,11 @@ class CSA2CacheManager(KVCacheManagerV2):
         return known[first_layer]
 
     def get_swa_buffer(self, layer_idx: int) -> torch.Tensor:
-        return self.get_buffers(layer_idx, CSA2CacheRole.SWA).view(-1, 528)
+        pool = self.get_buffers(layer_idx, CSA2CacheRole.SWA)
+        cached = self._swa_views.get(layer_idx)
+        if cached is None or cached[0] is not pool:
+            cached = self._swa_views[layer_idx] = (pool, pool.view(-1, 528))
+        return cached[1]
 
     def get_main_buffer(self, layer_idx: int) -> torch.Tensor:
         """Contiguous ``[rows, 288]`` main records of the layer's KV source."""
@@ -1252,7 +1281,10 @@ class CSA2CacheManager(KVCacheManagerV2):
         """
         count = len(request_ids)
         self._batch_caches = None
-        self._batch_page_tables = self._device_batch_page_tables[:, :count]
+        tables = self._batch_page_table_views.get(count)
+        if tables is None:
+            tables = self._batch_page_table_views[count] = self._device_batch_page_tables[:, :count]
+        self._batch_page_tables = tables
         self._batch_scratch = None
         stream = self._wait_for_page_table_conversion()
         reset_swa = swa_out is not None and swa_live is None
@@ -1262,6 +1294,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             swa_out.fill_(BAD_PAGE_INDEX)
             swa_live = np.zeros(count, dtype=np.int64)
             self._batch_conversion_inputs = None
+            self._context_conversion_inputs = None
         if (
             self._unchanged_page_exit
             and count
@@ -1275,29 +1308,46 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._batch_caches = None
         if not count:
             self._batch_conversion_inputs = None
+            self._context_conversion_inputs = None
             if swa_out is not None:
                 # copy_batch_block_offsets can still clear a destination with no live rows.
                 self._base_rows_read[self._base_rows_slot].record(stream)
                 self._page_tables_stream = stream
             return np.zeros(0, dtype=np.int64)
-        rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
-        self._batch_rows = rows.numpy().copy()
         caches = [self.kv_cache_map[request_id] for request_id in request_ids]
+        if page_versions is None:
+            page_versions = [cache.page_storage_version for cache in caches]
+        rows = None
+        if self._row_cache and not num_contexts:
+            try:
+                rows = np.fromiter(
+                    map(self._request_rows.__getitem__, request_ids), dtype=np.int32, count=count
+                )
+            except KeyError:
+                rows = None
+        if rows is None:
+            rows = (
+                self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1).numpy().copy()
+            )
+        self._batch_rows = rows
         scratch = self._scratch_descriptors(caches)
         if scratch is not None:
             self._batch_scratch = scratch[0]
-        if page_versions is None:
-            page_versions = [cache.page_storage_version for cache in caches]
         batch_caches = (tuple(request_ids), caches, page_versions)
-        inputs = None
-        if not num_contexts:
-            inputs = (self._batch_rows, caches, list(page_versions), scratch, swa_out)
-            if _same_conversion_inputs(inputs, self._batch_conversion_inputs):
-                self._batch_caches = batch_caches
-                self._num_page_table_reuses += 1
-                return None
+        inputs = (self._batch_rows, caches, list(page_versions), scratch, swa_out)
+        # A context batch prepared again with unchanged pages (the decoder replay boundary)
+        # keeps the tables its last conversion wrote; generation batches never reuse them.
+        previous = (
+            self._context_conversion_inputs if num_contexts else self._batch_conversion_inputs
+        )
+        if _same_conversion_inputs(inputs, previous):
+            self._batch_caches = batch_caches
+            self._num_page_table_reuses += 1
+            return None
+        context_inputs, inputs = (inputs, None) if num_contexts else (None, inputs)
         changed = _changed_rows(inputs, self._batch_conversion_inputs)
         self._batch_conversion_inputs = None
+        self._context_conversion_inputs = None
         live = self._live_columns(caches, scratch)
         bound = np.maximum(live, self._table_live[:count])
         if swa_out is None:
@@ -1326,6 +1376,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._swa_table_live[:count] = live
         self._batch_caches = batch_caches
         self._batch_conversion_inputs = inputs
+        self._context_conversion_inputs = context_inputs
         return live
 
     def _wait_for_page_table_conversion(self) -> torch.cuda.Stream:
@@ -1343,6 +1394,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             return
         if self._block_offsets_live.invalidate_overlaps(targets):
             self._batch_conversion_inputs = None
+            self._context_conversion_inputs = None
             self._swa_publication = None
         stream = self._wait_for_page_table_conversion()
         try:
@@ -1391,37 +1443,64 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     def _convert_changed_rows(self, changed, bound, swa_out, written) -> None:
         """Convert rows ``changed`` over their ``bound`` columns from a pinned base-row snapshot."""
-        from . import kernel
-
+        kernel = _kernel()
         count = len(changed)
         width = int(bound.max())
         if not width:
             return
         stream = current_cuda_stream()
-        # The previous partial conversion may still read its buffers on another stream.
-        stream.wait_event(self._changed_rows_read)
-        host = self.host_kv_cache_block_offsets.numpy()
-        snapshot = np.ascontiguousarray(
-            host[: self._batch_page_pool_count, self._batch_rows[changed], 0, :width]
-        )
+        upload = None
+        if self._row_cache and self._step_glue_stream is not None:
+            # TRTLLM_STEP_GLUE_OVERLAP: the upload runs at once on a stream of its own, after the
+            # previous partial conversion read the buffer.
+            upload = private_stream(
+                self._device_batch_rows.device.index, "csa2_changed_rows_upload"
+            )
+            upload.wait_event(self._changed_rows_read)
+        else:
+            # The previous partial conversion may still read its buffers on another stream.
+            stream.wait_event(self._changed_rows_read)
+        pools = self._batch_page_pool_count
+        base_size = pools * count * width
+        size = base_size + 2 * count
         buffer = self._device_changed_base
-        if buffer is None or buffer.numel() < snapshot.size:
+        if buffer is None or buffer.numel() < size:
             buffer = self._device_changed_base = torch.empty(
-                max(snapshot.size, 2 * (buffer.numel() if buffer is not None else 0)),
+                max(size, 2 * (buffer.numel() if buffer is not None else 0)),
                 dtype=torch.int32,
                 device=self._device_batch_rows.device,
             )
-        device_base = buffer[: snapshot.size].view(snapshot.shape)
-        copy_host_to_device(
-            self._host_staging, "changed_base_rows", device_base, torch.from_numpy(snapshot)
+        # The changed rows' base rows, then their destination rows and column bounds.
+        values = (
+            self._changed_upload.take(4 * size).view(np.int32)
+            if self._row_cache
+            else np.empty(size, np.int32)
         )
-        rows_and_bounds = self._device_changed_rows[: 2 * count]
-        copy_host_to_device(
-            self._host_staging,
-            "changed_rows",
-            rows_and_bounds,
-            torch.from_numpy(np.concatenate((changed, bound)).astype(np.int32)),
-        )
+        snapshot = values[:base_size].reshape(pools, count, width)
+        host = self.host_kv_cache_block_offsets.numpy()
+        for index, row in enumerate(self._batch_rows[changed].tolist()):
+            snapshot[:, index] = host[:pools, row, 0, :width]
+        values[base_size : base_size + count] = changed
+        values[base_size + count :] = bound
+        if upload is not None and buffer is not self._changed_upload_target:
+            # A buffer the allocator handed out on this stream: its block's earlier users here run first.
+            upload.wait_stream(stream)
+            self._changed_upload_target = buffer
+        if self._row_cache:
+            target = stream if upload is None else upload
+            self._changed_upload.copy_to(buffer, 0, 4 * size, target)
+            self._changed_upload.release(target)
+            if upload is not None:
+                uploaded = torch.cuda.Event()
+                uploaded.record(upload)
+                stream.wait_event(uploaded)
+                buffer.record_stream(upload)
+        else:
+            copy_host_to_device(
+                self._host_staging, "changed_rows", buffer[:size], torch.from_numpy(values)
+            )
+        device_base = buffer[:base_size].view(pools, count, width)
+        rows_and_bounds = buffer[base_size:size]
         kernel.convert_page_tables(
             device_base,
             self._device_row_iota[:count],
@@ -1430,15 +1509,14 @@ class CSA2CacheManager(KVCacheManagerV2):
             BAD_PAGE_INDEX,
             low_out=None if swa_out is None else swa_out[..., : min(written, width)],
             dst_rows=rows_and_bounds[:count],
-            row_columns=rows_and_bounds[count:] if is_blackwell_datacenter() else None,
+            row_columns=rows_and_bounds[count:] if is_sm_100f() else None,
         )
         self._changed_rows_read.record(stream)
         self._base_rows_read[self._base_rows_slot].record(stream)
 
     def _convert_all_rows(self, count, width, bound, scratch, swa_out, written) -> None:
         """Convert every batch row over its ``bound`` columns from a device base-row snapshot."""
-        from . import kernel
-
+        kernel = _kernel()
         # Snapshot the base rows now: the host rewrites (and releases) them for
         # later batches before this step's device work runs. The copy engine
         # takes the snapshot while the host waits.
@@ -1446,19 +1524,22 @@ class CSA2CacheManager(KVCacheManagerV2):
         device_base = self._device_base_rows[slot]
         self._base_rows_stream.wait_event(self._base_rows_read[slot])
         host = self.host_kv_cache_block_offsets
-        row_bytes = host.shape[-1] * host.element_size()
-        # One copy of the first ``width`` columns of rows 0..max(row) of every pool.
-        copy = cudart.cudaMemcpy3DParms()
-        copy.srcPtr = cudart.make_cudaPitchedPtr(
-            host.data_ptr(), host.stride(1) * host.element_size(), row_bytes, host.shape[1]
-        )
-        copy.dstPtr = cudart.make_cudaPitchedPtr(
-            device_base.data_ptr(), row_bytes, row_bytes, device_base.shape[1]
-        )
+        # One copy of the first ``width`` columns of rows 0..max(row) of every pool; the
+        # parameters of each slot's copy are built once, only the extent changes.
+        copy = self._base_rows_copies[slot]
+        if copy is None:
+            row_bytes = host.shape[-1] * host.element_size()
+            copy = self._base_rows_copies[slot] = cudart.cudaMemcpy3DParms()
+            copy.srcPtr = cudart.make_cudaPitchedPtr(
+                host.data_ptr(), host.stride(1) * host.element_size(), row_bytes, host.shape[1]
+            )
+            copy.dstPtr = cudart.make_cudaPitchedPtr(
+                device_base.data_ptr(), row_bytes, row_bytes, device_base.shape[1]
+            )
+            copy.kind = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
         copy.extent = cudart.make_cudaExtent(
             width * host.element_size(), int(self._batch_rows.max()) + 1, device_base.shape[0]
         )
-        copy.kind = cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
         CUASSERT(cudart.cudaMemcpy3DAsync(copy, self._base_rows_stream.cuda_stream))
         self._base_rows_stream.synchronize()
         stream = current_cuda_stream()
@@ -1470,12 +1551,18 @@ class CSA2CacheManager(KVCacheManagerV2):
             or uploaded[0] is not stream
             or not np.array_equal(uploaded[1], rows_and_bounds)
         ):
-            copy_host_to_device(
-                self._host_staging,
-                "batch_rows",
-                device_rows,
-                torch.from_numpy(rows_and_bounds),
-            )
+            if self._row_cache:
+                upload = self._batch_rows_upload
+                upload.take(rows_and_bounds.nbytes)[:] = rows_and_bounds.view(np.uint8)
+                upload.copy_to(device_rows, 0, rows_and_bounds.nbytes, stream)
+                upload.release(stream)
+            else:
+                copy_host_to_device(
+                    self._host_staging,
+                    "batch_rows",
+                    device_rows,
+                    torch.from_numpy(rows_and_bounds),
+                )
             # The device rows stay valid for later batches of these rows on this stream.
             self._uploaded_batch_rows = (stream, rows_and_bounds)
         if scratch is not None:
@@ -1499,7 +1586,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             scratch_ranges,
             scratch_slots,
             low_out=None if swa_out is None else swa_out[..., :written],
-            row_columns=device_rows[count:] if is_blackwell_datacenter() else None,
+            row_columns=device_rows[count:] if is_sm_100f() else None,
         )
         self._base_rows_read[slot].record(stream)
 
@@ -1787,31 +1874,39 @@ class CSA2CacheManager(KVCacheManagerV2):
                 )
                 for _ in range(2)
             ]
-            # Batch (or changed) rows, then each row's column bound.
+            # Batch rows, then each row's column bound.
             self._device_batch_rows = torch.empty(2 * capacity, dtype=torch.int32, device=device)
-            self._device_changed_rows = torch.empty(2 * capacity, dtype=torch.int32, device=device)
             self._draft_page_table = (
                 None
                 if self._draft_page_table_index is None
                 else self._device_batch_page_tables[self._draft_page_table_index]
             )
             self._device_row_iota = torch.arange(capacity, dtype=torch.int32, device=device)
+        self._batch_page_table_views = {}
+        # A partial conversion's base rows, destination rows and column bounds.
         self._device_changed_base = None
         # (stream, rows and bounds) of the last upload into _device_batch_rows.
         self._uploaded_batch_rows = None
+        # TLLM_CSA2_ROW_CACHE=0: generation batches read their rows with get_copy_index, and the
+        # conversions and steady prepares upload through the staged copies.
+        self._row_cache = os.environ.get("TLLM_CSA2_ROW_CACHE", "1") != "0"
+        self._batch_rows_upload = PinnedUpload()
+        self._changed_upload = PinnedUpload()
         self._changed_rows_read = torch.cuda.Event()
+        # The changed-rows buffer the step-glue upload stream was last ordered after its allocating stream for.
+        self._changed_upload_target = None
         self._base_rows_slot = 0
         self._base_rows_read = [torch.cuda.Event(), torch.cuda.Event()]
         self._base_rows_read[self._base_rows_slot].record(self._stream)
         self._page_tables_stream = self._stream
+        self._base_rows_copies = [None, None]
         self._base_rows_stream = private_stream(device.index, "csa2_copy")
         self._device_scratch = {}
         self._batch_conversion_inputs = None
-        # Attention TP on SM100/SM103: a decode batch of the last conversion's caches at their
+        self._context_conversion_inputs = None
+        # Attention TP on the SM100 family: a decode batch of the last conversion's caches at their
         # page-storage versions keeps its tables.
-        self._unchanged_page_exit = (
-            not self.mapping.enable_attention_dp and is_blackwell_datacenter()
-        )
+        self._unchanged_page_exit = not self.mapping.enable_attention_dp and is_sm_100f()
         # Per table row, the columns that may differ from BAD_PAGE_INDEX: of the
         # tables every conversion writes, and of the SWA tables when they stay here.
         self._table_live = np.zeros(capacity, dtype=np.int64)
@@ -1824,7 +1919,29 @@ class CSA2CacheManager(KVCacheManagerV2):
         """None: every steady decode step converts the tables again (copy_batch_block_offsets)."""
         return None
 
+    # Step-glue overlap: the side stream this prepare's page-table work runs on (None: the current stream).
+    _step_glue_stream = None
+
     def copy_batch_block_offsets(
+        self, dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks=None
+    ):
+        """:meth:`_copy_batch_block_offsets_now`, on the step-glue side stream when set, then joined back."""
+        side = self._step_glue_stream
+        if side is None:
+            return self._copy_batch_block_offsets_now(
+                dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks
+            )
+        done = torch.cuda.Event()
+        try:
+            with torch.cuda.stream(side):
+                return self._copy_batch_block_offsets_now(
+                    dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks
+                )
+        finally:
+            done.record(side)
+            torch.cuda.current_stream().wait_event(done)
+
+    def _copy_batch_block_offsets_now(
         self, dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks=None
     ):
         if self._deferred_block_offsets is not None:

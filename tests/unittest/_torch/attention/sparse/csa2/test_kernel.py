@@ -619,10 +619,10 @@ def test_fused_gather_empty_and_fallback(monkeypatch):
 
 
 def test_kernel_import_without_optional_cute_or_cuda_context():
-    kernel = (
-        Path(__file__).resolve().parents[6]
-        / "tensorrt_llm/_torch/attention/backends/sparse/csa2/kernel.py"
-    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+    # The file the tests import, in a source checkout or an installed package.
+    kernel = Path(csa2_kernel.__file__)
     program = """
 import importlib.abc
 import importlib.util

@@ -483,7 +483,7 @@ def project_sparse_attn_output(
             128,
             self.inverse_rotary_emb.is_neox,
         )
-        return _deepseek_v4_fp8_o_a_proj(self, attn_fp8, attn_scale, o_b)
+        return _deepseek_v4_fp8_o_a_proj(self, attn_fp8, attn_scale.contiguous(), o_b)
 
     # Restore the RoPE portion before output projection.
     torch.ops.trtllm.mla_rope_inplace(
