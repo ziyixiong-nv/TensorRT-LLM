@@ -1449,7 +1449,8 @@ def dspark_attention_forward_tp(
     rows = g * block
     main = torch.cuda.current_stream()
     # The K/V path (main-KV frame and draft-block K/V) runs on a side stream next to the query path.
-    side = private_stream(kv_window.device.index, "dspark_attn_kv")
+    # x is None for a table-fed stage 0, main_x when the bonus is skipped; start_pos is always given.
+    side = private_stream(start_pos.device.index, "dspark_attn_kv")
     side_inputs = ()
     if main_kv is None and not main_kv_written:
         side.wait_stream(main)
