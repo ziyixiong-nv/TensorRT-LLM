@@ -31,6 +31,8 @@ from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (Linear, TensorParallelMode, WeightMode,
                               WeightsLoadingConfig)
 from ..modules.logits_processor import LogitsProcessor
+from ..modules.multi_stream_utils import (record_step_done,
+                                          step_glue_overlap_enabled)
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import moe_load_balancer_set_repeated_for_next_layer
 from ..pyexecutor.dwdp import get_global_dwdp_manager
@@ -1844,6 +1846,8 @@ def external_drafter_config_kwargs(model_config, spec_config) -> dict:
         use_low_precision_moe_combine,
         # A MEGAMOE_CUTEDSL drafter shares the target's bucket workspaces, so its kernels must match.
         megamoe_fuse_shared_expert=model_config.megamoe_fuse_shared_expert,
+        # The drafter is captured in the target's CUDA graphs, so it must pick graph-safe layers.
+        use_cuda_graph=model_config.use_cuda_graph,
     )
     if shares_load_balancer:
         kwargs["moe_load_balancer"] = load_balancer
@@ -2316,6 +2320,9 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         else:
             rows = hidden_states[gather_ids]
         worker = self.spec_worker
+        before_head = getattr(worker, "before_verify_head", None)
+        if before_head is not None:
+            before_head(attn_metadata, spec_metadata)
         vocab_sharded = worker.takes_vocab_sharded_target_logits(
             attn_metadata, spec_metadata)
         if not vocab_sharded and not worker.reads_lm_head_dtype_logits:
@@ -2363,6 +2370,14 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                            and not is_torch_compiling())
         if hoist_positions:
             position_ids = position_ids.contiguous()
+        # TRTLLM_STEP_GLUE_OVERLAP (default off): the step's last op records that its page tables are free, so the
+        # next step's conversion and refresh run beside its staging. _EARLY is the test-only control that must fail.
+        record_done = self.spec_worker is not None and step_glue_overlap_enabled(
+        )
+        if record_done and os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_EARLY",
+                                          "0") == "1":
+            record_step_done()
+            record_done = False
         hidden_states = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,
@@ -2376,12 +2391,15 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             # boundary. Produce a disposable token for the existing context-only
             # completion machinery, but do not run an embedded draft worker from
             # an encoder-boundary activation. The handoff strips this token.
-            return self.logits_processor.forward(
+            logits = self.logits_processor.forward(
                 hidden_states,
                 self.lm_head,
                 attn_metadata,
                 False,
             )
+            if record_done:
+                record_step_done()
+            return logits
         if spec_metadata is not None and spec_metadata.is_layer_capture(
                 self.layer_idx):
             spec_metadata.maybe_capture_hidden_states(self.layer_idx,
@@ -2416,15 +2434,18 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                         spec_position_ids = spec_position_ids.contiguous()
 
             # get accepted tokens and next draft tokens
-            return self.spec_worker(input_ids=spec_input_ids,
-                                    position_ids=spec_position_ids,
-                                    hidden_states=hidden_states,
-                                    logits=logits,
-                                    attn_metadata=attn_metadata,
-                                    spec_metadata=spec_metadata,
-                                    draft_model=self.draft_model,
-                                    resource_manager=resource_manager,
-                                    **worker_kwargs)
+            output = self.spec_worker(input_ids=spec_input_ids,
+                                      position_ids=spec_position_ids,
+                                      hidden_states=hidden_states,
+                                      logits=logits,
+                                      attn_metadata=attn_metadata,
+                                      spec_metadata=spec_metadata,
+                                      draft_model=self.draft_model,
+                                      resource_manager=resource_manager,
+                                      **worker_kwargs)
+            if record_done:
+                record_step_done()
+            return output
         else:
             logits = self.logits_processor.forward(
                 hidden_states,

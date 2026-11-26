@@ -276,16 +276,46 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
 
 
 @pytest.mark.parametrize(
-    "heads,page_size,batch_repeats,page_write",
+    "heads,block,page_size",
+    [(64, 5, 128), (64, 3, 128), (64, 1, 128), (64, 5, 32), (128, 6, 64), (8, 8, 256)],
+)
+def test_fused_dsv4_dspark_attention_fold_draft_matches_two_pass(
+    monkeypatch, heads, block, page_size
+):
+    """TLLM_DEV_DSPARK_ATTN_FOLD's one-pass tile matches the reference and the two-pass kernel."""
+    inputs = _make_inputs(
+        29,
+        heads=heads,
+        block=block,
+        page_size=page_size,
+        positions=[0, 1, 17, 32, 33, 63, 64, 65, 127, 128, 129, 193, 257, 390, 99],
+        valid_lengths=[0, 1, 1, 3, 32, 1, 1, 127, 1, 0, 1, 127, 32, 3, 128],
+        capacities=[512] * 14 + [0],
+    )
+    # Draft rows past the block are masked; large values there would dominate if they leaked in.
+    inputs["draft_block"][:, block:] = 1024.0
+    monkeypatch.setattr(attention_op, "_fold_draft_keys", lambda: False)
+    two_pass = attention_op.fused_dsv4_dspark_attention(**inputs)
+    monkeypatch.setattr(attention_op, "_fold_draft_keys", lambda: True)
+    folded = attention_op.fused_dsv4_dspark_attention(**inputs)
+    torch.testing.assert_close(folded, _reference(**inputs), rtol=5e-2, atol=3e-2)
+    torch.testing.assert_close(folded, two_pass, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "heads,page_size,batch_repeats,page_write,pdl",
     [
-        pytest.param(64, 32, 1, False, id="64-32-1"),
-        pytest.param(128, 64, 1, False, id="128-64-1"),
-        pytest.param(128, 256, 1, False, id="128-256-1"),
-        pytest.param(128, 64, 64, False, id="128-64-64"),
-        pytest.param(128, 256, 1, True, id="managed_page_write_256"),
+        pytest.param(64, 32, 1, False, False, id="64-32-1"),
+        pytest.param(128, 64, 1, False, False, id="128-64-1"),
+        pytest.param(128, 256, 1, False, False, id="128-256-1"),
+        pytest.param(128, 64, 64, False, False, id="128-64-64"),
+        pytest.param(128, 256, 1, True, False, id="managed_page_write_256"),
+        pytest.param(8, 128, 1, True, True, id="managed_page_write_128_pdl"),
     ],
 )
-def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_repeats, page_write):
+def test_fused_dsv4_dspark_attention_cuda_graph_replay(
+    heads, page_size, batch_repeats, page_write, pdl
+):
     inputs = _make_inputs(
         3,
         heads=heads,
@@ -316,7 +346,10 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_r
         draft = preparation_op.cute_dsl_dspark_rmsnorm_rope_draft_block(
             block_x, weight, block_freqs, 1e-6
         )
-        return attention_op.fused_dsv4_dspark_attention(**(inputs | {"draft_block": draft})), draft
+        return (
+            attention_op.fused_dsv4_dspark_attention(**(inputs | {"draft_block": draft}), pdl=pdl),
+            draft,
+        )
 
     forward()
     graph = torch.cuda.CUDAGraph()
@@ -361,6 +394,88 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_r
             torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(draft, expected_draft, rtol=2e-2, atol=2e-2)
         assert torch.count_nonzero(draft[:, 6:]) == 0
+
+
+def _ring_inputs(seed, heads, block, starts, valid_lengths):
+    """The production window layout: one 128-row ring page per request, both table columns
+    aliasing it, ``end`` shifted by the window (``_dspark_ring_attention_metadata``)."""
+    inputs = _make_inputs(seed, heads=heads, block=block, page_size=128, positions=starts)
+    batch = len(starts)
+    starts = torch.tensor(starts, device="cuda", dtype=torch.int64)
+    inputs["kv_pages"] = torch.randn(batch, 128, 512, device="cuda", dtype=torch.bfloat16)
+    rows = torch.arange(batch, device="cuda", dtype=torch.int32)
+    inputs["block_tables"] = torch.stack((rows, rows), dim=1)
+    inputs["positions"] = starts % 128 + 129
+    inputs["valid_lengths"] = torch.tensor(valid_lengths, device="cuda", dtype=torch.int64)
+    inputs["capacities"] = torch.full_like(starts, 256)
+    return inputs
+
+
+@pytest.mark.parametrize(
+    "heads,block,page_size,early",
+    [
+        (8, 5, 0, 0),
+        (8, 5, 0, 1),
+        (8, 5, 0, 2),
+        (16, 5, 0, 2),
+        (8, 1, 16, 0),
+        (8, 8, 256, 1),
+        (16, 3, 64, 2),
+    ],
+)
+def test_split_kv_attention_matches_unsplit_kernel(monkeypatch, heads, block, page_size, early):
+    """The split-KV kernel (a few heads, small batches) against the unsplit kernel and the FP32
+    oracle, eagerly and in replayed graphs whose every input changes, PDL on; page size 0 is the
+    production ring layout."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark import split_kv_attention
+
+    batch = 3 if heads == 8 else 2
+    if page_size == 0:
+        inputs = _ring_inputs(5, heads, block, [300, 1, 70][:batch], [128, 1, 64][:batch])
+    else:
+        inputs = _make_inputs(
+            5,
+            heads=heads,
+            block=block,
+            page_size=page_size,
+            positions=[257, 5, 390][:batch],
+            valid_lengths=[127, 1, 128][:batch],
+            capacities=[512, 512, 0][:batch],
+        )
+    assert split_kv_attention.dspark_split_kv_applies(batch, block, heads, inputs["q"].device)
+    split_applies = attention_op.dspark_split_kv_applies
+
+    def both():
+        split = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True, early=early)
+        monkeypatch.setattr(attention_op, "dspark_split_kv_applies", lambda *args: False)
+        plain = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
+        monkeypatch.setattr(attention_op, "dspark_split_kv_applies", split_applies)
+        return split, plain
+
+    def check(split, plain):
+        expected = _reference(**inputs)
+        torch.testing.assert_close(split, expected, rtol=5e-2, atol=3e-2)
+        torch.testing.assert_close(plain, expected, rtol=5e-2, atol=3e-2)
+        torch.testing.assert_close(split, plain, rtol=5e-2, atol=3e-2)
+
+    check(*both())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = both()
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device="cuda")
+    for step in range(4):
+        if page_size == 0:
+            inputs["positions"].copy_((inputs["positions"] + 37 * (step + 1)) % 128 + 129)
+            inputs["valid_lengths"].copy_(inputs["valid_lengths"].flip(0))
+        else:
+            inputs["positions"][:2].add_(61)
+            inputs["block_tables"][:2].copy_(inputs["block_tables"][:2].roll(1, dims=1))
+        for name in ("q", "draft_block", "kv_pages", "attn_sink"):
+            inputs[name].normal_()
+        phases = freqs[inputs["positions"][:, None] % 900 + torch.arange(block, device="cuda")]
+        inputs["inverse_rope_freqs"].copy_(torch.view_as_real(phases))
+        graph.replay()
+        check(*captured)
 
 
 @pytest.mark.parametrize("num_heads", [64, 128])
@@ -891,7 +1006,8 @@ def test_dspark_fused_fp8_output_projection_matches_separate_and_replays_graph()
         len(CuteDSLFp8RubinBmmQuantRunner.kernel_cache),
         len(CuteDSLMXFP8RubinLinear.kernel_cache),
     )
-    torch.testing.assert_close(replay, actual, rtol=0, atol=0)
+    # Split-K tactics accumulate with TMA reduce-add, so a replay may round differently.
+    torch.testing.assert_close(replay, actual, rtol=1.6e-2, atol=5e-2 * actual.abs().max().item())
 
     grouped_o = o.reshape(rows, groups, group_dim)
     grouped_o_fp8, grouped_o_scale = torch.ops.trtllm.fp8_batched_quantize_1x128_permute102(
@@ -1338,6 +1454,61 @@ def test_tp_attention_shards_sum_to_replicated(paged):
     assert diff.norm() / expected.float().norm() < 1e-2
 
 
+@pytest.mark.parametrize("requests", [4, 12])
+def test_lowm_qkv_projection_matches_bf16(requests):
+    """The attention-DP draft's small-M QKV-A projection stays within BF16 rounding of its BF16 path
+    on the exact dequantization of the same FP8 weights and writes the same main-KV frame."""
+    from tensorrt_llm._torch.models.modeling_dspark import (
+        _prepare_dspark_attention_rope,
+        dspark_attention_forward_batched,
+    )
+
+    block = 5
+    full, qkv, _ = _tp_weights(1)
+    gen = torch.Generator(device="cuda").manual_seed(requests)
+    x = torch.randn(requests, block, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    main_x = torch.randn(requests, 1, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    window = (
+        torch.randn(requests + 1, _TP_WINDOW, _TP_HEAD_DIM, generator=gen, device="cuda") / 2
+    ).bfloat16()
+    slots = torch.randperm(requests, generator=gen, device="cuda")
+    start_pos = 3000 + torch.randint(0, 900, (requests,), generator=gen, device="cuda")
+    valid_len = torch.randint(1, _TP_WINDOW + 1, (requests,), generator=gen, device="cuda")
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 4000, device="cuda")
+    rope = _prepare_dspark_attention_rope(start_pos, block, freqs)
+
+    def run(window_in, **lowm_args):
+        return dspark_attention_forward_batched(
+            x,
+            main_x,
+            start_pos,
+            window_in,
+            slots,
+            valid_len,
+            persist=True,
+            rope_metadata=rope,
+            freqs_cis=freqs,
+            q_b_norm_enabled=False,
+            n_heads=_TP_HEADS,
+            head_dim=_TP_HEAD_DIM,
+            rope_head_dim=_ROPE_DIM,
+            n_groups=_TP_GROUPS,
+            o_lora_rank=_TP_O_RANK,
+            window_size=_TP_WINDOW,
+            eps=_TP_EPS,
+            softmax_scale=_TP_HEAD_DIM**-0.5,
+            **full,
+            **lowm_args,
+        )
+
+    reference_window, lowm_window = window.clone(), window.clone()
+    expected = run(reference_window)
+    actual = run(lowm_window, lowm_qkv=qkv)
+    torch.testing.assert_close(lowm_window, reference_window, rtol=0, atol=0)
+    diff = actual.float() - expected.float()
+    assert diff.norm() / expected.float().norm() < 1e-2
+
+
 @pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MXFP8 projections on SM100/103")
 @pytest.mark.parametrize("requests,block", ((25, 5), (320, 3)))
 def test_mxfp8_projections_match_bf16(monkeypatch, requests, block):
@@ -1527,3 +1698,679 @@ def test_managed_dspark_attention_matches_reference(heads, page_size, fused, mon
     assert fused_attention.called == fused
     torch.testing.assert_close(actual, expected, rtol=8e-2, atol=1e-2)
     torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=2e-2, atol=2e-2)
+
+
+def test_ring_mirror_attention_is_bitwise_paged():
+    """Draft attention over the per-slot ring mirror equals the managed-page path bit for bit,
+    across page crossings, a request whose ring is filled from its pages mid-run, padding rows and
+    back-fill rows past the window end (as at the position cap)."""
+    from tensorrt_llm._torch.speculative.dspark_v41 import mirror_windows_from_pages
+
+    torch.manual_seed(11)
+    stages, heads, block, accepted, width, scratch = 3, 16, 5, 3, 8, 4
+    hidden, rank, groups, o_rank, eps = 64, 64, 8, 32, 1e-6
+    device = "cuda"
+    pools = [
+        torch.randn(5 * width, 128, 512, device=device, dtype=torch.bfloat16) for _ in range(stages)
+    ]
+    mirrored = [pool.clone() for pool in pools]
+    rings = torch.zeros(scratch + 1, stages, 128, 512, device=device, dtype=torch.bfloat16)
+    tables = torch.randperm(5 * width, device=device, dtype=torch.int32).view(5, width)
+    backfill_norm = 1 + 0.1 * torch.randn(stages, 512, device=device, dtype=torch.bfloat16)
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device=device)
+
+    def weight(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16) * 0.02
+
+    kwargs = dict(
+        wq_a=weight(rank, hidden),
+        q_norm_w=torch.ones(rank, device=device, dtype=torch.bfloat16),
+        wq_b=weight(heads * 512, rank),
+        wkv=weight(512, hidden),
+        kv_norm_w=1 + 0.1 * torch.randn(512, device=device, dtype=torch.bfloat16),
+        wo_a=weight(groups * o_rank, heads * 512 // groups),
+        wo_b=weight(hidden, groups * o_rank),
+        attn_sink=torch.randn(heads, device=device),
+        n_heads=heads,
+        head_dim=512,
+        rope_head_dim=_ROPE_DIM,
+        n_groups=groups,
+        o_lora_rank=o_rank,
+        window_size=128,
+        eps=eps,
+        softmax_scale=512**-0.5,
+        freqs_cis=freqs,
+    )
+
+    def backfill(slots, frames, capacities, ends=None):
+        kv = torch.randn(*frames.shape, stages * 512, device=device, dtype=torch.bfloat16)
+        args = (
+            backfill_norm,
+            torch.view_as_real(freqs),
+            torch.ones_like(frames, dtype=torch.bool),
+            frames,
+            tables[slots],
+            capacities,
+        )
+        preparation_op.cute_dsl_dspark_paged_backfill(kv, *args, pools, eps)
+        ring = {} if ends is None else {"rings": rings, "slots": slots, "ends": ends}
+        preparation_op.cute_dsl_dspark_paged_backfill(kv, *args, mirrored, eps, **ring)
+
+    def fill_rings(slots):
+        ends = torch.tensor([history.get(slot, 0) for slot in range(scratch + 1)], device=device)
+        slots = torch.tensor(slots, device=device)
+        mirror_windows_from_pages(rings, slots, mirrored, tables, ends, ends.clamp(max=128))
+
+    # Context pages: A (slot 0) and C (slot 1) start the run; B (slot 2) joins at step 3.
+    history = {0: 250, 1: 40, 2: 383}
+    for slot, length in history.items():
+        frames = torch.arange(1, length + 1, device=device)[None]
+        backfill(torch.tensor([slot], device=device), frames, torch.tensor([1024], device=device))
+    fill_rings([0, 1])
+    for step in range(8):
+        if step == 3:
+            fill_rings([2])
+        # Row 3 is graph padding; row 2 pads until B joins.
+        live = [0, 1] + ([2] if step >= 3 else [])
+        slots = torch.tensor([0, 1, 2 if step >= 3 else scratch, scratch], device=device)
+        capacities = torch.tensor([1024 if row in live else 0 for row in range(4)], device=device)
+        ends = [history.get(int(slot), 100) for slot in slots.tolist()]
+        frames = (
+            torch.tensor(ends, device=device)[:, None] + 1 + torch.arange(accepted, device=device)
+        )
+        start_pos = frames[:, -1] + 1
+        # One more frame lands at the window end, as at the position cap: pages only.
+        frames = torch.cat((frames, start_pos[:, None] + 1), dim=1)
+        backfill(slots, frames, capacities, start_pos)
+        valid_len = torch.where(capacities > 0, start_pos.clamp(max=128), 5)
+        ring_tables = slots.to(torch.int32)[:, None].expand(-1, width).contiguous()
+        for stage in range(stages):
+            x = torch.randn(4, block, hidden, device=device, dtype=torch.bfloat16)
+            main_x = torch.randn(4, 1, hidden, device=device, dtype=torch.bfloat16)
+            common = dict(
+                valid_len=valid_len,
+                block_tables=tables[slots],
+                capacities=capacities,
+                persist=True,
+                **kwargs,
+            )
+            paged = dspark.dspark_attention_forward_batched(
+                x, main_x, start_pos, pools[stage], slots, **common
+            )
+            ring = dspark.dspark_attention_forward_batched(
+                x,
+                main_x,
+                start_pos,
+                mirrored[stage],
+                slots,
+                ring=(rings[:, stage], ring_tables),
+                **common,
+            )
+            assert torch.equal(paged, ring), (step, stage)
+        for row, slot in enumerate(slots.tolist()):
+            if row in live:
+                history[slot] = int(start_pos[row])
+    assert all(torch.equal(a, b) for a, b in zip(pools, mirrored))
+
+
+def test_eager_context_chunk_refreshes_ring():
+    """A decoding request whose remote tail runs one eager context chunk (pages only, no ring) keeps
+    ring-backed draft attention equal to the managed-page path bit for bit on its next generation
+    steps, so its draft logits match a run without the eager step."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
+
+    torch.manual_seed(13)
+    stages, heads, block, accepted, width = 3, 16, 5, 3, 8
+    hidden, rank, groups, o_rank, eps = 64, 64, 8, 32, 1e-6
+    rid, slot, scratch = 7, 0, 2
+    device = "cuda"
+    pools = [
+        torch.randn(2 * width, 128, 512, device=device, dtype=torch.bfloat16) for _ in range(stages)
+    ]
+    mirrored = [pool.clone() for pool in pools]
+    tables = torch.randperm(2 * width, device=device, dtype=torch.int32).view(2, width)
+    capacities = torch.tensor([width * 128], device=device)
+    backfill_norm = 1 + 0.1 * torch.randn(stages, 512, device=device, dtype=torch.bfloat16)
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device=device)
+    to_kv = torch.randn(hidden, stages * 512, device=device) * 0.5
+
+    def weight(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16) * 0.02
+
+    kwargs = dict(
+        wq_a=weight(rank, hidden),
+        q_norm_w=torch.ones(rank, device=device, dtype=torch.bfloat16),
+        wq_b=weight(heads * 512, rank),
+        wkv=weight(512, hidden),
+        kv_norm_w=1 + 0.1 * torch.randn(512, device=device, dtype=torch.bfloat16),
+        wo_a=weight(groups * o_rank, heads * 512 // groups),
+        wo_b=weight(hidden, groups * o_rank),
+        attn_sink=torch.randn(heads, device=device),
+        n_heads=heads,
+        head_dim=512,
+        rope_head_dim=_ROPE_DIM,
+        n_groups=groups,
+        o_lora_rank=o_rank,
+        window_size=128,
+        eps=eps,
+        softmax_scale=512**-0.5,
+        freqs_cis=freqs,
+    )
+    worker = SimpleNamespace(
+        _draft_rings=torch.zeros(
+            scratch + 1, stages, 128, 512, device=device, dtype=torch.bfloat16
+        ),
+        _draft_ring_tables=torch.full((1, width), scratch, device=device, dtype=torch.int32),
+        _ring_table_slots=None,
+        _uploaded_slots=(slot,),
+        _batch_to_slot=torch.tensor([slot], device=device),
+        _req_to_slot={rid: slot},
+        _ring_pending={slot},
+        _ring_fill=None,
+        _page_stage=None,
+        _scratch_slot=scratch,
+        _ctx_len=torch.zeros(scratch + 1, dtype=torch.long, device=device),
+        _valid_len=torch.zeros(scratch + 1, dtype=torch.long, device=device),
+        _position_cap=None,
+        _draft_kv_buffers=tuple(pool[:, None, None] for pool in mirrored),
+        _draft_slot_block_tables=tables,
+        _draft_block_tables=tables[slot : slot + 1],
+        _draft_capacities=capacities,
+        _draft_reuse_policy=ReusePolicy.PRIVATE,
+        _draft_kv_manager=SimpleNamespace(enable_block_reuse=True),
+        _win=128,
+    )
+
+    def write_context_pages(rows, frames, mask, kv_buffers, block_tables, page_capacities):
+        kv = (rows.float() @ to_kv).to(torch.bfloat16)
+        args = (
+            backfill_norm,
+            torch.view_as_real(freqs),
+            mask,
+            frames,
+            block_tables,
+            page_capacities,
+        )
+        for target in (pools, mirrored):
+            preparation_op.cute_dsl_dspark_paged_backfill(kv, *args, target, eps)
+
+    def context_chunk(length):
+        start = int(worker._ctx_len[slot])
+        rows = torch.randn(length, hidden, device=device, dtype=torch.bfloat16)
+        metadata = SimpleNamespace(
+            request_ids=[rid], context_capture_lens=(length,), get_hidden_states=lambda _: rows
+        )
+        DSv41DSparkWorker._sync_page_mirror(worker, [rid], 1)
+        DSv41DSparkWorker._seed_context_windows(
+            worker,
+            SimpleNamespace(write_context_pages=write_context_pages),
+            metadata,
+            SimpleNamespace(num_contexts=1, _seq_lens=[length]),
+            torch.arange(start, start + length, device=device),
+            length,
+        )
+
+    def generation_step(step):
+        DSv41DSparkWorker._sync_page_mirror(worker, [rid], 0)
+        slots = worker._batch_to_slot
+        frames = worker._ctx_len[slots][:, None] + 1 + torch.arange(accepted, device=device)
+        start_pos = frames[:, -1] + 1
+        kv = torch.randn(1, accepted, stages * 512, device=device, dtype=torch.bfloat16)
+        mask = torch.ones_like(frames, dtype=torch.bool)
+        args = (backfill_norm, torch.view_as_real(freqs), mask, frames, tables[slots], capacities)
+        preparation_op.cute_dsl_dspark_paged_backfill(kv, *args, pools, eps)
+        ring = {"rings": worker._draft_rings, "slots": slots, "ends": start_pos}
+        preparation_op.cute_dsl_dspark_paged_backfill(kv, *args, mirrored, eps, **ring)
+        valid_len = start_pos.clamp(max=128)
+        for stage in range(stages):
+            x = torch.randn(1, block, hidden, device=device, dtype=torch.bfloat16)
+            main_x = torch.randn(1, 1, hidden, device=device, dtype=torch.bfloat16)
+            common = dict(
+                valid_len=valid_len,
+                block_tables=tables[slots],
+                capacities=capacities,
+                persist=True,
+                **kwargs,
+            )
+            paged = dspark.dspark_attention_forward_batched(
+                x, main_x, start_pos, pools[stage], slots, **common
+            )
+            ringed = dspark.dspark_attention_forward_batched(
+                x,
+                main_x,
+                start_pos,
+                mirrored[stage],
+                slots,
+                ring=(worker._draft_rings[:, stage], worker._draft_ring_tables),
+                **common,
+            )
+            assert torch.equal(paged, ringed), (step, stage)
+        worker._ctx_len[slot] = start_pos[0]
+        worker._valid_len[slot] = valid_len[0]
+
+    context_chunk(250)
+    generation_step(0)
+    generation_step(1)
+    # An eager step runs the remote tail's next rows as a context chunk between generation steps.
+    context_chunk(4)
+    generation_step(2)
+    generation_step(3)
+
+
+@pytest.mark.parametrize("cap", [None, 300], ids=["uncapped", "capped"])
+def test_fused_ring_fill_matches_per_slot_fills(cap):
+    """Joins, leaves, page crossings and context chunks leave the same rings, slot state and tables
+    with the one-launch ring fill as with the per-slot fills and the torch ring mirror."""
+    import random
+    from collections import deque
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor import device_copy
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSparkCopySite, DSv41DSparkWorker
+    from tensorrt_llm._torch.speculative.dspark_v41_ring import RingFill
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
+
+    rng = random.Random(5)
+    torch.manual_seed(5)
+    device = "cuda"
+    stages, rows, width, page = 3, 6, 12, 128
+    slot_count = rows + 2
+    scratch = slot_count - 1
+    # Each stage's page view keeps padding between pages, as in managed cache views.
+    buffers = tuple(
+        torch.randn(96, 2, 1, page, 512, device=device, dtype=torch.bfloat16)[:, :1]
+        for _ in range(stages)
+    )
+    manager = SimpleNamespace(
+        kv_cache_map={},
+        tokens_per_block=page,
+        max_blocks_per_seq=width,
+        layer_to_pool_mapping_dict={0: 0},
+        layer_offsets={layer: 0 for layer in range(stages)},
+        get_layer_page_index_scale=lambda layer: 1,
+        _get_cache_view_page_stride=lambda scale, count: 1,
+        draft_page_table_prepared=lambda request_ids: False,
+    )
+    initial = dict(
+        _ctx_len=torch.randint(0, 900, (slot_count,), device=device),
+        _valid_len=torch.randint(0, 129, (slot_count,), device=device),
+        _position_initialized=torch.rand(slot_count, device=device) < 0.5,
+        _draft_rings=torch.randn(slot_count, stages, 128, 512, device=device, dtype=torch.bfloat16),
+    )
+
+    def worker(fused):
+        storage = torch.zeros((slot_count + rows, width), dtype=torch.int32, device=device)
+        state = SimpleNamespace(
+            _draft_kv_manager=manager,
+            _draft_reuse_policy=ReusePolicy.PRIVATE,
+            _graph_dummy_id_floor=1 << 60,
+            _req_to_slot={},
+            _free_slots=deque(range(scratch)),
+            _managed_residency={},
+            _chunking_ids=set(),
+            _scratch_slot=scratch,
+            _win=128,
+            _draft_layer_ids=tuple(range(stages)),
+            _batch_to_slot=torch.full((rows,), scratch, device=device),
+            _draft_capacities=torch.zeros(rows, dtype=torch.long, device=device),
+            _draft_table_storage=storage,
+            _draft_slot_block_tables=storage[:slot_count],
+            _draft_fallback_block_tables=storage[slot_count:],
+            _draft_block_tables=storage[slot_count:],
+            _draft_managed_block_tables=torch.zeros(
+                (rows, width), dtype=torch.int32, device=device
+            ),
+            _draft_ring_tables=torch.full((rows, width), scratch, dtype=torch.int32, device=device),
+            _draft_page_versions={},
+            _draft_page_indices={},
+            _draft_prepared_batch=None,
+            _draft_page_pools=None,
+            _host_slots=torch.empty(rows, dtype=torch.long),
+            _host_capacities=torch.empty(rows, dtype=torch.long),
+            _uploaded_slots=None,
+            _uploaded_capacities=None,
+            _table_slots=None,
+            _ring_table_slots=None,
+            _draft_metadata_host_buffers=[],
+            _draft_updates_device=None,
+            _draft_indices_device=None,
+            _confidence_logits=None,
+            _kv_windows=None,
+            _ring_pending=set(),
+            _position_cap=cap,
+            _draft_kv_buffers=buffers,
+            _slot_fills={},
+            _ring_fill=None,
+            _page_stage=None,
+            _pending_stage=None,
+            **{name: tensor.clone() for name, tensor in initial.items()},
+        )
+        state._slot_upload = device_copy.DeviceCopyBuffer(
+            state._batch_to_slot, site=DSparkCopySite.REQUEST_SLOTS
+        )
+        state._capacity_upload = device_copy.DeviceCopyBuffer(
+            state._draft_capacities, site=DSparkCopySite.PAGE_CAPACITIES
+        )
+        for name in ("_assign_slot", "_clear_slot", "_page_indices", "_draft_pools"):
+            setattr(state, name, getattr(DSv41DSparkWorker, name).__get__(state))
+        if fused:
+            state._ring_fill = RingFill.create(state._draft_rings, buffers)
+            assert state._ring_fill is not None
+        return state
+
+    fused, plain = worker(True), worker(False)
+    launches = []
+    ring_fill = fused._ring_fill
+    fused._ring_fill = lambda *args: launches.append((len(args[1]), len(args[2]))) or ring_fill(
+        *args
+    )
+    free_pages = list(range(96))
+    rng.shuffle(free_pages)
+    active, next_id = [], 1
+
+    def admit(history):
+        nonlocal next_id
+        blocks = history // page + 1
+        cache = SimpleNamespace(
+            history_length=history,
+            page_storage_version=0,
+            num_blocks=blocks,
+            is_active=True,
+            pages=[free_pages.pop() for _ in range(blocks)],
+        )
+        cache.get_base_page_indices = lambda pool, cache=cache: list(cache.pages)
+        manager.kv_cache_map[next_id] = cache
+        next_id += 1
+        return next_id - 1
+
+    def prepare(request_ids, num_contexts):
+        for state in (fused, plain):
+            DSv41DSparkWorker._prepare_page_tables(state, request_ids, num_contexts)
+            DSv41DSparkWorker._sync_page_mirror(state, request_ids, num_contexts)
+        for name in (
+            "_draft_rings",
+            "_ctx_len",
+            "_valid_len",
+            "_position_initialized",
+            "_draft_slot_block_tables",
+            "_draft_block_tables",
+            "_batch_to_slot",
+            "_draft_capacities",
+            "_draft_ring_tables",
+        ):
+            assert torch.equal(getattr(fused, name), getattr(plain, name)), (step, name)
+
+    for step in range(40):
+        context = []
+        if len(active) < rows - 1 and (not active or rng.random() < 0.4):
+            # Joins go first, as the executor orders new requests.
+            active.insert(0, admit(rng.randrange(1, 3 * page + 60)))
+        if len(active) < rows - 1 and rng.random() < 0.15:
+            context = [admit(rng.randrange(1, 2 * page))]
+        elif active and rng.random() < 0.15:
+            context = [active.pop(rng.randrange(len(active)))]
+        if len(active) > 1 and rng.random() < 0.15:
+            done = active.pop(rng.randrange(len(active)))
+            free_pages.extend(manager.kv_cache_map.pop(done).pages)
+        prepare(context + active, len(context))
+        active = context + active
+        # Each request's draft decode moves its window on the device, then it commits tokens.
+        for rid in active:
+            cache = manager.kv_cache_map[rid]
+            cache.history_length += rng.randrange(1, 5)
+            while cache.history_length >= cache.num_blocks * page:
+                cache.pages.append(free_pages.pop())
+                cache.num_blocks += 1
+                cache.page_storage_version += 1
+            for state in (fused, plain):
+                slot = state._req_to_slot[rid]
+                state._ctx_len[slot] = cache.history_length
+                state._valid_len[slot] = min(cache.history_length, 128)
+    assert any(rings and fills for rings, fills in launches), launches
+    assert any(rings and not fills for rings, fills in launches), launches
+
+
+@pytest.mark.parametrize("ring_fill", [False, True], ids=["mirror", "ring_fill"])
+def test_page_table_stage_matches_separate_uploads(ring_fill):
+    """Steps that stage the uploads in one launch (with the ring tables and ring fill in it) build the
+    same slots, tables, capacities, rings and window state as the separate uploads and ring fill, through
+    joins, leaves, moved rows, page crossings, version-only changes, page moves, padding, suspends and
+    context chunks."""
+    import random
+    from collections import deque
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor import device_copy
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSparkCopySite, DSv41DSparkWorker
+    from tensorrt_llm._torch.speculative.dspark_v41_ring import RingFill
+    from tensorrt_llm._torch.speculative.dspark_v41_tables import PageTableStage
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, ReusePolicy
+
+    rng = random.Random(11)
+    torch.manual_seed(11)
+    device = "cuda"
+    stages, rows, width, page, floor = 2, 12, 24, 128, 1 << 40
+    slot_count = rows + 2
+    scratch = slot_count - 1
+    buffers = tuple(
+        torch.randn(400, 2, 1, page, 512, device=device, dtype=torch.bfloat16)[:, :1]
+        for _ in range(stages)
+    )
+    manager = SimpleNamespace(
+        kv_cache_map={},
+        tokens_per_block=page,
+        max_blocks_per_seq=width,
+        layer_to_pool_mapping_dict={0: 0},
+        layer_offsets={layer: 0 for layer in range(stages)},
+        get_layer_page_index_scale=lambda layer: 1,
+        _get_cache_view_page_stride=lambda scale, count: 1,
+        draft_page_table_prepared=lambda request_ids: False,
+    )
+    free_pages = list(range(400))
+    rng.shuffle(free_pages)
+
+    class Cache:
+        """KvCache stand-in: its page-storage version changes with every page index, block count and
+        history block, and on suspend."""
+
+        def __init__(self, history):
+            self.storage = np.full(width, BAD_PAGE_INDEX, dtype=np.int32)
+            self.history_length, self.num_blocks = 0, 0
+            self.page_storage_version, self.is_active = 0, True
+            self.advance(history)
+
+        def get_base_page_indices(self, pool):
+            return self.storage
+
+        def advance(self, tokens):
+            block = self.history_length // page
+            self.history_length += tokens
+            if self.history_length // page != block:
+                self.page_storage_version += 1
+            while self.history_length + 4 > self.num_blocks * page:
+                self.storage[self.num_blocks] = free_pages.pop()
+                self.num_blocks += 1
+                self.page_storage_version += 1
+
+    def worker(full):
+        storage = torch.zeros((slot_count + rows, width), dtype=torch.int32, device=device)
+        state = SimpleNamespace(
+            _draft_kv_manager=manager,
+            _draft_reuse_policy=ReusePolicy.PRIVATE,
+            _graph_dummy_id_floor=floor,
+            _req_to_slot={},
+            _free_slots=deque(range(scratch)),
+            _managed_residency={},
+            _chunking_ids=set(),
+            _scratch_slot=scratch,
+            _win=128,
+            _draft_layer_ids=tuple(range(stages)),
+            _batch_to_slot=torch.full((rows,), scratch, device=device),
+            _draft_capacities=torch.zeros(rows, dtype=torch.long, device=device),
+            _draft_table_storage=storage,
+            _draft_slot_block_tables=storage[:slot_count],
+            _draft_fallback_block_tables=storage[slot_count:],
+            _draft_block_tables=storage[slot_count:],
+            _draft_managed_block_tables=torch.zeros(
+                (rows, width), dtype=torch.int32, device=device
+            ),
+            _draft_ring_tables=torch.full((rows, width), scratch, dtype=torch.int32, device=device),
+            _draft_page_versions={},
+            _draft_page_indices={},
+            _draft_prepared_batch=None,
+            _draft_page_pools=None,
+            _host_slots=torch.empty(rows, dtype=torch.long),
+            _host_capacities=torch.empty(rows, dtype=torch.long),
+            _stage_side=False,
+            _uploaded_slots=None,
+            _uploaded_capacities=None,
+            _table_slots=None,
+            _ring_table_slots=None,
+            _draft_metadata_host_buffers=[],
+            _draft_updates_device=None,
+            _draft_indices_device=None,
+            _confidence_logits=None,
+            _kv_windows=None,
+            _ring_pending=set(),
+            _position_cap=None,
+            _draft_kv_buffers=buffers,
+            _slot_fills={},
+            _ring_fill=None,
+            _page_stage=None,
+            _pending_stage=None,
+            _ctx_len=torch.zeros(slot_count, dtype=torch.long, device=device),
+            _valid_len=torch.zeros(slot_count, dtype=torch.long, device=device),
+            _position_initialized=torch.zeros(slot_count, dtype=torch.bool, device=device),
+            _draft_rings=torch.zeros(
+                slot_count, stages, 128, 512, device=device, dtype=torch.bfloat16
+            ),
+        )
+        state._slot_upload = device_copy.DeviceCopyBuffer(
+            state._batch_to_slot, site=DSparkCopySite.REQUEST_SLOTS
+        )
+        state._capacity_upload = device_copy.DeviceCopyBuffer(
+            state._draft_capacities, site=DSparkCopySite.PAGE_CAPACITIES
+        )
+        for name in (
+            "_assign_slot",
+            "_clear_slot",
+            "_page_indices",
+            "_draft_pools",
+            "_stage_tables",
+            "_stage_page_tables",
+            "_page_row_buffer",
+            "_tables_uploaded",
+            "_launch_page_stage",
+        ):
+            setattr(state, name, getattr(DSv41DSparkWorker, name).__get__(state))
+        if ring_fill:
+            state._ring_fill = RingFill.create(state._draft_rings, buffers)
+            assert state._ring_fill is not None
+        if not full:
+            ring = None
+            if ring_fill:
+                ring = (
+                    state._ring_fill,
+                    state._draft_rings,
+                    state._draft_ring_tables,
+                    state._ctx_len,
+                    state._valid_len,
+                    state._position_initialized,
+                )
+            state._page_stage = PageTableStage.create(
+                state._draft_table_storage,
+                state._batch_to_slot,
+                state._draft_capacities,
+                state._draft_fallback_block_tables,
+                ring,
+            )
+            assert state._page_stage is not None and state._page_stage.fuses_ring == ring_fill
+        return state
+
+    full, fast = worker(True), worker(False)
+
+    active, paused, next_id = [], set(), 1
+    for step in range(160):
+        context = []
+        if len(active) < rows - 2 and (not active or rng.random() < 0.35):
+            cache = Cache(rng.randrange(1, 6 * page))
+            manager.kv_cache_map[next_id] = cache
+            # Joins usually go first; anywhere else moves the rows after them.
+            active.insert(0 if rng.random() < 0.7 else rng.randrange(len(active) + 1), next_id)
+            next_id += 1
+        if len(active) > 2 and rng.random() < 0.3:
+            done = active.pop(rng.randrange(len(active)))
+            paused.discard(done)
+            cache = manager.kv_cache_map.pop(done)
+            cache.page_storage_version += 1
+            free_pages.extend(int(page) for page in cache.storage[: cache.num_blocks])
+        if len(active) > 3 and rng.random() < 0.15:
+            i, j = rng.randrange(len(active)), rng.randrange(len(active))
+            active[i], active[j] = active[j], active[i]
+        if active and rng.random() < 0.3:
+            # Another life cycle's pages changed: a new version for the same draft window.
+            manager.kv_cache_map[rng.choice(active)].page_storage_version += 1
+        if active and rng.random() < 0.1:
+            cache = manager.kv_cache_map[rng.choice(active)]
+            cache.storage[cache.num_blocks - 1] = free_pages.pop()
+            cache.page_storage_version += 1
+        if active and rng.random() < 0.05:
+            rid = rng.choice(active)
+            cache = manager.kv_cache_map[rid]
+            cache.is_active = rid in paused
+            paused.symmetric_difference_update((rid,))
+            cache.page_storage_version += 1
+        live = [rid for rid in active if rid not in paused]
+        if live and rng.random() < 0.08:
+            context = [rng.choice(live)]
+        padding = [floor + 5] * rng.choice([0, 0, 1, 3])
+        request_ids = context + [rid for rid in active if rid not in context] + padding
+        if len(request_ids) > rows:
+            request_ids = request_ids[:rows]
+        for state in (full, fast):
+            DSv41DSparkWorker._prepare_page_tables(state, request_ids, len(context))
+        for name in (
+            "_req_to_slot",
+            "_free_slots",
+            "_draft_page_indices",
+            "_slot_fills",
+            "_ring_pending",
+        ):
+            assert getattr(full, name) == getattr(fast, name), (step, name)
+        assert full._managed_residency == fast._managed_residency, step
+        for state in (full, fast):
+            DSv41DSparkWorker._sync_page_mirror(state, request_ids, len(context))
+        assert fast._pending_stage is None, step
+        for name in (
+            "_uploaded_slots",
+            "_table_slots",
+            "_ring_table_slots",
+            "_ring_pending",
+        ):
+            assert getattr(full, name) == getattr(fast, name), (step, name)
+        for name in (
+            "_batch_to_slot",
+            "_draft_capacities",
+            "_draft_slot_block_tables",
+            "_draft_block_tables",
+            "_draft_ring_tables",
+            "_draft_rings",
+            "_ctx_len",
+            "_valid_len",
+            "_position_initialized",
+        ):
+            assert torch.equal(getattr(full, name), getattr(fast, name)), (step, name)
+        # Each request's draft decode moves its window on the device, then it commits tokens.
+        for rid in live:
+            cache = manager.kv_cache_map[rid]
+            cache.advance(rng.randrange(1, 5))
+            for state in (full, fast):
+                slot = state._req_to_slot.get(rid)
+                if slot is not None:
+                    state._ctx_len[slot] = cache.history_length
+                    state._valid_len[slot] = min(cache.history_length, 128)

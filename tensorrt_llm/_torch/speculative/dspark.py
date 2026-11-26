@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, List, Optional
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import is_sm_100f, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -65,7 +65,7 @@ _ONE_WARP_MAX_DRAFT_LEN = 31
 
 def _backfills_main_kv() -> bool:
     """Whether the forked back-fill also writes the bonus rows' main-KV frames."""
-    return is_blackwell_datacenter()
+    return is_sm_100f()
 
 
 # Unscored-slot fill: sigmoid saturates to 1.0, so an unwritten row schedules
@@ -352,6 +352,21 @@ class DSparkSpecMetadata(SpecMetadata):
                     non_blocking=True,
                 )
                 worker._host_batch_to_slot = slots
+        # Paged drafters (V4.1) keep no rolling windows but still force promoted rows.
+        if (
+            worker is not None
+            and getattr(self, "force_promoted_rows", False)
+            and worker._forced_rows is not None
+        ):
+            num_contexts = max(0, len(self.request_ids) - self.num_generations)
+            promoted = self.promoted_request_ids
+            forced = [rid in promoted for rid in self.request_ids[num_contexts:]]
+            if forced != worker._host_forced_rows:
+                worker._forced_rows[: len(forced)].copy_(
+                    torch.tensor(forced, dtype=torch.bool, pin_memory=prefer_pinned()),
+                    non_blocking=True,
+                )
+                worker._host_forced_rows = forced
 
     def is_layer_capture(self, layer_id: int) -> bool:
         return layer_id in self._capture_layer_set
@@ -536,6 +551,10 @@ class DSv4DSparkWorker(SpecWorkerBase):
         self._req_to_slot = {}  # request_id -> slot index
         self._free_slots = deque()  # available slot indices
         self._batch_to_slot: Optional[torch.Tensor] = None  # [max_batch] long, cuda
+        # Per generation row, whether it is a promoted context row whose drafts are prompt tokens
+        # (set in prepare() like _batch_to_slot); [max_batch] bool, cuda.
+        self._forced_rows: Optional[torch.Tensor] = None
+        self._host_forced_rows: list[bool] = []
         # Index of the throwaway "scratch" window row that absorbs padded /
         # unknown request IDs (set in ``_lazy_init`` to ``max_batch``); it is
         # never handed out through ``_free_slots``.
@@ -753,6 +772,9 @@ class DSv4DSparkWorker(SpecWorkerBase):
         every member, gathered with their sampling parameters."""
         group = self.group_verify
         if group is None:
+            fused = self._head_with_sampling(lm_head, spec_metadata)
+            if fused is not None:
+                return fused
             return super().vocab_sharded_head(lm_head, spec_metadata)
         params = (None, None, None)
         if spec_metadata.is_all_temperature_only:
@@ -760,6 +782,27 @@ class DSv4DSparkWorker(SpecWorkerBase):
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
             params = (spec_metadata.temperatures[:rows], seeds, offsets)
         return lambda normalized: group.logits(normalized, *params)
+
+    def _head_with_sampling(self, lm_head: nn.Module, spec_metadata):
+        """This rank's BF16 head fused with the sharded sampling: the head gives the target tokens
+        ``[rows, 1]`` instead of logits; None where it does not apply."""
+        sampler = self._vocab_sharded_sampler
+        rows = spec_metadata.gather_ids.shape[0]
+        if (
+            getattr(lm_head, "bias", None) is not None
+            or lm_head.output_dtype not in (None, torch.bfloat16)
+            or not sampler.supports_head(lm_head.weight, rows)
+        ):
+            return None
+        params = {}
+        if spec_metadata.is_all_temperature_only:
+            seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
+            params = dict(
+                temperatures=spec_metadata.temperatures[:rows], seeds=seeds, offsets=offsets
+            )
+        return lambda normalized: sampler.sample_head(
+            normalized.contiguous(), lm_head.weight, **params
+        ).view(-1, 1)
 
     def _publish_position_ceiling(self, draft_model, attn_metadata, block_size: int) -> None:
         """Size the drafter's RoPE table from the runtime bound, and bound positions by it.
@@ -859,6 +902,8 @@ class DSv4DSparkWorker(SpecWorkerBase):
             )
             # The prefix of _batch_to_slot that prepare() last wrote.
             self._host_batch_to_slot = []
+            self._forced_rows = torch.zeros(num_slots, dtype=torch.bool, device="cuda")
+            self._host_forced_rows = []
             if self.return_confidence:
                 # Neutral fill = large positive logit (sigmoid ~ 1.0):
                 # unscored slots fail safe by verifying the full block. The
@@ -1165,13 +1210,15 @@ class DSv4DSparkWorker(SpecWorkerBase):
         spec_metadata: "DSparkSpecMetadata",
         vocab_sharded: bool = False,
         prepare: Optional[tuple] = None,
+        forced: Optional[torch.Tensor] = None,
     ):
         """``sample_and_accept_draft_tokens`` through ``dspark_strict_accept`` (which also takes
         the greedy argmax), or None where it does not apply (``_fused_accept_applies``).
 
         With ``vocab_sharded`` the logits are this rank's LM-head columns. With ``prepare``
         (``(position_ids, num_rows)`` of the step) the same launch also runs
-        ``_advance_generation_state``, whose results follow the acceptance's.
+        ``_advance_generation_state``, whose results follow the acceptance's. Rows set in
+        ``forced`` accept every draft.
         """
         num_gens = attn_metadata.num_seqs
         K = spec_metadata.runtime_draft_len
@@ -1191,7 +1238,10 @@ class DSv4DSparkWorker(SpecWorkerBase):
 
         device = logits.device
         draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, num_gens, device)
-        if group is not None:
+        if vocab_sharded and not logits.is_floating_point():
+            # The head sampled them (_head_with_sampling).
+            target_tokens = logits.view(-1)
+        elif group is not None:
             target_tokens = group.sample(logits)
         elif vocab_sharded and spec_metadata.is_all_temperature_only:
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
@@ -1229,7 +1279,7 @@ class DSv4DSparkWorker(SpecWorkerBase):
             ),
         )
         if prepare is None:
-            return dspark_strict_accept(target_tokens, draft_tokens, **force)
+            return dspark_strict_accept(target_tokens, draft_tokens, forced=forced, **force)
         position_ids, num_rows = prepare
         return dspark_accept_prepare(
             target_tokens,
@@ -1244,6 +1294,7 @@ class DSv4DSparkWorker(SpecWorkerBase):
             scratch_slot=self._scratch_slot,
             window=self._win,
             position_cap=self._position_cap,
+            forced=forced,
             **force,
         )
 
@@ -1333,6 +1384,11 @@ class DSv4DSparkWorker(SpecWorkerBase):
             done = torch.cuda.Event()
             done.record(side)
         self._prep_fork = (spec_metadata, num_gens, width, main_x, kv, done)
+
+    def _backfill_writes_main_kv(self) -> bool:
+        """Whether the forked back-fill projects every verified row and writes the bonus rows'
+        main-KV frames into the rolling windows."""
+        return _backfills_main_kv() and self._kv_windows is not None
 
     def _join_prep_fork(self) -> None:
         """Make the current stream wait for a pending forked projection and drop it."""
@@ -1831,17 +1887,29 @@ class DSv4DSparkWorker(SpecWorkerBase):
             if spec_metadata.runtime_draft_len != K or captured is None
             else (position_ids, captured.shape[0])
         )
+        # Promoted context rows verify prompt tokens: every draft is accepted.
+        forced = (
+            self._forced_rows[:num_gens]
+            if getattr(spec_metadata, "force_promoted_rows", False)
+            and num_gens
+            and self._forced_rows is not None
+            else None
+        )
+        forced_width = spec_metadata.runtime_draft_len + 1
         accepted = self._fused_accept(
             logits,
             attn_metadata,
             spec_metadata,
             vocab_sharded=vocab_sharded_logits,
             prepare=prepare,
+            forced=forced,
         )
         if accepted is None:
             if vocab_sharded_logits:
                 raise RuntimeError("Vocabulary-sharded target logits need the fused acceptance")
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
+            if forced is not None:
+                accepted[1][num_contexts:].masked_fill_(forced, forced_width)
         accepted_tokens, num_accepted_tokens = accepted[:2]
         prepared = accepted[2:] or None
 
@@ -1878,7 +1946,7 @@ class DSv4DSparkWorker(SpecWorkerBase):
         markov_next = (
             num_contexts == 0
             and num_gens > 0
-            and is_blackwell_datacenter()
+            and is_sm_100f()
             and hasattr(draft_model, "take_next_new_tokens")
         )
         if num_gens > 0:
@@ -1935,6 +2003,15 @@ class DSv4DSparkWorker(SpecWorkerBase):
                 draft_model.run_moe_lockstep_noop(all_rank_draft_tokens, accepted_tokens.device)
             gen_draft_tokens = torch.empty((0, K), dtype=torch.int32, device="cuda")
             gen_vocab = None
+
+        if forced is not None:
+            # Having drafted from the whole row, a forced row emits only its bonus token, like a
+            # final context chunk.
+            gen_tokens = accepted_tokens[num_contexts:]
+            gen_tokens[:, 0] = torch.where(
+                forced, gen_tokens[:, forced_width - 1], gen_tokens[:, 0]
+            )
+            num_accepted_tokens[num_contexts:].masked_fill_(forced, 1)
 
         # Context requests are not drafted by the block worker (zero placeholder
         # token); fill their draft-prob slot rows with a legal one-hot so they are

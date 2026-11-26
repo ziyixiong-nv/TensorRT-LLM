@@ -42,6 +42,7 @@ def _metadata(**overrides):
         shard_temperature_only_graphs=True,
         use_rejection_sampling=False,
         enable_penalty=False,
+        promoted_request_ids=frozenset(),
     )
     fields.update(overrides)
     return types.SimpleNamespace(**fields)

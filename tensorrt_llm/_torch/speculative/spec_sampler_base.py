@@ -23,14 +23,18 @@ requests host-side. Buffer shapes derive entirely from ``TorchSampler.Args``.
 """
 
 import math
+import operator
+import os
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
 import torch
 
 from ..._device_copy import DeviceCopyBuffer
 from ..._utils import current_cuda_stream, prefer_pinned
 from ...bindings.executor import FinishReason
+from ...bindings.internal import batch_manager as native_batch_manager
 from ...sampling_params import SamplingParams
 from ..kernels.spec_step_copies import op as spec_step_copies
 from ..modules.multi_stream_utils import _record_stream
@@ -53,6 +57,10 @@ from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits
 from .spec_store_scatter import spec_store_scatter
+
+_EFFECTIVE_DRAFT_LEN = operator.attrgetter("py_draft_tokens_effective_len")
+_DRAFT_TOKENS = operator.attrgetter("py_draft_tokens")
+_SEQ_SLOT = operator.attrgetter("py_seq_slot")
 
 # Rejection messages for the sampling features the one-model speculative path
 # cannot honor. They are module constants because two places raise them: the
@@ -311,6 +319,10 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     # Keep the stored rows' slot ids in a device buffer re-uploaded only when they change
     # (RuntimeHooks.spec_small_h2d).
     static_slot_ids: bool = False
+    # TLLM_LEAN_REQUEST_LOOPS: update_requests takes _update_requests_lean.
+    _lean_update: bool = False
+    # Its batched native form (spec_update_requests), when the bindings have it.
+    _native_update = None
     _slot_ids_host: Optional[list[int]] = None
     _slot_ids_cuda: Optional[torch.Tensor] = None
     # Set where the engine's steady MTP prepare reads a step's output rows: the store update then
@@ -519,6 +531,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         self._fused_sampling = fused_sampling
         self._logit_edits_unsupported = logit_edits_unsupported
         self._async_worker_init(args.enable_async_worker)
+        self._lean_update = os.environ.get("TLLM_LEAN_REQUEST_LOOPS", "0") == "1"
+        if self._lean_update:
+            self._native_update = getattr(native_batch_manager, "spec_update_requests", None)
         self.mapping = None
         self.max_seq_len = args.max_seq_len
         # Wire width minus one: the number of draft slots the target verifies
@@ -541,6 +556,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         self._store_scatter: Optional[spec_step_copies.SlotScatter] = None
         self._slot_table_buffer: Optional[DeviceCopyBuffer] = None
         self._slot_table_slots: Optional[list[int]] = None
+        # Pinned rows the slot table is copied from, each with the event of its last copy.
+        self._slot_table_staging: list[tuple[torch.Tensor, torch.cuda.Event]] = []
         if spec_step_copies.slot_scatter_supported():
             self._store_scatter = spec_step_copies.SlotScatter()
             self._slot_table_buffer = DeviceCopyBuffer(
@@ -642,6 +659,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         - Next iteration draft tokens
         """
         assert isinstance(state, SampleStateSpec)
+        if self._lean_update is True:
+            self._update_requests_lean(state)
+            return
 
         state.sampler_event.synchronize()
         new_tokens = state.host.new_tokens.tolist()
@@ -713,6 +733,95 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
 
+    def _update_requests_lean(self, state: SampleStateSpec) -> None:
+        """update_requests converting only the live requests' rows, with one state read per request."""
+        state.sampler_event.synchronize()
+        host = state.host
+        beam_idx = DEFAULT_BEAM_IDX
+        runtime_draft_len = getattr(state, "runtime_draft_len", self.draft_len)
+        native_update = self._native_update
+        if native_update is not None and native_update(
+            state.requests,
+            host.new_tokens,
+            host.new_tokens_lens,
+            host.next_draft_tokens,
+            host.verify_lens,
+            state.draft_lens,
+            runtime_draft_len,
+            self.max_accepted_path_len,
+            self.max_seq_len,
+            meet_stop_token_criteria,
+        ):
+            return
+        max_accepted_path_len = self.max_accepted_path_len
+        draft_lens = state.draft_lens
+        # Updating one request never changes another's state, so one read per request serves both passes.
+        complete = LlmRequestState.GENERATION_COMPLETE.value
+        live = [
+            (index, request)
+            for index, request in enumerate(state.requests)
+            if request.state_value != complete
+        ]
+        # The stores hold a row per slot; take the live requests' rows, in live order.
+        slots = np.array([request.py_seq_slot for _, request in live], dtype=np.intp)
+        token_rows = host.new_tokens.numpy()[:, slots, beam_idx].T.tolist()
+        new_tokens_lens_list = host.new_tokens_lens.numpy()[slots].tolist()
+        next_drafts = host.next_draft_tokens.numpy()[slots, :runtime_draft_len].tolist()
+        token_windows = host.verify_lens.tolist() if host.verify_lens is not None else None
+
+        if token_windows is not None:
+            max_window = runtime_draft_len + 1
+            for (request_index, _), num_new_tokens in zip(live, new_tokens_lens_list):
+                token_window = token_windows[request_index]
+                max_new_tokens = min(token_window, max_accepted_path_len)
+                if draft_lens is not None:
+                    max_new_tokens = min(max_new_tokens, draft_lens[request_index] + 1)
+                if not 1 <= token_window <= max_window or not (
+                    1 <= num_new_tokens <= max_new_tokens
+                ):
+                    raise ValueError(
+                        "executed verify_lens must be positive and new_tokens_lens must fit "
+                        "the executed window, original proposals, and token storage"
+                    )
+
+        max_seq_len = self.max_seq_len
+        for (req_idx, req), num_new_tokens, row, next_draft in zip(
+            live, new_tokens_lens_list, token_rows, next_drafts
+        ):
+            assert num_new_tokens <= max_accepted_path_len, (
+                f"accepted {num_new_tokens} tokens in one step, but new_tokens is "
+                f"sized for {max_accepted_path_len}"
+            )
+            end_id = req.py_end_id
+            num_tokens = req.get_num_tokens(beam_idx)
+            room = min(
+                req.py_max_new_tokens - (num_tokens - req.py_orig_prompt_len),
+                max_seq_len - num_tokens,
+            )
+            stop_words = req.py_stop_words_list
+            for i in range(num_new_tokens):
+                new_token = row[i]
+                req.add_new_token(new_token, beam_idx)
+                if new_token == end_id:
+                    req.finish_by(FinishReason.END_ID, beam_idx)
+                    break
+                if i + 1 >= room:
+                    req.finish_by(FinishReason.LENGTH, beam_idx)
+                    break
+                if stop_words and meet_stop_token_criteria(req, new_token, beam_idx):
+                    req.finish_by(FinishReason.STOP_WORDS, beam_idx)
+                    break
+            num_accepted = num_new_tokens - 1
+            req.py_num_accepted_draft_tokens = num_accepted
+            verified_len = (
+                token_windows[req_idx] - 1 if token_windows is not None else runtime_draft_len
+            )
+            drafted_len = draft_lens[req_idx] if draft_lens is not None else 0
+            req.py_num_draft_tokens_verified = min(drafted_len, verified_len)
+            req.py_rewind_len = verified_len - num_accepted
+            req.py_draft_tokens = next_draft
+            req.py_decoding_iter += 1
+
     def _scatter_to_stores(
         self, outputs: dict[str, torch.Tensor], num_skip: int, slots: list[int]
     ) -> None:
@@ -780,6 +889,29 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             self.store.next_draft_tokens,
         )
 
+    def _upload_slot_table(self, slots: list[int]) -> None:
+        """Copy the batch's slots into the slot table on the current stream, from a pinned row whose
+        previous copy has finished."""
+        staging = next((entry for entry in self._slot_table_staging if entry[1].query()), None)
+        if staging is None:
+            staging = (
+                torch.empty(
+                    self._slot_table_buffer.tensor.numel(),
+                    dtype=torch.int32,
+                    pin_memory=prefer_pinned(),
+                ),
+                torch.cuda.Event(),
+            )
+            self._slot_table_staging.append(staging)
+        host, copied = staging
+        count = len(slots)
+        host.numpy()[:count] = slots
+        self._slot_table_buffer.tensor[:count].copy_(host[:count], non_blocking=True)
+        copied.record()
+        # The table no longer holds the host values the buffer last recorded.
+        self._slot_table_buffer.invalidate()
+        self._slot_table_slots = slots
+
     def _scatter_on_side_stream(
         self, outputs: dict[str, torch.Tensor], num_skip: int, slots: list[int]
     ) -> bool:
@@ -791,8 +923,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         with self._d2h_side_stream_ctx:
             # A step whose batch is unchanged leaves the slot table as it is.
             if slots != self._slot_table_slots:
-                self._slot_table_buffer.update(torch.tensor(slots, dtype=torch.int32))
-                self._slot_table_slots = slots
+                self._upload_slot_table(slots)
             scattered = self._store_scatter.scatter(
                 outputs,
                 num_skip,
@@ -847,12 +978,19 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         # graphs before the forward, so prefer the pre-padding count the
         # drafter recorded; min() guards against a stale count when the
         # buffer was since cleared (e.g. speculation dynamically disabled).
-        draft_lens = [
-            min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
-            if r.py_draft_tokens_effective_len is not None
-            else get_draft_token_length(r)
-            for r in sampling_requests
-        ]
+        draft_lens = None
+        if list(map(_EFFECTIVE_DRAFT_LEN, sampling_requests)).count(None) == len(sampling_requests):
+            try:
+                draft_lens = list(map(len, map(_DRAFT_TOKENS, sampling_requests)))
+            except TypeError:
+                pass  # a request without draft tokens; the general form counts it as 0
+        if draft_lens is None:
+            draft_lens = [
+                min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
+                if r.py_draft_tokens_effective_len is not None
+                else get_draft_token_length(r)
+                for r in sampling_requests
+            ]
 
         num_sampling_requests = len(sampling_requests)
         o_verify_lens = outputs.get("verify_lens")
@@ -892,7 +1030,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             o_verify_lens = o_verify_lens[num_skip : num_skip + num_sampling_requests]
 
         runtime_draft_len = outputs["next_draft_tokens"].shape[1]
-        slots = [r.py_seq_slot for r in sampling_requests]
+        slots = list(map(_SEQ_SLOT, sampling_requests))
         step_fold = self.spec_step_fold
         stores_ready, rows = None, None
         scattered = False
@@ -927,8 +1065,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if not scattered and step_fold is None and self._store_scatter is not None:
             # A step whose batch is unchanged leaves the slot table as it is.
             if slots != self._slot_table_slots:
-                self._slot_table_buffer.update(torch.tensor(slots, dtype=torch.int32))
-                self._slot_table_slots = slots
+                self._upload_slot_table(slots)
             scattered = self._store_scatter.scatter(
                 outputs,
                 num_skip,

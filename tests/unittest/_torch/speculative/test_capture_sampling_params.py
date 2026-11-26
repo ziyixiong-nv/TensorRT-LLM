@@ -127,6 +127,7 @@ def _fake_meta():
         greedy_graphs=True,
         shard_temperature_only_graphs=True,
         _sampling_scan_cache=None,
+        promoted_request_ids=frozenset(),
     )
 
 
@@ -265,6 +266,7 @@ def _populate_meta(mode, draft_len=1):
         greedy_graphs=True,
         shard_temperature_only_graphs=True,
         _sampling_scan_cache=None,
+        promoted_request_ids=frozenset(),
         max_num_requests=4,
         max_draft_len=draft_len,
         max_total_draft_tokens=draft_len,

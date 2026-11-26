@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inputs of a DSpark back-fill that also writes the bonus rows' main-KV frames, in one launch."""
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -121,3 +123,67 @@ def main_kv_backfill_positions(
             num_warps=1,
         )
     return positions, valid
+
+
+@triton.jit
+def _verify_frames_kernel(
+    slots_ptr,
+    ctx_len_ptr,
+    initialized_ptr,
+    positions_ptr,
+    frames_ptr,
+    valid_ptr,
+    gen_start,
+    scratch,
+    cap,
+    WIDTH: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+    CAPPED: tl.constexpr,
+):
+    g = tl.program_id(0)
+    slot = tl.load(slots_ptr + g).to(tl.int64)
+    old = tl.load(positions_ptr + gen_start + g * WIDTH).to(tl.int64)
+    # The acceptance resets the scratch slot before reading it.
+    if slot != scratch:
+        if tl.load(initialized_ptr + slot) != 0:
+            old = tl.load(ctx_len_ptr + slot).to(tl.int64)
+    j = tl.arange(0, WIDTH_PAD)
+    live = j < WIDTH
+    frames = old + 1 + j
+    if CAPPED:
+        frames = tl.minimum(frames, cap)
+    tl.store(frames_ptr + g * WIDTH + j, frames, mask=live)
+    tl.store(valid_ptr + g * WIDTH + j, live.to(tl.int8), mask=live)
+
+
+def verify_frames(
+    slots: torch.Tensor,
+    ctx_len: torch.Tensor,
+    initialized: torch.Tensor,
+    positions: torch.Tensor,
+    gen_start: int,
+    width: int,
+    scratch: int,
+    position_cap: Optional[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RoPE frames ``[G, width]`` of every verified row, as the acceptance numbers the accepted ones
+    (read before it advances the slots), and an all-true mask."""
+    gens = slots.shape[0]
+    frames = torch.empty((gens, width), dtype=torch.int64, device=slots.device)
+    valid = torch.empty((gens, width), dtype=torch.bool, device=slots.device)
+    if gens:
+        _verify_frames_kernel[(gens,)](
+            slots,
+            ctx_len,
+            initialized,
+            positions,
+            frames,
+            valid.view(torch.int8),
+            gen_start,
+            scratch,
+            0 if position_cap is None else position_cap,
+            WIDTH=width,
+            WIDTH_PAD=triton.next_power_of_2(width),
+            CAPPED=position_cap is not None,
+        )
+    return frames, valid

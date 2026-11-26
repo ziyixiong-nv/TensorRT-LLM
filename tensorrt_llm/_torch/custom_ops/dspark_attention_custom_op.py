@@ -3,6 +3,8 @@
 
 """Paged DSpark attention and Rubin FP8 projection operators."""
 
+import functools
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Tuple
@@ -16,6 +18,11 @@ from cutlass.cute.typing import Numeric, Pointer, Type
 from ..._utils import get_sm_version
 from ...logger import logger
 from ..attention.kernels.blackwell.dspark.attention import DSparkAttention
+from ..attention.kernels.blackwell.dspark.split_kv_attention import (
+    EARLY_NONE,
+    dspark_split_kv_applies,
+    dspark_split_kv_attention,
+)
 from ..autotuner import AutoTuner, DynamicTensorSpec
 from ..cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ..kernels.blackwell.utils import make_ptr
@@ -58,13 +65,19 @@ _DSV4_DSPARK_SUPPORTED_NUM_HEADS = (8, 16, 32, 64, 128)
 _DSV4_DSPARK_PAGE_SIZES = (16, 32, 64, 128, 256)
 
 
-_dspark_attention_kernel_cache: dict[tuple[int, int, int, str, bool], Callable[..., None]] = {}
+_dspark_attention_kernel_cache: dict[tuple, Callable[..., None]] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _fold_draft_keys() -> bool:
+    """TLLM_DEV_DSPARK_ATTN_FOLD=1 (default off): one softmax pass over the window and draft keys."""
+    return os.environ.get("TLLM_DEV_DSPARK_ATTN_FOLD", "0") == "1"
 
 
 def _attention_pdl(pdl: bool, arch_str: str) -> bool:
     from ..flashinfer_utils import get_env_enable_pdl
 
-    return pdl and arch_str in ("sm_100", "sm_103") and get_env_enable_pdl()
+    return pdl and arch_str in ("sm_100", "sm_103", "sm_107") and get_env_enable_pdl()
 
 
 def _make_compile_gmem_pointer(dtype: Type[Numeric], assumed_align: int) -> Pointer:
@@ -83,6 +96,7 @@ def _compile_dspark_attention(
     page_size: int,
     num_heads: int,
     use_pdl: bool = False,
+    fold_draft: bool = False,
 ) -> Callable[..., None]:
     """Compile the pointer host wrapper without runtime tensor specimens."""
     head_dim = _DSV4_DSPARK_HEAD_DIM
@@ -116,6 +130,7 @@ def _compile_dspark_attention(
         history_page_size=page_size,
         num_heads=num_heads,
         use_pdl=use_pdl,
+        fold_draft=fold_draft,
     )
     # Scalars and typed, aligned compile-only pointers define the runtime ABI.
     # ``output_fake`` keeps one tensor argument for TVM-FFI environment-stream
@@ -144,6 +159,7 @@ def _compile_dspark_attention(
     logger.info(
         "DSpark Attention enabled: implementation=dspark_attn, "
         f"block={block_size}, heads={num_heads}, head_dim={head_dim}, pdl={use_pdl}"
+        + (", fold_draft=True" if fold_draft else "")
     )
     return compiled
 
@@ -163,9 +179,11 @@ def fused_dsv4_dspark_attention(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
     pdl: bool = False,
+    early: int = EARLY_NONE,
 ) -> torch.Tensor:
     """Attend to a 128-token context window and fuse the inverse-RoPE epilogue; ``pdl`` takes
-    effect on SM100 / SM103 only."""
+    effect on the SM100 family. ``early``: the inputs final when the launch starts
+    (``split_kv_attention.EARLY_*``), read before its dependent wait by the split-KV kernel."""
     arch_str = _get_dspark_arch_str()
     if arch_str is None:
         raise RuntimeError("Embedded DSpark attention requires SM100, SM103, or SM107")
@@ -256,9 +274,23 @@ def fused_dsv4_dspark_attention(
         )
     ):
         raise ValueError("All DSpark attention inputs must be on the same CUDA device")
-    compiled = _get_dspark_attention_kernel(
-        block, heads, page_size, arch_str, _attention_pdl(pdl, arch_str)
-    )
+    use_pdl = _attention_pdl(pdl, arch_str)
+    if dspark_split_kv_applies(batch, block, heads, q.device):
+        return dspark_split_kv_attention(
+            q,
+            draft_block,
+            kv_pages,
+            block_tables,
+            positions,
+            valid_lengths,
+            capacities,
+            attn_sink,
+            inverse_rope_freqs,
+            softmax_scale,
+            early=early,
+            use_pdl=use_pdl,
+        )
+    compiled = _get_dspark_attention_kernel(block, heads, page_size, arch_str, use_pdl)
     output = torch.empty_like(q)
     compiled(
         batch,
@@ -294,6 +326,7 @@ def _(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
     pdl: bool = False,
+    early: int = EARLY_NONE,
 ) -> torch.Tensor:
     return torch.empty_like(q)
 
@@ -491,11 +524,14 @@ def is_fused_dsv4_dspark_attention_supported(
 
 def _get_dspark_attention_kernel(block, heads, page_size, arch_str, use_pdl=False):
     cache_key = (block, heads, page_size, arch_str, use_pdl)
+    fold_draft = _fold_draft_keys()
+    if fold_draft:
+        cache_key += ("fold_draft",)
     compiled = _dspark_attention_kernel_cache.get(cache_key)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("DSpark paged attention must run eagerly before graph capture")
-        compiled = _compile_dspark_attention(block, arch_str, page_size, heads, use_pdl)
+        compiled = _compile_dspark_attention(block, arch_str, page_size, heads, use_pdl, fold_draft)
         _dspark_attention_kernel_cache[cache_key] = compiled
     return compiled
 
@@ -507,8 +543,10 @@ def warmup_paged_dspark(
     eps: float,
     block_size: int,
     heads: set[int],
+    mirror: bool = False,
 ) -> None:
-    """Compile the paged operators needed by this worker before graph capture."""
+    """Compile the paged operators needed by this worker before graph capture; ``mirror``: its
+    page writes also fill per-slot ring mirrors."""
     if page_size not in _DSV4_DSPARK_PAGE_SIZES:
         return
     with torch.cuda.device(device):
@@ -517,10 +555,11 @@ def warmup_paged_dspark(
             return
         try:
             if page_size in (128, 256):
-                _compile_dspark_paged_backfill(stages, page_size, eps, device.index)
+                for ring in {False, mirror}:
+                    _compile_dspark_paged_backfill(stages, page_size, eps, device.index, ring)
             supported_heads = heads.intersection(_DSV4_DSPARK_SUPPORTED_NUM_HEADS)
             if supported_heads and block_size in _DSV4_DSPARK_BLOCK_SIZES:
-                _compile_dspark_rmsnorm_rope_page_write(page_size, eps, device.index)
+                _compile_dspark_rmsnorm_rope_page_write(page_size, eps, device.index, mirror)
                 _compile_dspark_rmsnorm_rope_draft_block(block_size, eps)
                 for num_heads in sorted(supported_heads):
                     for use_pdl in {False, _attention_pdl(True, arch)}:

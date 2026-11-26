@@ -21,6 +21,7 @@ from tensorrt_llm._torch.models.modeling_dspark import (
 )
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
+from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -80,6 +81,73 @@ def test_fused_accept_matches_eager_path(force):
         got = fused._fused_accept(logits, attn, spec)
         for g, w in zip(got, want):
             assert g.dtype == w.dtype and torch.equal(g, w)
+
+
+class _StubV41Worker(DSv41DSparkWorker):
+    """The V4.1 worker's acceptance on given target tokens, without pages or a draft model."""
+
+    def __init__(self, target_tokens):
+        SpecWorkerBase.__init__(self)
+        self._target_tokens = target_tokens
+        self.force_num_accepted_tokens = 0.0
+        self._prep_fork = None
+
+    @property
+    def max_draft_len(self) -> int:
+        return 8
+
+    def _sample_tokens_for_batch(self, logits, spec_metadata, num_contexts, batch_size):
+        return self._target_tokens
+
+
+def _slot_state(worker, num_gens, num_slots, old):
+    worker._batch_to_slot = torch.arange(num_gens, device="cuda")
+    worker._ctx_len = torch.full((num_slots + 1,), old, dtype=torch.int64, device="cuda")
+    worker._valid_len = torch.full((num_slots + 1,), 40, dtype=torch.int64, device="cuda")
+    worker._position_initialized = torch.ones(num_slots + 1, dtype=torch.uint8, device="cuda")
+    worker._scratch_slot, worker._win, worker._position_cap = num_slots, 128, None
+
+
+def test_v41_worker_accepts_forced_rows():
+    """Forced rows (promoted remote-tail chunks) accept every draft through the V4.1 worker's
+    acceptance, with and without the generation-state advance, as the base worker's do."""
+    K, num_gens, vocab, old = 5, 4, 129280, 300
+    torch.manual_seed(7)
+    rows = num_gens * (K + 1)
+    logits = torch.empty((rows, vocab + 64), dtype=torch.bfloat16, device="cuda")[:, :vocab]
+    logits.copy_(torch.randint(-3, 4, (rows, vocab)))
+    target = torch.argmax(logits, dim=-1)
+    draft = target.view(num_gens, K + 1)[:, :K].clone().to(torch.int32)
+    for g in range(num_gens):
+        draft[g, g % (K + 1) :] += 1
+    forced = torch.tensor([False, True, False, True], device="cuda")
+    spec = SimpleNamespace(
+        runtime_draft_len=K,
+        draft_tokens=draft.reshape(-1),
+        is_ragged_verify=False,
+        is_cuda_graph=False,
+        use_rejection_sampling=False,
+        is_all_greedy_sample=True,
+    )
+    attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0, num_ctx_tokens=0)
+    v41, base = _StubV41Worker(target), _StubWorker(target, 0.0)
+
+    want = base.sample_and_accept_draft_tokens(logits, attn, spec)
+    want[1].masked_fill_(forced, K + 1)
+    got = v41._fused_accept(logits, attn, spec, forced=forced)
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype and torch.equal(g, w)
+
+    position_ids = (torch.arange(K + 1, device="cuda") + old + 1).repeat(num_gens)
+    for worker in (v41, base):
+        _slot_state(worker, num_gens, 8, old)
+    got = v41._fused_accept(logits, attn, spec, prepare=(position_ids, rows), forced=forced)
+    want = base._fused_accept(logits, attn, spec, prepare=(position_ids, rows), forced=forced)
+    assert torch.equal(got[1][forced], torch.full((2,), K + 1, dtype=got[1].dtype, device="cuda"))
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype and torch.equal(g, w)
+    for name in ("_ctx_len", "_valid_len", "_position_initialized"):
+        assert torch.equal(getattr(v41, name), getattr(base, name)), name
 
 
 def test_next_new_tokens_matches_eager_path():

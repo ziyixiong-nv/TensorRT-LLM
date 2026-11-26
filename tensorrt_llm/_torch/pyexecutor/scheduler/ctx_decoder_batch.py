@@ -16,6 +16,7 @@ small all-gather per pass gives all ranks the same decision. Scheduling only.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Sequence
 
@@ -144,6 +145,7 @@ def install_ctx_decoder_batch(executor) -> Optional[CtxDecoderBatcher]:
     final_window_draft = callable(supports_final_window) and supports_final_window(
         scheduler.kv_cache_manager
     )
+    speculative = engine.spec_config is not None
     if not (
         executor.dist.tp_size > 1
         and executor.dist.pp_size == 1
@@ -152,8 +154,16 @@ def install_ctx_decoder_batch(executor) -> Optional[CtxDecoderBatcher]:
         and getattr(model, "decoder_replay_split", None) is not None
         and isinstance(window, int)
         and window > 0
-        and (engine.spec_config is None or final_window_draft)
+        and (
+            not speculative
+            or final_window_draft
+            # Bounded replay runs with speculation only under embedded DSpark.
+            or os.environ.get("TLLM_CTX_DECODER_BATCH_SPEC", "0") == "1"
+        )
     ):
         return None
-    logger.info(f"Context decoder-tail batching: holds up to {HOLD_MAX_ROWS} rows, window {window}")
+    mode = ", with speculative decoding" if speculative else ""
+    logger.info(
+        f"Context decoder-tail batching: holds up to {HOLD_MAX_ROWS} rows, window {window}{mode}"
+    )
     return CtxDecoderBatcher(executor, scheduler, window)

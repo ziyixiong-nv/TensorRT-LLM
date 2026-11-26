@@ -28,8 +28,8 @@ from tensorrt_llm.mapping import Mapping
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not IS_CUTLASS_DSL_AVAILABLE
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SM100/SM103 with CuTe DSL required",
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="SM100/SM103/SM107 with CuTe DSL required",
 )
 
 HIDDEN, CAPTURES = 5120, 3
@@ -180,3 +180,198 @@ def test_dspark_draft_step(monkeypatch, gens, draft_len):
         serial = attention(caches[1])
     torch.cuda.synchronize()
     assert torch.equal(out, serial) and torch.equal(caches[0], caches[1])
+
+
+@pytest.mark.parametrize("gens,draft_len", [(25, 5), (124, 3)], ids=["mid", "hi"])
+@torch.inference_mode()
+def test_dp_backfill_fork_matches_post_accept(gens, draft_len):
+    """The attention-DP back-fill projected for every verified row on a side stream, beside other
+    work and inside a CUDA graph, equals the projection of the interim and bonus rows after the
+    acceptance, bitwise for every row the back-fill consumes."""
+    model = _draft_model(torch.Generator(device="cuda").manual_seed(gens))
+    model._main_proj_shard = model._context_wkv_fp8 = model._backfill_wkv_fp8 = None
+    model._backfill_wkv_weight = torch.cat([s._dspark_attn["wkv"] for s in model.mtp_layers])
+    for name in ("_main_proj_mxfp8", "_backfill_wkv_mxfp8"):
+        if not hasattr(model, name):
+            setattr(model, name, None)
+    gen = torch.Generator(device="cuda").manual_seed(gens + 1)
+    width = draft_len + 1
+    rows = gens * width
+    captured = (torch.randn(rows, CAPTURES * HIDDEN, generator=gen, device="cuda") * 2).bfloat16()
+    base = torch.arange(gens, device="cuda") * width
+    interim = base[:, None] + torch.arange(draft_len, device="cuda")
+    main_rows = base + torch.randint(0, width, (gens,), generator=gen, device="cuda")
+
+    projected = model.project_captured_rows(captured, torch.cat((interim, main_rows[:, None]), 1))
+    want = (model._project_backfill_kv(projected[:, :draft_len]), projected[:, draft_len])
+
+    other = torch.randn(4096, 4096, generator=gen, device="cuda").bfloat16()
+    got = {}
+
+    def fork():
+        main, side = torch.cuda.current_stream(), torch.cuda.Stream()
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            main_x, kv = model.project_backfill_rows(
+                captured, torch.arange(rows, device="cuda").view(gens, width)
+            )
+        other @ other
+        main.wait_stream(side)
+        got["kv"], got["bonus"] = kv, main_x.flatten(0, 1).index_select(0, main_rows)
+
+    fork()
+    eager = (got["kv"].clone(), got["bonus"].clone())
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        fork()
+    graph.replay()
+    torch.cuda.synchronize()
+    for result in (eager, (got["kv"], got["bonus"])):
+        assert all(torch.equal(a, b) for a, b in zip(want, result))
+
+
+@pytest.mark.parametrize("gens,block", [(25, 5), (124, 3)], ids=["mid", "hi"])
+@torch.inference_mode()
+def test_stage0_noise_rows_match_full_projection(gens, block):
+    """Stage 0 with the noise token's projections kept across steps (eager, then replayed in a
+    CUDA graph with new inputs) matches projecting every block row."""
+    from tensorrt_llm._torch.models import modeling_dspark as dspark
+
+    gen = torch.Generator(device="cuda").manual_seed(gens)
+    stage = _draft_model(gen).mtp_layers[0]
+    params = {
+        "n_heads": HEADS,
+        "head_dim": HEAD_DIM,
+        "rope_head_dim": ROPE_DIM,
+        "n_groups": GROUPS,
+        "o_lora_rank": O_RANK,
+        "window_size": WINDOW,
+        "eps": 1e-6,
+        "softmax_scale": HEAD_DIM**-0.5,
+        "freqs_cis": dspark.precompute_dspark_freqs_cis(ROPE_DIM, 1024, device="cuda"),
+        "persist": True,
+        "q_b_norm_enabled": False,
+        **stage._dspark_attn,
+    }
+    noise = (torch.randn(HIDDEN, generator=gen, device="cuda") * 0.1).bfloat16()
+    cache = (torch.randn(gens, WINDOW, HEAD_DIM, generator=gen, device="cuda") * 0.1).bfloat16()
+    rows = dspark.DSparkNoiseRows(gens)
+
+    def inputs():
+        x = noise.expand(gens, block, HIDDEN).clone()
+        x[:, 0] = torch.randn(gens, HIDDEN, generator=gen, device="cuda") * 0.1
+        main_x = (torch.randn(gens, 1, HIDDEN, generator=gen, device="cuda") * 0.1).bfloat16()
+        start_pos = torch.randint(5, 900, (gens,), generator=gen, device="cuda")
+        slots = torch.randperm(gens, generator=gen, device="cuda")
+        return [x, main_x, start_pos, slots, start_pos.clamp(max=WINDOW)]
+
+    def attention(args, kv_cache, **kwargs):
+        x, main_x, start_pos, slots, valid_len = args
+        return dspark.dspark_attention_forward_batched(
+            x, main_x, start_pos, kv_cache, slots, valid_len, **params, **kwargs
+        )
+
+    def check(args, got, got_cache):
+        want_cache = cache.clone()
+        want = attention(args, want_cache)
+        torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+        assert torch.equal(got_cache, want_cache)
+
+    for _ in range(3):
+        args, kv_cache = inputs(), cache.clone()
+        check(args, attention(args, kv_cache, noise_rows=rows), kv_cache)
+    static, kv_cache = inputs(), cache.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = attention(static, kv_cache, noise_rows=rows)
+    for _ in range(2):
+        for dst, src in zip(static, inputs()):
+            dst.copy_(src)
+        kv_cache.copy_(cache)
+        graph.replay()
+        check(static, out, kv_cache)
+
+
+@pytest.mark.parametrize("gens,block", [(25, 5), (124, 3)], ids=["mid", "hi"])
+@torch.inference_mode()
+def test_dp_backfill_main_kv_frame_matches_attention_write(gens, block):
+    """The attention-DP fork projecting every verified row in place, and the paged attention
+    skipping the main-KV frame the back-fill wrote, match the gather and the attention's own
+    frame write bitwise (one stage: the packed back-fill wkv is that stage's wkv)."""
+    from tensorrt_llm._torch.custom_ops.dspark_rmsnorm_rope_custom_op import (
+        cute_dsl_dspark_paged_backfill,
+    )
+    from tensorrt_llm._torch.models import modeling_dspark as dspark
+
+    gen = torch.Generator(device="cuda").manual_seed(gens)
+    model = _draft_model(gen)
+    model._main_proj_shard = model._context_wkv_fp8 = model._backfill_wkv_fp8 = None
+    for name in ("_main_proj_mxfp8", "_backfill_wkv_mxfp8"):
+        if not hasattr(model, name):
+            setattr(model, name, None)
+    model._backfill_wkv_weight = torch.cat([s._dspark_attn["wkv"] for s in model.mtp_layers])
+    stage = model.mtp_layers[0]
+
+    width = block + 1
+    captured = torch.randn(gens * width, CAPTURES * HIDDEN, generator=gen, device="cuda") * 2
+    captured = captured.bfloat16()
+    rows = torch.arange(gens * width, device="cuda").view(gens, width)
+    want = model.project_backfill_rows(captured, rows, all_rows=True)
+    got = model.project_backfill_rows(captured, rows, all_rows=True, in_order=True)
+    assert all(torch.equal(a, b) for a, b in zip(want, got))
+
+    freqs_cis = dspark.precompute_dspark_freqs_cis(ROPE_DIM, 8192, device="cuda")
+    params = {
+        "n_heads": HEADS,
+        "head_dim": HEAD_DIM,
+        "rope_head_dim": ROPE_DIM,
+        "n_groups": GROUPS,
+        "o_lora_rank": O_RANK,
+        "window_size": WINDOW,
+        "eps": 1e-6,
+        "softmax_scale": HEAD_DIM**-0.5,
+        "freqs_cis": freqs_cis,
+        "persist": True,
+        "q_b_norm_enabled": False,
+        **stage._dspark_attn,
+    }
+    blocks = 48
+    tables = torch.randperm(gens * blocks, generator=gen, device="cuda").view(gens, blocks)
+    tables = tables.to(torch.int32)
+    start_pos = torch.randint(300, 5000, (gens,), generator=gen, device="cuda")
+    capacities = start_pos + 64
+    x = (torch.randn(gens, block, HIDDEN, generator=gen, device="cuda") * 0.1).bfloat16()
+    main_x = got[0][:, :1]
+    pools = (
+        torch.randn(gens * blocks, 128, HEAD_DIM, generator=gen, device="cuda") * 0.1
+    ).bfloat16()
+    pools = [pools, pools.clone()]
+
+    def attention(pool, **kwargs):
+        return dspark.dspark_attention_forward_batched(
+            x,
+            main_x,
+            start_pos,
+            pool,
+            torch.arange(gens, device="cuda"),
+            torch.full_like(start_pos, WINDOW),
+            block_tables=tables,
+            capacities=capacities,
+            **params,
+            **kwargs,
+        )
+
+    out = attention(pools[0])
+    cute_dsl_dspark_paged_backfill(
+        model._project_backfill_kv(main_x),
+        stage._dspark_attn["kv_norm_w"][None],
+        torch.view_as_real(freqs_cis),
+        torch.ones(gens, 1, dtype=torch.bool, device="cuda"),
+        start_pos[:, None],
+        tables,
+        capacities,
+        [pools[1]],
+        1e-6,
+    )
+    skipped = attention(pools[1], main_kv_written=True)
+    assert torch.equal(skipped, out) and torch.equal(pools[1], pools[0])

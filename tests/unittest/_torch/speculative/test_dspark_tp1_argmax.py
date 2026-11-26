@@ -269,3 +269,55 @@ def test_vocab_shard_draft_head_streams_bf16_activations(monkeypatch):
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(captured, state._fp8_head_logits(head, normalized))
+
+
+def test_sm107_eager_head_rows_reuse_decode_graph_tactics(monkeypatch):
+    """An eager draft head at row counts no decode graph has (attention-DP ranks with unequal
+    batches) runs at the next row count the decode-graph warmup tuned: no profiling between serving
+    steps, and the logits of that graph."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
+        IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
+    )
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+
+    if not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("SM107 tunes the MXFP8 draft head in the decode-graph warmup")
+    device = torch.device("cuda", torch.cuda.current_device())
+    vocab, block, hidden, markov_rank = 129280, 3, 5120, 256
+    graph_batches, eager_batches = (4, 8), (3, 5, 7)
+    with torch.inference_mode():
+        head = LMHead(vocab, hidden, dtype=torch.bfloat16).to(device)
+        markov = VanillaMarkov(vocab_size=vocab, markov_rank=markov_rank).to(device)
+        generator = torch.Generator(device=device).manual_seed(4713)
+        head.weight.copy_(
+            torch.randn(head.weight.shape, device=device, dtype=torch.bfloat16, generator=generator)
+            / math.sqrt(hidden)
+        )
+        normalized = torch.randn(
+            (max(graph_batches), block, hidden),
+            device=device,
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        state = CompactTPArgmax()
+        state._prepare_weights(head, markov)
+        AutoTuner.get().clear_cache()
+        graphs = {}
+        with flashinfer_mxfp8_decode_graph_capture():
+            for batch in graph_batches:
+                graphs[batch] = _capture(
+                    lambda batch=batch: state._fp8_head_logits(head, normalized[:batch])
+                )
+        for graph, _ in graphs.values():
+            graph.replay()
+        torch.cuda.synchronize()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("the draft head profiled tactics outside the decode-graph warmup")
+
+        monkeypatch.setattr(AutoTuner, "_profile_runners", forbidden)
+        for batch in eager_batches:
+            eager = state._fp8_head_logits(head, normalized[:batch])
+            graph_batch = min(b for b in graph_batches if b >= batch)
+            assert torch.equal(eager, graphs[graph_batch][1][:batch])

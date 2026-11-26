@@ -47,7 +47,9 @@ def test_context_worker_rebinds_managed_pages_without_draft_decode():
         _managed_residency={42: object()},
         _chunking_ids={42},
         _table_slots=(0,),
+        _stage_side=False,
         _prepare_page_tables=Mock(),
+        _sync_page_mirror=Mock(),
         get_draft_kv_cache_manager=lambda _: manager,
         return_confidence=True,
     )
@@ -105,7 +107,13 @@ def test_retained_pages_preserve_context_holes_and_reject_missing_generation_kv(
         get_layer_page_index_scale=lambda _: 2,
         _get_cache_view_page_stride=lambda scale, factor: 1,
     )
-    worker = SimpleNamespace(_draft_kv_manager=manager, _draft_layer_ids=(8, 9), _win=128)
+    worker = SimpleNamespace(
+        _draft_kv_manager=manager,
+        _draft_layer_ids=(8, 9),
+        _win=128,
+        _draft_page_pools=None,
+    )
+    worker._draft_pools = DSv41DSparkWorker._draft_pools.__get__(worker)
     indices = [BAD_PAGE_INDEX] * 4 + [7, 2]
     cache = SimpleNamespace(
         history_length=640, num_blocks=6, get_base_page_indices=lambda pool: indices
@@ -161,6 +169,11 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
         _host_slots=torch.empty(3, dtype=torch.long),
         _host_capacities=torch.empty(3, dtype=torch.long),
         _table_slots=None,
+        _page_stage=None,
+        _pending_stage=None,
+        _ring_fill=None,
+        _draft_rings=None,
+        _ring_pending=set(),
         _page_indices=lambda cache, _: tables[id(cache)],
     )
     worker._slot_upload = device_copy.DeviceCopyBuffer(

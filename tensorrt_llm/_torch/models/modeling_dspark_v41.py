@@ -324,6 +324,8 @@ class DSv41DSparkDraftModel(DSv4DSparkDraftModel):
     ) -> None:
         draft_config = copy.copy(model_config)
         config = copy.deepcopy(model_config.pretrained_config)
+        # The draft's balancer gives it the target's extra slots per rank (copies).
+        config.target_n_routed_experts = config.n_routed_experts
         config.n_routed_experts = config.dspark_n_routed_experts or config.n_routed_experts
         config.num_experts_per_tok = config.dspark_num_experts_per_tok or config.num_experts_per_tok
         if config.n_routed_experts < config.num_experts_per_tok:
@@ -539,11 +541,8 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
         return tokens_per_block in (128, 256)
 
     def __init__(self, draft_config, *args, context_kv_only=False, **kwargs):
-        draft_model_cls = (
-            _DSv41DSparkContextDraftModel
-            if context_kv_only and getattr(draft_config, "moe_load_balancer", None) is None
-            else self.draft_model_cls
-        )
+        # The context-only drafter has no MoE layer, so a target load balancer places nothing there.
+        draft_model_cls = _DSv41DSparkContextDraftModel if context_kv_only else self.draft_model_cls
         super().__init__(draft_config, *args, draft_model_cls=draft_model_cls, **kwargs)
 
     def load_weights(self, weights: dict[str, torch.Tensor], weight_mapper=None, **kwargs) -> None:

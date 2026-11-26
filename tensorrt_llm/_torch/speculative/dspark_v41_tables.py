@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..modules.multi_stream_utils import private_stream
 from .dspark_v41_ring import RingFill, ring_fill_program
 
 _BLOCK = 512
@@ -221,6 +222,11 @@ class PageTableStage:
         self._tensors = (slot_tables, batch_to_slot, capacities, row_tables)
         self._rows, self._width = row_tables.shape
         self._staged = None
+        # upload_early: the event after the last launch that read the staged row, and the row the upload stream has
+        # been ordered after the allocating stream for.
+        self._early = False
+        self._staged_read = None
+        self._upload_target = None
         self._ring = None
         if ring is not None:
             ring_fill, rings, ring_tables, ctx_len, valid_len, initialized = ring
@@ -294,14 +300,43 @@ class PageTableStage:
             stage.launch(empty, 0, False, False, False, 0, 0, 0)
         return stage
 
+    def upload_early(self) -> None:
+        """Upload each staged row on a stream of its own as soon as it is staged, ordered only after the last
+        launch that read the device row."""
+        self._early = True
+
     def _upload(self, host):
         size = host.numel()
         if self._staged is None or self._staged.numel() < size:
             self._staged = torch.empty(
                 max(size, 1), dtype=torch.int64, device=self._tensors[0].device
             )
-        if size:
+        if not size:
+            return
+        if not self._early:
             self._staged[:size].copy_(host, non_blocking=True)
+            return
+        upload = private_stream(self._staged.device.index, "dspark_stage_upload")
+        if self._staged is not self._upload_target:
+            # A row the allocator handed out on this stream: its block's earlier users here run first.
+            upload.wait_stream(torch.cuda.current_stream())
+            self._upload_target = self._staged
+        if self._staged_read is not None:
+            upload.wait_event(self._staged_read)
+        with torch.cuda.stream(upload):
+            self._staged[:size].copy_(host, non_blocking=True)
+            uploaded = torch.cuda.Event()
+            uploaded.record(upload)
+        torch.cuda.current_stream().wait_event(uploaded)
+        self._staged.record_stream(upload)
+
+    def _launched(self) -> None:
+        """With upload_early, mark the staged row read by the launch just issued on the current stream."""
+        if self._early:
+            if self._staged_read is None:
+                self._staged_read = torch.cuda.Event()
+            self._staged_read.record()
+            self._staged.record_stream(torch.cuda.current_stream())
 
     def __call__(self, host, count, slots_changed, capacities_changed, refresh):
         """Upload ``host`` (pinned, the staged row) and apply it; ``count`` changed slot-table entries."""
@@ -318,6 +353,7 @@ class PageTableStage:
             self._width,
             BLOCK=_BLOCK,
         )
+        self._launched()
 
     def launch(
         self, host, count, slots_changed, capacities_changed, refresh, ring_at, entries, cap
@@ -345,3 +381,4 @@ class PageTableStage:
             HAS_CAP=cap is not None,
             **self._ring_constants,
         )
+        self._launched()

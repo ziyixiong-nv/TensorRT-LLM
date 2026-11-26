@@ -979,6 +979,143 @@ def test_forward_guided_batch_masks_and_advances_matcher_per_step(monkeypatch):
     assert torch.equal(gen_draft, expected_gen)
 
 
+_VOCAB = 1024
+
+
+class _ProposingDraftModel:
+    """Proposes tokens from its block inputs and keeps the last inputs it saw."""
+
+    num_stages = 1
+    block_size = 5
+    supports_greedy_token_reuse = True
+    _attn_params = _RecordingDraftModel._attn_params
+
+    def project_captured_rows(self, captured, row_index):
+        return captured[row_index]
+
+    def write_context_windows_batched(
+        self, main_hidden, positions, slots, mask, kv_windows, main_x=None, kv=None
+    ):
+        self.window_inputs = (positions.clone(), mask.clone(), main_x.clone())
+
+    def forward_batched(self, main_hidden, bonus, start_pos, **kwargs):
+        self.block_inputs = (
+            bonus.clone(),
+            start_pos.clone(),
+            kwargs["valid_len"].clone(),
+            kwargs["main_x"].clone(),
+        )
+        steps = torch.arange(self.block_size, device=bonus.device)
+        return (bonus[:, None] * 31 + start_pos[:, None] * 7 + steps) % _VOCAB, None, None
+
+
+def _request(request_id, *, promoted=False, temperature=None):
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+
+    return types.SimpleNamespace(
+        py_request_id=request_id,
+        py_seq_slot=request_id % 8,
+        state=LlmRequestState.CONTEXT_INIT if promoted else LlmRequestState.GENERATION_IN_PROGRESS,
+        sampling_config=types.SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+        py_spec_sampling_params=None,
+        py_logits_post_processors=None,
+    )
+
+
+@pytest.mark.parametrize("sampled_batch", [False, True])
+def test_promoted_tail_rows_draft_like_accepted_rows_and_emit_only_the_bonus(sampled_batch):
+    """A promoted remote-tail row drafts like a twin row whose drafts the target accepted, but
+    emits only its bonus token: eagerly, then on decode CUDA graph replays until the tail ends."""
+    worker = _make_worker()
+    draft_model = _ProposingDraftModel()
+    K = worker.max_draft_len
+    width = K + 1
+    meta = _make_metadata(max_num_requests=8)
+    worker._lazy_init(draft_model, meta)
+    meta._dspark_worker = worker
+
+    # Rows 0 and 1 (twins) share target logits and positions. Row 0's drafts are the target's
+    # tokens; row 1 is the tail chunk, whose prompt tokens the target does not predict. Rows 2
+    # (sampled in a sampled batch) and 3 reject their first draft.
+    torch.manual_seed(0)
+    row_logits = torch.randn(width, _VOCAB, device="cuda")
+    target = row_logits.argmax(-1).to(torch.int32)
+    logits = row_logits.repeat(4, 1)
+    captured = torch.randn(4 * width, HIDDEN * NCAP, device="cuda", dtype=torch.bfloat16)
+    meta.captured_hidden_states[: 4 * width].copy_(captured)
+    starts = torch.tensor([300, 300, 500, 700], device="cuda")
+    position_ids = (starts[:, None] + torch.arange(width, device="cuda")).view(1, -1)
+    prompt = (target[:K] + 1) % _VOCAB
+    drafts = torch.stack([target[:K], prompt, prompt, prompt])
+    meta.draft_tokens = drafts.view(-1)
+    meta.runtime_draft_len = K
+    meta.request_ids = [101, 102, 103, 104]
+    meta.num_generations = 4
+    meta.force_promoted_rows = True
+    attn_metadata = types.SimpleNamespace(
+        num_seqs=4, num_contexts=0, num_ctx_tokens=0, num_tokens=4 * width
+    )
+    input_ids = torch.zeros(4 * width, dtype=torch.int32, device="cuda")
+    hidden = torch.zeros(4 * width, HIDDEN, device="cuda", dtype=torch.bfloat16)
+
+    def prepare(promoted):
+        drafts[1] = prompt if promoted else target[:K]
+        requests = [
+            _request(101),
+            _request(102, promoted=promoted),
+            _request(103, temperature=1.0 if sampled_batch else None),
+            _request(104),
+        ]
+        meta.promoted_request_ids = frozenset({102}) if promoted else frozenset()
+        meta.populate_sampling_params_for_one_model(requests)
+        meta.prepare()
+
+    def forward():
+        return worker.forward(
+            input_ids, position_ids, hidden, logits, attn_metadata, meta, draft_model
+        )
+
+    def check(out, promoted, step):
+        lens, tokens = out["new_tokens_lens"].tolist(), out["new_tokens"]
+        assert lens[0] == width and torch.equal(tokens[0], target)
+        if promoted:
+            assert lens[1] == 1 and tokens[1, 0] == target[K]
+        else:
+            assert lens[1] == width and torch.equal(tokens[1], target)
+        assert lens[3] == 1 and tokens[3, 0] == target[0]
+        if not sampled_batch:
+            assert lens[2] == 1 and tokens[2, 0] == target[0]
+        # The twins draft from the same bonus token and decode state, each from its own rows.
+        for name in ("next_draft_tokens", "next_new_tokens"):
+            assert torch.equal(out[name][0], out[name][1])
+        assert out["next_new_tokens"][1, 0] == target[K]
+        bonus, start_pos, valid_len, bonus_x = draft_model.block_inputs
+        positions, mask, window_x = draft_model.window_inputs
+        for record in (bonus, start_pos, valid_len, positions, mask):
+            assert torch.equal(record[0], record[1])
+        assert start_pos[:2].tolist() == [300 + step * width] * 2
+        assert mask[:2].all()
+        for row in range(2):
+            assert torch.equal(bonus_x[row], captured[row * width + K])
+            assert torch.equal(window_x[row], captured[row * width : row * width + K])
+
+    prepare(promoted=True)
+    check(forward(), promoted=True, step=1)
+
+    prepare(promoted=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = forward()
+    graph.replay()
+    check(out, promoted=True, step=2)
+    # The tail has ended: the same graph decodes request 102 like any other.
+    prepare(promoted=False)
+    graph.replay()
+    check(out, promoted=False, step=3)
+
+
 # ---------------------------------------------------------------------------
 # Routing: decoding_type DSpark serves two deployment forms, and the worker,
 # the spec metadata and the draft-KV decision must all follow the same flag.

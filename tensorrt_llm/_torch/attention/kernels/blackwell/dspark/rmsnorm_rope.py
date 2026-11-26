@@ -210,8 +210,11 @@ class DSparkRMSNormRoPEKernel:
         freqs: cute.Tensor,
         freq_row: cutlass.Int32,
         dst: cute.Tensor,
+        mirror: Optional[cute.Tensor] = None,
+        mirror_ok=True,
     ):
-        """Store the weighted RMSNorm and forward RoPE of ``x[row]`` into the row ``dst``."""
+        """Store the weighted RMSNorm and forward RoPE of ``x[row]`` into the row ``dst`` (and the
+        row ``mirror`` where ``mirror_ok``)."""
         tidx = cute.arch.thread_idx()[0] % self.num_threads
         # All loads precede the stores, which may alias them.
         values = []
@@ -246,7 +249,11 @@ class DSparkRMSNormRoPEKernel:
         for item in cutlass.range_constexpr(self.nope_elements_per_thread):
             value = values[item] * inverse_rms
             value *= nope_weights[item]
-            dst[tidx + item * self.num_threads] = value.to(dst.element_type)
+            value = value.to(dst.element_type)
+            dst[tidx + item * self.num_threads] = value
+            if cutlass.const_expr(mirror is not None):
+                if mirror_ok:
+                    mirror[tidx + item * self.num_threads] = value
 
         for item in cutlass.range_constexpr(self.pairs_per_thread):
             real, imag, real_weight, imag_weight, cos, sin = pairs[item]
@@ -255,8 +262,14 @@ class DSparkRMSNormRoPEKernel:
             imag = imag * inverse_rms
             real *= real_weight
             imag *= imag_weight
-            dst[real_dim] = (real * cos - imag * sin).to(dst.element_type)
-            dst[real_dim + 1] = (imag * cos + real * sin).to(dst.element_type)
+            out_real = (real * cos - imag * sin).to(dst.element_type)
+            out_imag = (imag * cos + real * sin).to(dst.element_type)
+            dst[real_dim] = out_real
+            dst[real_dim + 1] = out_imag
+            if cutlass.const_expr(mirror is not None):
+                if mirror_ok:
+                    mirror[real_dim] = out_real
+                    mirror[real_dim + 1] = out_imag
 
 
 class DSparkRMSNormRoPECacheWriteKernel(DSparkRMSNormRoPEKernel):
@@ -618,12 +631,26 @@ class DSparkConcatFP8QuantKernel:
 
 
 class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
-    """Normalize and rotate accepted tokens directly into each stage's managed pages."""
+    """Normalize and rotate accepted tokens directly into each stage's managed pages.
 
-    def __init__(self, hidden_dim: int, rope_dim: int, eps: float, page_size: int, num_stages: int):
+    With ``rings`` (``[slots, stages, ring_rows, hidden]``) each stored row below its request's
+    attention end ``ends`` is also written to the request's ring row ``position % ring_rows``
+    (``slots``: the request's ring slot); a row at or past the end would alias a live window row.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        rope_dim: int,
+        eps: float,
+        page_size: int,
+        num_stages: int,
+        ring_rows: int = 128,
+    ):
         super().__init__(hidden_dim, rope_dim, 1, eps, True, True, False)
         self.page_size = page_size
         self.num_stages = num_stages
+        self.ring_rows = ring_rows
 
     @cute.jit
     def __call__(
@@ -636,11 +663,25 @@ class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
         block_tables: cute.Tensor,
         capacities: cute.Tensor,
         pools: tuple,
+        rings: Optional[cute.Tensor],
+        slots: Optional[cute.Tensor],
+        ends: Optional[cute.Tensor],
         interim: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
-            kv, weight, freqs, mask, positions, block_tables, capacities, pools, interim
+            kv,
+            weight,
+            freqs,
+            mask,
+            positions,
+            block_tables,
+            capacities,
+            pools,
+            rings,
+            slots,
+            ends,
+            interim,
         ).launch(
             grid=[mask.shape[0], self.num_stages, 1],
             block=[self.num_threads, 1, 1],
@@ -658,6 +699,9 @@ class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
         block_tables: cute.Tensor,
         capacities: cute.Tensor,
         pools: tuple,
+        rings: Optional[cute.Tensor],
+        slots: Optional[cute.Tensor],
+        ends: Optional[cute.Tensor],
         interim: cutlass.Int32,
     ):
         token, stage, _ = cute.arch.block_idx()
@@ -674,6 +718,16 @@ class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
                 if stage == selected:
                     pool = pools[selected]
                     if page >= 0 and page < pool.shape[0]:
+                        mirror = None
+                        mirror_ok = True
+                        if cutlass.const_expr(rings is not None):
+                            mirror = rings[
+                                cutlass.Int32(slots[request]),
+                                selected,
+                                position % self.ring_rows,
+                                None,
+                            ]
+                            mirror_ok = position < ends[request]
                         self.store_normalized_row(
                             kv,
                             token * self.num_stages + selected,
@@ -681,15 +735,24 @@ class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
                             freqs,
                             frame,
                             pool[page, position % self.page_size, None],
+                            mirror,
+                            mirror_ok,
                         )
 
 
 class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
-    """Apply RMSNorm/RoPE and write each valid row directly into its managed page."""
+    """Apply RMSNorm/RoPE and write each valid row directly into its managed page.
 
-    def __init__(self, hidden_dim: int, rope_dim: int, eps: float, page_size: int):
+    With ``ring`` (``[slots, ring_rows, hidden]``) each written row is also stored at its
+    request's ring row ``position % ring_rows`` (``slots``: the request's ring slot).
+    """
+
+    def __init__(
+        self, hidden_dim: int, rope_dim: int, eps: float, page_size: int, ring_rows: int = 128
+    ):
         super().__init__(hidden_dim, rope_dim, 1, eps, True, True, False)
         self.page_size = page_size
+        self.ring_rows = ring_rows
 
     @cute.jit
     def __call__(
@@ -701,6 +764,8 @@ class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
         block_tables: cute.Tensor,
         start_pos: cute.Tensor,
         capacities: cute.Tensor,
+        ring: Optional[cute.Tensor],
+        slots: Optional[cute.Tensor],
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -711,6 +776,8 @@ class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
             block_tables,
             start_pos,
             capacities,
+            ring,
+            slots,
         ).launch(
             grid=[x.shape[0], 1, 1],
             block=[self.num_threads, 1, 1],
@@ -727,6 +794,8 @@ class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
         block_tables: cute.Tensor,
         start_pos: cute.Tensor,
         capacities: cute.Tensor,
+        ring: Optional[cute.Tensor],
+        slots: Optional[cute.Tensor],
     ):
         row, _, _ = cute.arch.block_idx()
         position = start_pos[row] - 1
@@ -737,6 +806,9 @@ class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
                 page = block_tables[row, logical_page]
         if page >= 0 and page < kv_cache.shape[0]:
             cache_pos = position % self.page_size
+            mirror = None
+            if cutlass.const_expr(ring is not None):
+                mirror = ring[cutlass.Int32(slots[row]), position % self.ring_rows, None]
             self.store_normalized_row(
-                x, row, weight, freqs, row, kv_cache[cutlass.Int64(page), cache_pos, None]
+                x, row, weight, freqs, row, kv_cache[cutlass.Int64(page), cache_pos, None], mirror
             )
