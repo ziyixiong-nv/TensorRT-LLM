@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
@@ -47,6 +48,10 @@ _TMA_MIN_BACKING_BYTES = 128 << 10
 _BATCHED_DECODE_NEXT_N = range(2, 9)
 
 
+# Steady steps re-check the pages their moved requests write only in debug mode; the full prepare
+# of every changed batch checks every request.
+_STEADY_PAGE_CHECKS = os.environ.get("TLLM_DEBUG_MODE", "")[0:1] == "1"
+
 # Below this many decode requests DeepGEMM's two 3-row passes cost less than one split-row pass.
 _SPLIT_ROW_MIN_REQUESTS = 4
 # Decode batches block-select from the split-row scorer's block maxima (SM100/103) on the candidate
@@ -74,13 +79,17 @@ def split_row_logits_heads(
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
-    run it as two rows when the batch can block-select (``block_select_batch``), whose selection
-    reads the kernel's block maxima.
+    run it as two rows on SM107, and elsewhere when the batch can block-select
+    (``block_select_batch``), whose selection reads the kernel's block maxima.
     """
     if heads != 32 or requests < _SPLIT_ROW_MIN_REQUESTS or not is_sm_100f():
         return 0
     if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k)
+        next_n == 4
+        and (
+            get_sm_version() == 107
+            or block_select_batch(requests * next_n, width, top_k, publish_k)
+        )
     ):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -2729,7 +2738,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         plan = self._csa2_steady_refresh
         if plan is None or plan[0] != key:
-            targets, sources, published_copies = [], [], []
+            targets, sources, published_copies, owner_copies = [], [], [], []
 
             def refresh(target, spec, published=None):
                 source = (
@@ -2739,6 +2748,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     targets.append(target)
                     sources.append(source)
                     published_copies.append(published is not None)
+                    owner_copies.append(published is None and spec[1] != CSA2CacheRole.SWA)
 
             for owner, table in self.csa2_global_page_tables.items():
                 refresh(table, (owner, CSA2CacheRole.GLOBAL))
@@ -2768,6 +2778,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 any(published_copies),
                 tuple(targets[owner_count:]),
                 None,
+                owner_copies,
             ]
         _, targets, sources, descriptors, max_rows, copies_published, swa_targets, copied = plan
         # The manager's per-row bounds cover the owner tables and the SWA tables

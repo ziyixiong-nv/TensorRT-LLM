@@ -94,6 +94,10 @@ def _make_runner(dist, max_batch=64, dummy_ok=True, rank=0):
     runner._get_or_create_padding_dummy = lambda rm, draft_len: dummy
     runner._is_mixed_encoder_decoder_batch = Mock(return_value=False)
     runner.get_graph_key = Mock(return_value=None)
+    runner.max_beam_width = 1
+    runner._capture_allowed = False
+    runner.supported_batch_sizes = [4, 8]
+    runner.graph_metadata = {}
     return runner
 
 
@@ -230,11 +234,12 @@ def test_agreed_replay_counts_skip_one_collective_and_are_consumed(variant: str)
 
 
 def _assert_payload_types(dist):
-    """The gathered vector is [can_run_cuda_graph, batch_size, sample_type]:
-    a bool and two ints, on both ranks."""
+    """The gathered vector is [can_run_cuda_graph, batch_size, sample_type], plus the
+    captured replay size on the graph lookup: a bool and ints, on both ranks."""
     for calls in dist.calls.values():
-        for flag, size, tier in calls:
-            assert type(flag) is bool and type(size) is int and type(tier) is int
+        for flag, size, *values in calls:
+            assert type(flag) is bool and type(size) is int
+            assert all(type(value) is int for value in values)
 
 
 def test_pad_batch_pads_to_the_largest_eligible_rank():
@@ -245,11 +250,11 @@ def test_pad_batch_pads_to_the_largest_eligible_rank():
 
     assert (padding0, padding1) == (1, 0)
     assert (batch0.batch_size, batch1.batch_size) == (4, 4)
-    assert dist.calls[0] == [[True, 3, _FULL], [True, 4, _FULL]]
-    assert dist.calls[1] == [[True, 4, _FULL], [True, 4, _FULL]]
+    assert dist.calls[0] == [[True, 3, _FULL], [True, 4, _FULL, 0]]
+    assert dist.calls[1] == [[True, 4, _FULL], [True, 4, _FULL, 0]]
     assert dist.rows == [
         [[True, 3, _FULL], [True, 4, _FULL]],
-        [[True, 4, _FULL], [True, 4, _FULL]],
+        [[True, 4, _FULL, 0], [True, 4, _FULL, 0]],
     ]
     _assert_payload_types(dist)
 
@@ -264,8 +269,8 @@ def test_ineligible_peer_does_not_skip_any_collective():
 
     assert (padding0, padding1) == (1, 0)
     assert result0 == result1 == (None, None, None)
-    assert dist.calls[0] == [[True, 3, _FULL], [True, 4, _FULL]]
-    assert dist.calls[1] == [[False, 2, _FULL], [False, 2, _FULL]]
+    assert dist.calls[0] == [[True, 3, _FULL], [True, 4, _FULL, 0]]
+    assert dist.calls[1] == [[False, 2, _FULL], [False, 2, _FULL, 0]]
     _assert_payload_types(dist)
 
 
@@ -279,8 +284,8 @@ def test_local_padding_dummy_failure_does_not_skip_any_collective():
 
     assert (padding0, padding1) == (0, 0)
     assert result0 == result1 == (None, None, None)
-    assert dist.calls[0] == [[True, 3, _FULL], [True, 3, _FULL]]
-    assert dist.calls[1] == [[True, 4, _FULL], [True, 4, _FULL]]
+    assert dist.calls[0] == [[True, 3, _FULL], [True, 3, _FULL, 0]]
+    assert dist.calls[1] == [[True, 4, _FULL], [True, 4, _FULL, 0]]
     _assert_payload_types(dist)
 
 

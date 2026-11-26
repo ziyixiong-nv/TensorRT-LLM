@@ -170,8 +170,8 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
             False,
             torch.cuda.get_device_capability() in ((10, 3), (10, 7)),
         ]
-        gate_hidden = torch.randn(3, 4, 5120, dtype=torch.bfloat16, device="cuda")
-        gate_kv = torch.randn(3, 25600, dtype=torch.bfloat16, device="cuda")
+        gate_hidden = torch.randn(64, 4, 5120, dtype=torch.bfloat16, device="cuda")
+        gate_kv = torch.randn(64, 25600, dtype=torch.bfloat16, device="cuda")
         expected_gate = _reference_v41_engram_gate(
             gate_hidden,
             gate_kv,
@@ -180,6 +180,7 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
             gate_config.norm_eps,
             True,
         )
+        gate_outputs = []
         for product in (None, gate_module._gate_norm_product):
             actual_gate = v41.engram_gate(
                 gate_hidden,
@@ -191,6 +192,9 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
                 norm_weight_product=product,
             )
             torch.testing.assert_close(actual_gate, expected_gate, rtol=8e-3, atol=2e-6)
+            gate_outputs.append(actual_gate)
+        if torch.cuda.get_device_capability() == (10, 7):
+            torch.testing.assert_close(gate_outputs[0], gate_outputs[1], rtol=0, atol=0)
 
     table_reference = (
         table_weight.float() * torch.exp2(table_scale.float() - 127).repeat_interleave(32, 1)

@@ -7841,6 +7841,10 @@ def scatter_packed_index_rows(
 
 
 _CONSTANT_ZEROS: dict[tuple, torch.Tensor] = {}
+# 1-D constants (staging asks for one per row count) are prefixes of one geometrically grown zero
+# buffer per device and dtype; outgrown buffers stay alive for graphs that captured them.
+_SHARED_ZERO_BUFFERS: dict[tuple, list[torch.Tensor]] = {}
+_SHARED_ZERO_MIN_ELEMENTS = 1 << 12  # 4K
 
 
 def _constant_zeros(device, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
@@ -7850,11 +7854,27 @@ def _constant_zeros(device, shape: tuple[int, ...], dtype: torch.dtype) -> torch
     constant costs one fill per distinct shape instead of one per launch and
     stays valid for graphs that captured its address.
     """
+    if len(shape) == 1:
+        zeros = _shared_constant_zeros(device, int(shape[0]), dtype)
+        if zeros is not None:
+            return zeros
     key = (str(device), tuple(shape), dtype)
     zeros = _CONSTANT_ZEROS.get(key)
     if zeros is None:
         zeros = _CONSTANT_ZEROS[key] = torch.zeros(shape, dtype=dtype, device=device)
     return zeros
+
+
+def _shared_constant_zeros(device, length: int, dtype: torch.dtype) -> torch.Tensor | None:
+    """The first ``length`` elements of the newest zero buffer of ``device`` and ``dtype``; None if
+    it would have to grow during a graph capture (the new buffer would live in the graph's pool)."""
+    buffers = _SHARED_ZERO_BUFFERS.setdefault((str(device), dtype), [])
+    if not buffers or buffers[-1].numel() < length:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        capacity = max(length, _SHARED_ZERO_MIN_ELEMENTS, 2 * buffers[-1].numel() if buffers else 0)
+        buffers.append(torch.zeros(capacity, dtype=dtype, device=device))
+    return buffers[-1][:length]
 
 
 def _page_mapping_args(

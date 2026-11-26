@@ -1448,6 +1448,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         copy_f32: cute.CopyAtom,
         store_bf16: cute.CopyAtom,
     ) -> None:
+        """The boundary of token ``block // ctas``, one 8-wide vector per thread."""
         tidx, _, _ = cute.arch.thread_idx()
         token = True
         if const_expr(self.handover_warp):

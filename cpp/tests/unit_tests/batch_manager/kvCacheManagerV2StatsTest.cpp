@@ -1471,6 +1471,72 @@ TEST_F(ReplayCacheTest, OptionalWindowClaimsSurviveIndependentPageRemoval)
     }
 }
 
+TEST_F(ReplayCacheTest, OptionalMatchRangesCoalesceWithoutBridgingGaps)
+{
+    constexpr int kTokensPerBlock = 128;
+    constexpr int kPrefix = 131'072;
+    for (int window : {1, kTokensPerBlock})
+    {
+        SCOPED_TRACE(window);
+        auto config = makeConfig();
+        config.tokensPerBlock = kTokensPerBlock;
+        config.cacheTiers = {GpuCacheTierConfig{32 << 20}};
+        addWindow(config, 1, window, ReusePolicy::OPTIONAL);
+        auto manager = std::make_shared<KvCacheManager>(config);
+        auto const encoder = manager->getLayerGroupId(LayerId{1});
+        auto const tokens = makeTokens(kPrefix);
+        TokenSpan const span{tokens.data(), kPrefix};
+        auto source = manager->createKvCache({}, {}, 1);
+        ASSERT_TRUE(source->resume(mStream));
+        ASSERT_TRUE(source->resize(kPrefix));
+        source->commit(span);
+        auto* page = source->blocks()[BlockOrdinal{1}].treeBlock->getPage(encoder);
+        ASSERT_NE(page, nullptr);
+        for (int coverage : {128, 127, 126, 0})
+        {
+            SCOPED_TRACE(coverage);
+            if (coverage == 0)
+            {
+                auto const holder = page->hold();
+                source->blocks()[BlockOrdinal{1}].treeBlock->unlinkPage(encoder);
+            }
+            else
+            {
+                page->numTokensInBlock = coverage;
+            }
+            auto reader = manager->createKvCache({}, span, 2, {}, {}, {}, false, std::nullopt, kPrefix);
+            EXPECT_EQ(reader->numCommittedTokens(), kPrefix);
+            auto const& status = reader->reuseStatus()[encoder.value()];
+            EXPECT_TRUE(status.complete);
+            EXPECT_EQ(status.endpoint, kPrefix);
+            std::vector<HalfOpenRange<int>> const expected
+                = coverage == kTokensPerBlock || (window == 1 && coverage == kTokensPerBlock - 1)
+                ? std::vector<HalfOpenRange<int>>{{1, kPrefix + 1}}
+                : std::vector<HalfOpenRange<int>>{
+                    {1, kTokensPerBlock + coverage + 1}, {2 * kTokensPerBlock + window - 1, kPrefix + 1}};
+            EXPECT_EQ(status.endpointRanges, expected);
+            reader->close();
+        }
+        // A waiting request holds only the bounded lookback, even for a long prefix.
+        for (int maxBacktrack : {0, 140})
+        {
+            auto reader = manager->createKvCache({}, span, 2, {}, {}, {}, false, std::nullopt, maxBacktrack);
+            EXPECT_EQ(reader->reuseStatus()[encoder.value()].endpointRanges,
+                (std::vector<HalfOpenRange<int>>{{kPrefix - maxBacktrack, kPrefix + 1}}));
+            int const firstHeld = (kPrefix - maxBacktrack + 1 - window) / kTokensPerBlock;
+            for (int ordinal = 2; ordinal < kPrefix / kTokensPerBlock - 1; ++ordinal)
+            {
+                auto* candidate = source->blocks()[BlockOrdinal{ordinal}].treeBlock->getPage(encoder);
+                ASSERT_NE(candidate, nullptr);
+                EXPECT_EQ(candidate->status(), ordinal < firstHeld ? PageStatus::DROPPABLE : PageStatus::HELD);
+            }
+            reader->close();
+        }
+        source->close();
+        manager->shutdown();
+    }
+}
+
 TEST_F(ReplayCacheTest, IndependentOptionalDropPreservesMigrationPeer)
 {
     auto config = makeConfig();

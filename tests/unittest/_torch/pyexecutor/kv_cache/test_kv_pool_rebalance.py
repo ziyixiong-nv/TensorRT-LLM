@@ -593,6 +593,7 @@ class TestConsumePreviousBatch:
 
             exe.dist.tp_gather.side_effect = gather_responses
             manager = object.__new__(KVCacheManagerV2)
+            manager._pending_preemption = {}
             manager.event_manager = KVCacheEventManager(
                 max_kv_event_entries=8,
                 attention_dp_rank=rank,

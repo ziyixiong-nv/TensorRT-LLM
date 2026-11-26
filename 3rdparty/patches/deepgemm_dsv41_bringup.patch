@@ -1,0 +1,162 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SM107: CUTLASS enables the SM100 MMA, TMA, tcgen05 and register-reconfiguration paths for __CUDA_ARCH__ 1070,
+# and the JIT cache key hashes those two headers.
+# sm100_paged_mqa_logits: a masked page (block-table bits 31..30 = 01) writes -inf below the row's context length.
+
+diff --git a/csrc/runtime/jit.hpp b/csrc/runtime/jit.hpp
+index bb7d619..faeff58 100644
+--- a/csrc/runtime/jit.hpp
++++ b/csrc/runtime/jit.hpp
+@@ -5,6 +5,8 @@
+ #include <string>
+ 
+ #include <cutlass/version.h>
++#include <deep_jit/utils/filesystem.hpp>
++#include <deep_jit/utils/hash.hpp>
+ #include <deep_jit/backend/cuda/backend.hpp>
+ #include <deep_jit/utils/env.hpp>
+ 
+@@ -18,7 +20,9 @@
+     const auto config = deep_jit::Config(
+         library_root,
+         "DG",
+-        "cutlass-" + std::to_string(CUTLASS_VERSION),
++        "cutlass-" + std::to_string(CUTLASS_VERSION) + "-" +
++            deep_jit::hash::get_hex_digest(deep_jit::read(include_dir / "cutlass/arch/config.h") +
++                                           deep_jit::read(include_dir / "cutlass/arch/reg_reconfig.h")),
+         {include_dir},
+         {"deep_gemm/"});
+ 
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
+index 0bcde60..53dde8b 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_mqa_logits.cuh
+@@ -417,8 +417,19 @@
+                     }
+                 }
+ 
++                // Paged: the rows' own context lengths bound the -inf columns of masked pages
++                uint32_t row_context[kNumValidTokens];
++                if constexpr (decltype(scheduler)::kIsPaged) {
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNumValidTokens; ++ i)
++                        row_context[i] = scheduler.get_row_context_len(scheduler.get_logits_row(q_block_idx, i));
++                }
++
+                 for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
+                     auto kv_offset = scheduler.get_logits_col(kv_base, kv_split_idx, math_thread_idx);
++                    bool masked_page = false;
++                    if constexpr (decltype(scheduler)::kIsPaged)
++                        masked_page = scheduler.is_masked_page(kv_offset / decltype(scheduler)::kPageKV);
+ 
+                     // FP8 consumes the KV pipeline directly to read per-KV scales;
+                     // MXFP4 / MXFP8 folds its scale into the MX SF UMMA, no extra scale
+@@ -517,6 +528,10 @@
+                             const uint32_t len = seq_k_end[i] - seq_k_start[i];
+                             logits[q_offset + kv_offset] = rel_kv < len ? result : kNegInf;
+                         } else {
++                            if constexpr (decltype(scheduler)::kIsPaged) {
++                                if (masked_page and kv_offset < row_context[i])
++                                    result = kNegInf;
++                            }
+                             logits[q_offset + kv_offset] = result;
+                         }
+                     }
+diff --git a/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh b/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh
+index 8306c78..80ee750 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/sm100_paged_mqa_logits.cuh
+@@ -360,11 +360,34 @@
+         return (kv_split_base + kv_split_idx) * SPLIT_KV;
+     }
+ 
++    // A block-table entry whose bits 31..30 are 01 is a masked page: the low 30 bits are the page to load,
++    // and its logits below the row's own context length are written as -inf.
++    static constexpr uint32_t kMaskedPageFlag = 1u << 30;
++
++    CUTLASS_DEVICE static bool is_masked_entry(const uint32_t& entry) {
++        return (entry >> 30) == 1u;
++    }
++
+     CUTLASS_DEVICE uint32_t get_kv_page_coord_by_page_offset(const uint32_t& page_offset) const {
+         if (page_offset >= cur_request_num_kv_pages)
+             return 0;
+         const auto block_table_offset = cur_block_table_row * static_cast<uint64_t>(block_table_stride);
+-        return block_table[block_table_offset + page_offset];
++        const auto entry = block_table[block_table_offset + page_offset];
++        return is_masked_entry(entry) ? entry & (kMaskedPageFlag - 1) : entry;
++    }
++
++    CUTLASS_DEVICE bool is_masked_page(const uint32_t& page_offset) const {
++        if (page_offset >= cur_request_num_kv_pages)
++            return false;
++        const auto block_table_offset = cur_block_table_row * static_cast<uint64_t>(block_table_stride);
++        return is_masked_entry(block_table[block_table_offset + page_offset]);
++    }
++
++    // A logits row's own context length (2D / varlen context lengths); 0 masks nothing otherwise
++    CUTLASS_DEVICE uint32_t get_row_context_len(const uint32_t& token_row) const {
++        if constexpr (kIsContextLens2D or kIsVarlen)
++            return context_lens[token_row];
++        return 0;
+     }
+ 
+     CUTLASS_DEVICE uint32_t get_logits_row(const uint32_t&, const uint32_t& token_idx) const {
+diff --git a/third-party/cutlass/include/cutlass/arch/config.h b/third-party/cutlass/include/cutlass/arch/config.h
+index 873e643..0a3f321 100644
+--- a/third-party/cutlass/include/cutlass/arch/config.h
++++ b/third-party/cutlass/include/cutlass/arch/config.h
+@@ -85,7 +85,10 @@
+ // SM100, SM100a
+ #if !CUTLASS_CLANG_CUDA && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
+   #define CUTLASS_ARCH_MMA_SM100_SUPPORTED 1
+-  #if (!defined(CUTLASS_ARCH_MMA_SM100_ENABLED) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000)
++  // SM107 (Rubin) reuses the SM100 (Blackwell) kernel family. Treat __CUDA_ARCH__ 1070
++  // like 1000 so the sm_107f cubin enables SM100 MMA/TMA/tcgen05 instead of the disabled
++  // PTX stubs (which crash with cudaErrorLaunchFailure).
++  #if (!defined(CUTLASS_ARCH_MMA_SM100_ENABLED) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1070))
+     #define CUTLASS_ARCH_MMA_SM100_ENABLED 1
+ 
+     #if (!defined(CUTLASS_ARCH_MMA_SM100A_ENABLED) && defined(__CUDA_ARCH_FEAT_SM100_ALL))
+@@ -97,7 +100,7 @@
+     #define CUTLASS_ARCH_MMA_SM100F_SUPPORTED 1
+     #endif
+ 
+-    #if (!defined(CUTLASS_ARCH_MMA_SM100F_ENABLED) && CUDA_ARCH_FAMILY(1000))
++    #if (!defined(CUTLASS_ARCH_MMA_SM100F_ENABLED) && (CUDA_ARCH_FAMILY(1000) || CUDA_ARCH_FAMILY(1070)))
+       #define CUTLASS_ARCH_MMA_SM100F_ENABLED CUTLASS_ARCH_MMA_SM100F_SUPPORTED
+     #endif
+   #endif
+diff --git a/third-party/cutlass/include/cutlass/arch/reg_reconfig.h b/third-party/cutlass/include/cutlass/arch/reg_reconfig.h
+index 93dd37d..618d99d 100644
+--- a/third-party/cutlass/include/cutlass/arch/reg_reconfig.h
++++ b/third-party/cutlass/include/cutlass/arch/reg_reconfig.h
+@@ -48,6 +48,7 @@
+       || (__CUDA_ARCH__ == 1000 && defined(__CUDA_ARCH_FEAT_SM100_ALL))     \
+       || (__CUDA_ARCH__ == 1010 && defined(__CUDA_ARCH_FEAT_SM101_ALL))     \
+       || (__CUDA_ARCH__ == 1030 && defined(__CUDA_ARCH_FEAT_SM103_ALL))     \
++      || (__CUDA_ARCH__ == 1070 && defined(__CUDA_ARCH_FEAT_SM107_ALL))     \
+       || (__CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL))     \
+       || (__CUDA_ARCH__ == 1210 && defined(__CUDA_ARCH_FEAT_SM121_ALL))     \
+     )
+@@ -58,6 +59,7 @@
+          (__CUDA_ARCH__ == 1000 && CUDA_ARCH_FAMILY(1000))  \
+       || (__CUDA_ARCH__ == 1010 && CUDA_ARCH_FAMILY(1010))  \
+       || (__CUDA_ARCH__ == 1030 && CUDA_ARCH_FAMILY(1030))  \
++      || (__CUDA_ARCH__ == 1070 && CUDA_ARCH_FAMILY(1070))  \
+       || (__CUDA_ARCH__ == 1200 && CUDA_ARCH_FAMILY(1200))  \
+       || (__CUDA_ARCH__ == 1210 && CUDA_ARCH_CONDITIONAL_OR_FAMILY(1210))  \
+     )

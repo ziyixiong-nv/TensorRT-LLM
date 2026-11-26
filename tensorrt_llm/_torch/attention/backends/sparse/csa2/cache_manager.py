@@ -1272,6 +1272,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._num_page_table_reuses += 1
             return None
         self._batch_rows = np.empty(0, dtype=np.int32)
+        self._batch_caches = None
         if not count:
             self._batch_conversion_inputs = None
             if swa_out is not None:

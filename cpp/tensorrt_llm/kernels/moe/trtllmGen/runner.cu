@@ -854,6 +854,7 @@ void Runner::run(
         args.valid_hidden_size.value_or(args.hidden_size),
         args.valid_intermediate_size.value_or(args.intermediate_size), args.max_num_ctas_in_batch_dim);
 
+    TLLM_CHECK_WITH_INFO(!args.skip_gemm2 || !args.do_finalize, "skip_gemm2 requires do_finalize == false.");
     // We do not fuse activation with FC1 for DeepSeek FP8 due to the weights shuffling constraint.
     TLLM_CHECK_WITH_INFO(!args.skip_gemm2 || !args.do_finalize, "skip_gemm2 requires do_finalize == false.");
     void* gemm2_input = workspace.gemm1_output;

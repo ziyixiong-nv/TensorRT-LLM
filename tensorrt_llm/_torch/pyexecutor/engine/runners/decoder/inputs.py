@@ -1078,6 +1078,7 @@ class DecoderInputPreparer:
         batch without attention DP can use the recorded counts directly.
         """
         record = steady_mtp.record
+        step = record.step_inputs
         requests = scheduled_requests.generation_requests
         use_full_prepare = (
             steady_mtp.steady_decode_prepare or self.breakable_cuda_graph_runner is not None

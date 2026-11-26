@@ -3251,18 +3251,19 @@ def fc2_stg_tmem_acc_load(*, tmem_subtile_tensor: cute.Tensor, **_):
 
 @cute.jit
 def fc2_ublk_tmem_acc_load(*, tmem_subtile_tensor: cute.Tensor, epi, **_):
-    # UBLK consumes a warp-local 32-hidden x 64-token slice.  The caller passes
-    # the CTA-level 128-hidden x 64-token subtile view, so select this epi
-    # warp's hidden block before issuing LDTM.x64.
+    # This warp's 32-hidden x 64-token slice as two 16-lane loads: per 8-token step a thread holds
+    # hidden rows lane // 4 and lane // 4 + 8 at tokens 2 * (lane % 4) and +1 (stmatrix fragments).
     tmem_subtile_per_warp = cute.logical_divide(tmem_subtile_tensor, (32, None))[(None, epi.warp_idx), None]
-    raw_regs = cute.make_rmem_tensor((64,), cutlass.Float32)
-    atom_ld32x32_x64 = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x64), cutlass.Float32)
-    cute.copy(
-        atom_ld32x32_x64,
-        wrap_into_copy_standard_layout(tmem_subtile_per_warp),
-        wrap_into_copy_standard_layout(raw_regs),
-    )
-    return (raw_regs,)
+    ptr = tmem_subtile_per_warp.iterator
+    half_lane_offset = 16 * TmemTranspose32x64B16Movm._tmem_row_stride
+    top_view = cute.make_tensor(ptr, TmemTranspose32x64B16Movm._tmem_layout(16, 64))
+    bottom_view = cute.make_tensor(ptr + half_lane_offset, TmemTranspose32x64B16Movm._tmem_layout(16, 64))
+    top = cute.make_rmem_tensor((32,), cutlass.Float32)
+    bottom = cute.make_rmem_tensor((32,), cutlass.Float32)
+    atom_ld16x256 = cute.make_copy_atom(tcgen05.Ld16x256bOp(tcgen05.Repetition.x8), cutlass.Float32)
+    cute.copy(atom_ld16x256, top_view, TmemTranspose32x64B16Movm._rmem_copy_view(top, 32))
+    cute.copy(atom_ld16x256, bottom_view, TmemTranspose32x64B16Movm._rmem_copy_view(bottom, 32))
+    return top, bottom
 
 
 @cute.jit

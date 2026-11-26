@@ -448,6 +448,7 @@ class ConfigurableMoE(MoE):
         if self.backend is not None:
             for attr in _BACKEND_SYNC_ATTRS:
                 setattr(self.backend, attr, getattr(self, attr))
+            self.backend.dynamic_ep = self.dynamic_ep
             # ``expert_size_per_partition`` may have just changed (EPLB slots),
             # and it sizes every per-expert activation constant.
             install_activation_params(self.backend)

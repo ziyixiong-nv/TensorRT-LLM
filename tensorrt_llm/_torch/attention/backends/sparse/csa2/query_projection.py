@@ -400,7 +400,10 @@ def fp8_query_gemm(
         )
     ):
         raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
-    tile = tile or _fp8_query_tile(m, n)
+    from tensorrt_llm._utils import get_sm_version
+
+    use_sm107_mma = get_sm_version() == 107 and 1024 <= m <= 2048 and n == 32768 and k == 1280
+    tile = tile or ((256, 256) if use_sm107_mma else _fp8_query_tile(m, n))
     cluster = cluster or (tile[0] // 128, 1)
     active = _max_active_clusters(cluster[0] * cluster[1])
     if cluster == (tile[0] // 128, 1) and m <= tile[0]:

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MoE router logits as K-chunk partials, for a consumer that sums them while it reads them.
 
-For mid-size token counts a router GEMM is latency-bound, and cuBLAS runs it as a split-K GEMM plus
+For decode token counts a router GEMM is latency-bound, and cuBLAS runs it as a split-K GEMM plus
 a separate reduce launch. Here the GEMM writes ``S`` K-chunk partials in one strided-batched launch,
 and the routing launch (``dsv4_route_nvfp4_quant``) sums them in the fixed order ``s = 0 .. S-1``.
 The logits change only in summation order; the sum is deterministic.

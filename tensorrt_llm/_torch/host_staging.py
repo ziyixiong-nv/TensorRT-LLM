@@ -19,6 +19,19 @@ from tensorrt_llm._utils import (
 _STAGING_RING = 2
 _COPY_BLOCK = 1024
 
+_CURRENT_STREAMS: dict[tuple[int, int], torch.cuda.Stream] = {}
+
+
+def current_stream(device_index: int | None = None) -> torch.cuda.Stream:
+    """``torch.cuda.current_stream()`` without a per-call device lookup or Stream construction."""
+    if device_index is None:
+        device_index = torch._C._cuda_getDevice()
+    key = (device_index, torch._C._cuda_getCurrentRawStream(device_index))
+    stream = _CURRENT_STREAMS.get(key)
+    if stream is None:
+        stream = _CURRENT_STREAMS[key] = torch.cuda.current_stream(device_index)
+    return stream
+
 
 def copy_host_to_device(store: dict, key, destination: torch.Tensor, value: torch.Tensor) -> None:
     """Asynchronously copy a host tensor into ``destination`` through pinned staging.

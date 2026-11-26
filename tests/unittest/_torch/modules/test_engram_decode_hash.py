@@ -296,17 +296,30 @@ def test_engram_decode_hash_preserves_validation(providers, case):
 
 
 @pytest.mark.parametrize("masked", [False, True])
-def test_engram_decode_hash_fuses_multi_token_requests(providers, monkeypatch, masked):
-    candidate, reference = providers()
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_engram_decode_hash_fuses_multi_token_requests(providers, monkeypatch, dtype, masked):
+    """Speculative steps scatter their tokens into the history in one launch; history and hashes
+    match the Torch path bit for bit."""
+    candidate, reference = providers(pad=-7)
+    for provider in (candidate, reference):
+        # Stored as int32: one wraps negative, one truncates to the dead marker.
+        provider._lookup_table[10] = 2**31 + 3
+        provider._lookup_table[20] = 2**32 - 1
     monkeypatch.setattr(candidate, "_lookback_from_history", Mock(side_effect=AssertionError))
-    mask = [True, True, False, True] if masked else None
-    # Speculative steps carry several tokens per request, each reading the ones before it.
-    for step in range(2):
-        ids = [10 + 8 * step, 20 + 8 * step, 22 + 8 * step, 24 + 8 * step]
-        positions = [step, 3 * step, 3 * step + 1, 3 * step + 2]
-        kwargs = _arguments(ids, positions, [1, 2], padded=8, mask=mask)
-        kwargs["seq_lens_host"] = torch.tensor([1, 3], dtype=torch.int32)
-        _assert_hashes(candidate.compute_hashes(**kwargs), reference.compute_hashes(**kwargs))
+    # Several tokens per request, each reading the ones before it, beside a one-token request.
+    request_ids, lengths = [7, 3, 11, 5], [4, 2, 3, 1]
+    for provider in (candidate, reference):
+        for request_id in request_ids:
+            provider.queue_history_seed(request_id, 1, [21, 22, 23], [True, not masked, True])
+    for step in range(5):
+        ids = [10, 20, -3, 10**9, 30 + step, 40 + step, 200, 7 * step, 255, 50 + step]
+        positions = [4 + 3 * step + j for length in lengths for j in range(length)]
+        if step == 3:
+            positions[4:6] = [-2, -1]  # Negative positions index from the row's end.
+        mask = [(j + step) % 4 != 1 for j in range(len(ids))] if masked else None
+        inputs = _arguments(ids, positions, request_ids, dtype=dtype, padded=16, mask=mask)
+        inputs["seq_lens_host"] = torch.tensor(lengths, dtype=torch.int32)
+        _assert_hashes(candidate.compute_hashes(**inputs), reference.compute_hashes(**inputs))
     torch.testing.assert_close(candidate._history, reference._history, atol=0, rtol=0)
 
 

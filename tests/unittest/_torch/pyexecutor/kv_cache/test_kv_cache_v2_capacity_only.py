@@ -337,6 +337,7 @@ def _generation_manager(draft_len: int, capacity: int = 100) -> tuple[KVCacheMan
     manager.max_beam_width = 1
     manager._effective_draft_len = MagicMock(return_value=draft_len)
     manager._fresh_page_fill = None
+    manager._windowed_layer_group_sizes = {}
     cache = _cache(capacity=capacity)
     cache.beam_width = 1
 

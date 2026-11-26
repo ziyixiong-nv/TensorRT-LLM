@@ -261,6 +261,18 @@ class CSA2Indexer(Indexer):
                 cache[key] = rows
         return rows.fill_(value)
 
+    def _zero_rows(self, count: int, device: torch.device) -> torch.Tensor:
+        """Int32 zeros of ``count`` rows from a buffer filled once outside graph capture and never
+        written (no fill launch in a decode graph), else ``_constant_rows``."""
+        buffer = self.__dict__.get("_zero_row_buffer")
+        if buffer is not None and buffer.device == torch.device(device) and buffer.numel() >= count:
+            return buffer[:count]
+        if torch.cuda.is_current_stream_capturing():
+            return self._constant_rows(count, 0, device)
+        buffer = torch.zeros(max(count, 256), dtype=torch.int32, device=device)
+        self.__dict__["_zero_row_buffer"] = buffer
+        return buffer[:count]
+
     def select_prepared_scores(
         self,
         scores: torch.Tensor,
