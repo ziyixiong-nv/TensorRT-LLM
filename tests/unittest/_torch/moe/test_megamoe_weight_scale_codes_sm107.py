@@ -1,19 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MegaMoE on SM107 with the routed weights' scale factors as exponent-offset codes: the layer's output equals,
-byte for byte, that of the kernel reading the E4M3 scales, with a DeepSeek-V4.1 checkpoint's experts at a decode
-rank's rows (528 over 25 experts, 204 over 24), eagerly and in a CUDA graph."""
+byte for byte, that of the kernel reading the E4M3 scales, eagerly and in a CUDA graph. One GPU runs a DeepSeek-V4.1
+checkpoint's experts at a decode rank's rows (528 over 25 experts, 204 over 24); four ranks run power-of-two
+synthetic scales with the shared expert fused into the kernel, a hi bucket with an idle and a short rank."""
 
 import contextlib
 import json
 import os
+import pickle
+import sys
+from typing import Optional
 
+import cloudpickle
 import pytest
 import torch
+from _torch.moe.quantize_utils import FP8BlockScalesQuantizeUtil, NVFP4QuantizeUtil
+from mpi4py import MPI
+from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4MoE
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op
 from tensorrt_llm._torch.moe.fused_moe import (
     RenormalizeMoeRoutingMethod,
@@ -21,7 +30,8 @@ from tensorrt_llm._torch.moe.fused_moe import (
     create_moe,
 )
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
@@ -34,6 +44,18 @@ _CHECKPOINT = os.environ.get(
     "MEGAMOE_SCALE_CODES_CHECKPOINT", f"{llm_models_root()}/DeepSeek-V4.1-Flash-1017-NVFP4"
 )
 _CHECKPOINT_LAYER = 7
+
+_WORLD_SIZE = 4
+_NUM_EXPERTS = 384
+# Per-rank rows: a hi bucket with an idle and a short rank.
+_COUNTS = [528, 300, 0, 1]
+
+cloudpickle.register_pickle_by_value(sys.modules[__name__])
+MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
+
+
+def _init_worker(paths: list[str]) -> None:
+    sys.path[:] = paths
 
 
 def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -151,3 +173,185 @@ def test_megamoe_weight_scale_codes_checkpoint_experts(rows: int, experts: int) 
         graph.replay()
         torch.cuda.synchronize()
         assert _same_bits(captured, expected), "the coded graph replay differs"
+
+
+def _powers_of_two(scale: torch.Tensor) -> torch.Tensor:
+    """Pair-equal power-of-two E4M3 scales within 15 octaves, from synthetic per-16 ones."""
+    pair = torch.maximum(scale.float()[:, 0::2], scale.float()[:, 1::2]).clamp_min(2.0**-6)
+    exponent = torch.ceil(torch.log2(pair)).clamp(-6, 8)
+    return torch.exp2(exponent).repeat_interleave(2, dim=-1).to(torch.float8_e4m3fn)
+
+
+def _assert_on_all_ranks(problem: Optional[str]) -> None:
+    """Fail on every rank together, so no rank is left waiting in the next collective."""
+    problems = mpi_allgather(problem)
+    assert not any(problems), problems
+
+
+def _run() -> None:
+    rank, world_size = mpi_rank(), mpi_world_size()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(
+        world_size=world_size,
+        rank=rank,
+        gpus_per_node=world_size,
+        tp_size=world_size,
+        moe_ep_size=world_size,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    pretrained = PretrainedConfig(
+        architectures=["DeepseekV41ForCausalLM"],
+        hidden_size=_HIDDEN_SIZE,
+        intermediate_size=_INTERMEDIATE_SIZE,
+        num_experts=_NUM_EXPERTS,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.5,
+        n_hash_layers=0,
+        n_shared_experts=1,
+        vocab_size=129280,
+        swiglu_limit=_CLAMP,
+        torch_dtype=torch.bfloat16,
+    )
+    shared_quant_config = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128)
+    routed_quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+    model_config = ModelConfig(
+        pretrained_config=pretrained,
+        mapping=mapping,
+        quant_config=shared_quant_config,
+        moe_backend="MEGAMOE_CUTEDSL",
+        max_num_tokens=1024,
+        moe_max_num_tokens=1024,
+        megamoe_fuse_shared_expert=True,
+        use_cuda_graph=True,
+    )
+    with torch.device("cuda", rank), torch.inference_mode():
+        torch.manual_seed(1701)
+        routed = NVFP4QuantizeUtil(
+            num_experts=_NUM_EXPERTS,
+            dtype=torch.bfloat16,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            hidden_size=_HIDDEN_SIZE,
+            quant_config=routed_quant_config,
+        ).create_weights(x_sf_global=torch.tensor(448.0 * 6.0))
+        for key in [k for k in routed if k.endswith(".weight_scale")]:
+            routed[key] = _powers_of_two(routed[key])
+        shared = FP8BlockScalesQuantizeUtil(
+            num_experts=1,
+            dtype=torch.bfloat16,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            hidden_size=_HIDDEN_SIZE,
+            quant_config=shared_quant_config,
+        ).create_weights(use_e8m0_scale=True)
+        moe = DeepseekV4MoE(
+            num_experts=_NUM_EXPERTS,
+            top_k=_TOP_K,
+            hidden_size=_HIDDEN_SIZE,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            shared_expert_intermediate_size=_INTERMEDIATE_SIZE,
+            aux_stream_dict={
+                AuxStreamType.MoeShared: torch.cuda.Stream(),
+                AuxStreamType.MoeChunkingOverlap: torch.cuda.Stream(),
+            },
+            dtype=torch.bfloat16,
+            model_config=model_config,
+            override_quant_config=routed_quant_config,
+            layer_idx=0,
+        )
+        assert isinstance(moe.experts.backend, MegaMoECuteDsl)
+        moe.experts.load_weights([routed])
+        moe.experts.post_load_weights()
+        moe.gate.load_weights(
+            [
+                {
+                    "weight": torch.randn(_NUM_EXPERTS, _HIDDEN_SIZE) / _HIDDEN_SIZE**0.5,
+                    "e_score_correction_bias": torch.randn(_NUM_EXPERTS, dtype=torch.float32)
+                    * 0.05,
+                }
+            ]
+        )
+        moe.shared_experts.gate_up_proj.load_weights(
+            [{k: shared[f"0.{w}.{k}"] for k in ("weight", "weight_scale")} for w in ("w1", "w3")]
+        )
+        moe.shared_experts.down_proj.load_weights(
+            [{k: shared[f"0.w2.{k}"] for k in ("weight", "weight_scale")}]
+        )
+        # Fused as the model does it: from the loaded shared Linears, before any post_load_weights.
+        fused = moe.experts.fuse_shared_expert(moe.shared_experts)
+        moe.shared_experts = None
+        problem = None
+        if not fused:
+            problem = "the shared expert was not fused"
+        elif moe.experts.backend._scale_codes is None:
+            problem = "the scales were not encoded"
+        _assert_on_all_ranks(problem)
+        gen = torch.Generator(device="cuda").manual_seed(100 + rank)
+
+        def hidden(rows: int) -> torch.Tensor:
+            return (0.5 * torch.randn(rows, _HIDDEN_SIZE, generator=gen, device="cuda")).to(
+                torch.bfloat16
+            )
+
+        def call(x: torch.Tensor, on: bool):
+            launches = []
+            with _codes(moe.experts.backend, on, launches):
+                out = moe(x, all_rank_num_tokens=_COUNTS).clone()
+            return out, launches
+
+        rows = _COUNTS[rank]
+        inputs = [hidden(rows) for _ in range(2)]
+        problem = None
+        for index, x in enumerate(inputs):
+            plain, plain_launches = call(x, False)
+            coded, coded_launches = call(x, True)
+            if set(plain_launches) != {False} or set(coded_launches) != {True}:
+                problem = f"input {index}: launches plain {plain_launches} coded {coded_launches}"
+            elif not _same_bits(plain, coded):
+                problem = f"input {index}: the output differs"
+            if problem:
+                break
+        _assert_on_all_ranks(problem)
+
+        x, source = hidden(rows), hidden(rows)
+        expected, _ = call(source, False)
+        launches = []
+        with _codes(moe.experts.backend, True, launches):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = moe(x, all_rank_num_tokens=_COUNTS)
+        # A plain call on other inputs between the capture and the replay.
+        call(hidden(rows), False)
+        x.copy_(source)
+        captured.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        problem = None
+        if set(launches) != {True}:
+            problem = f"captured launches {launches}"
+        elif not _same_bits(captured, expected):
+            problem = "the coded graph replay differs"
+        _assert_on_all_ranks(problem)
+        del graph
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
+    reason=f"Requires {_WORLD_SIZE} GPUs",
+)
+@pytest.mark.skipif(
+    get_sm_version() != 107, reason="The generation-phase MegaMoE kernel is SM107-only"
+)
+def test_megamoe_weight_scale_codes_sm107() -> None:
+    if mpi_world_size() == _WORLD_SIZE:
+        _run()
+        return
+    if mpi_world_size() > 1:
+        pytest.skip(f"Runs on {_WORLD_SIZE} MPI ranks or spawns its own")
+    with MPIPoolExecutor(
+        max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
+    ) as executor:
+        futures = [executor.submit(_run) for _ in range(_WORLD_SIZE)]
+        for future in futures:
+            future.result()

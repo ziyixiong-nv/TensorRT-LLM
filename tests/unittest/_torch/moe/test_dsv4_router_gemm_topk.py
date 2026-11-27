@@ -41,7 +41,7 @@ def _inputs(num_tokens, ties):
 
 
 # The model routes here from 8K tokens; from ~1K tokens cuBLAS does not split K, so the reference logits sum K in order.
-@pytest.mark.parametrize("num_tokens,ties", [(12345, True)])
+@pytest.mark.parametrize("num_tokens,ties", [(32768, True)])
 def test_router_gemm_topk_is_bitwise_to_gemm_then_apply(num_tokens, ties):
     from tensorrt_llm._torch.kernels.rubin.router_gemm_topk import router_gemm_topk
 
