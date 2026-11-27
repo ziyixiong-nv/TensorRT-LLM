@@ -413,7 +413,6 @@ _OWNER_PROMPT_TAG = 21000
 _PROMPT_PLACEHOLDER = np.zeros(1, dtype=np.int32).tobytes()
 
 
-_PROMPTLESS_STATE = os.environ.get("TLLM_BROADCAST_PROMPTLESS_STATE", "1") != "0"
 _PROMPT_SPLICE_ERROR = (
     "The pickled state of tensorrt_llm.bindings.executor.Request no longer leads with the prompt "
     "as int32 bytes, which broadcasting requests without their prompts (RequestBroadcaster "
@@ -421,8 +420,7 @@ _PROMPT_SPLICE_ERROR = (
 )
 _PROMPTLESS_STATE_ERROR = (
     "_PromptlessRequest no longer reads the pickled state of tensorrt_llm.bindings.executor.Request "
-    "field by field; with TLLM_BROADCAST_PROMPTLESS_STATE=0 the prompt is stripped from the full "
-    "state from Request.__getstate__ instead."
+    "field by field; update its fields to match Request.__getstate__."
 )
 
 
@@ -474,11 +472,7 @@ class _PromptlessRequest:
 
 def _request_without_prompt(request: ExecutorRequest) -> ExecutorRequest:
     """``request`` to broadcast, with the placeholder prompt (see _check_prompt_splice)."""
-    if _PROMPTLESS_STATE:
-        return ExecutorRequest(_PromptlessRequest(request.request), request.inputs)
-    stripped = Request.__new__(Request)
-    stripped.__setstate__((_PROMPT_PLACEHOLDER, *request.request.__getstate__()[1:]))
-    return ExecutorRequest(stripped, request.inputs)
+    return ExecutorRequest(_PromptlessRequest(request.request), request.inputs)
 
 
 def _state_probe(prompt: list[int]) -> Request:
@@ -536,19 +530,16 @@ def _state_fields_match(state: tuple, probe: Request) -> bool:
 
 def _check_prompt_splice() -> None:
     """Raise unless the binding's pickled ``Request`` state leads with the prompt as int32 bytes
-    and, with TLLM_BROADCAST_PROMPTLESS_STATE on, _PromptlessRequest reads the rest in order."""
+    and _PromptlessRequest reads the rest in order."""
     prompt = [1, 2, 3]
-    if _PROMPTLESS_STATE:
-        try:
-            probe = _state_probe(prompt)
-        except (AttributeError, RuntimeError, TypeError, ValueError) as e:
-            raise RuntimeError(_PROMPTLESS_STATE_ERROR) from e
-    else:
-        probe = Request(input_token_ids=prompt, max_tokens=1)
+    try:
+        probe = _state_probe(prompt)
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
+        raise RuntimeError(_PROMPTLESS_STATE_ERROR) from e
     state = probe.__getstate__()
     if not isinstance(state, tuple) or state[:1] != (np.asarray(prompt, dtype=np.int32).tobytes(),):
         raise RuntimeError(_PROMPT_SPLICE_ERROR)
-    if _PROMPTLESS_STATE and not _state_fields_match(state, probe):
+    if not _state_fields_match(state, probe):
         raise RuntimeError(_PROMPTLESS_STATE_ERROR)
     sent = pickle.dumps(_request_without_prompt(ExecutorRequest.adapt(probe)))
     if pickle.loads(sent).num_input_tokens != 1:

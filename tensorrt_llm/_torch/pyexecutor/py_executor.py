@@ -508,8 +508,6 @@ KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
 
-# TLLM_SPEC_DEC_STATS_FOLD=0 updates the per-position spec-decode counters every step.
-_SPEC_DEC_STATS_FOLD = os.environ.get("TLLM_SPEC_DEC_STATS_FOLD", "1") != "0"
 # Below this stream interval streamed responses read the counters about every step, so folding saves nothing.
 _SPEC_DEC_STATS_FOLD_MIN_STREAM_INTERVAL = 5
 
@@ -13055,8 +13053,7 @@ class PyExecutor:
         its (drafted, accepted) pair; _fold_spec_dec_stats adds the counts to
         the per-position and total counters when a response reads them.
         """
-        if (not _SPEC_DEC_STATS_FOLD or self.stream_interval
-                < _SPEC_DEC_STATS_FOLD_MIN_STREAM_INTERVAL):
+        if self.stream_interval < _SPEC_DEC_STATS_FOLD_MIN_STREAM_INTERVAL:
             self._accumulate_spec_dec_stats_per_step(sample_state)
             return
         for request in sample_state.requests:

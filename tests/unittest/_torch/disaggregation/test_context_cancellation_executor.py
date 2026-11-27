@@ -247,7 +247,6 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     """All CTX ranks join the empty GEN vote without releasing retained CTX ownership."""
     monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
-    monkeypatch.delenv("TLLM_DISAGG_GEN_CONSENSUS_GATE", raising=False)
     group = FakeDistGroup(world_size=2, tp_size=2)
     engines = [_executor(group.rank(rank)) for rank in range(2)]
     requests = [_request() for _ in engines]

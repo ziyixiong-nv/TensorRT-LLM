@@ -68,16 +68,14 @@ _GEN_CONSENSUS_LOG_EVERY = 10000
 
 class _GenConsensusGate:
     """Runs a replicated GEN batch's TP admission alignment and cancellation vote only while
-    broadcast work is pending and on tick rounds; ``TLLM_DISAGG_GEN_CONSENSUS_GATE=0`` runs all.
-    """
+    broadcast work is pending and on tick rounds."""
 
-    # All ranks must skip the same rounds: the env switch and every input must be the same on each
-    # rank (rank 0's broadcast, rounds, vote results); per-rank state such as a clock must never
-    # open a round or decide a vote.
+    # All ranks must skip the same rounds: every input must be the same on each rank (rank 0's
+    # broadcast, rounds, vote results); per-rank state such as a clock must never open a round or
+    # decide a vote.
 
     def __init__(self, rank: int) -> None:
         self.rank = rank
-        self.enabled = os.getenv("TLLM_DISAGG_GEN_CONSENSUS_GATE", "1") != "0"
         # GEN-only request ID -> (client ID, admission round of its broadcast), from the broadcast
         # until admitted on every rank, its cancellation completes or it goes stale.
         self.unadmitted: Dict[int, Tuple[int, int]] = {}
@@ -90,12 +88,7 @@ class _GenConsensusGate:
             0,
         )
         logger.info(
-            f"[gen consensus gate] rank {rank}: "
-            + (
-                "on (TP GEN admission alignment and cancellation vote)"
-                if self.enabled
-                else "off (TLLM_DISAGG_GEN_CONSENSUS_GATE=0)"
-            )
+            f"[gen consensus gate] rank {rank}: on (TP GEN admission alignment and cancellation vote)"
         )
 
     def note_broadcast(self, items: List["RequestQueueItem"]) -> None:
@@ -113,7 +106,7 @@ class _GenConsensusGate:
         self.admission_rounds += 1
         rounds = self.admission_rounds
         tick = rounds % _GEN_CONSENSUS_TICK == 0
-        run = not self.enabled or rounds == 1 or bool(self.unadmitted) or tick
+        run = rounds == 1 or bool(self.unadmitted) or tick
         if tick and self.unadmitted:
             oldest = rounds - _GEN_CONSENSUS_STALE_ROUNDS
             self.unadmitted = {
@@ -135,12 +128,7 @@ class _GenConsensusGate:
 
     def vote_round(self) -> bool:
         self.vote_rounds += 1
-        run = (
-            not self.enabled
-            or self.vote_pending
-            or self.vote_arrival
-            or self.vote_rounds % _GEN_CONSENSUS_TICK == 0
-        )
+        run = self.vote_pending or self.vote_arrival or self.vote_rounds % _GEN_CONSENSUS_TICK == 0
         self.vote_arrival = False
         self.counts["vote_run" if run else "vote_skipped"] += 1
         return run
