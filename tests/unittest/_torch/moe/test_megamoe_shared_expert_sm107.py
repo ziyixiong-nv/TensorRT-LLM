@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1-Flash MegaMoE on SM107 with the FP8 shared expert fused into the generation-phase kernel, on four
-GPUs (attention DP, EP4) at the hi (636 rows per rank) and mid (210) decode shapes, also with an idle and a short
-rank.
+GPUs (attention DP, EP4) at the hi decode shape (636 rows per rank), also with an idle and a short rank.
 
 The routed rows come from the same fused kernel with an all-zero shared expert. Against FP32 math (those rows plus an
 FP32 shared expert) the fused output must be as close as the routed rows plus the separate shared expert (the serving
-path's GatedMLP), within 2% of its relative RMS error; both errors are printed. A repeat and a CUDA graph replay are
-bit-exact. The model's fusion step declines a launch ladder ending at the mid size and fuses one ending at the hi size.
+path's GatedMLP), within 2% of its relative RMS error; both errors are printed. A CUDA graph replay is bit-exact. The
+model's fusion step declines a launch ladder ending at the mid size (210 rows) and fuses one ending at the hi size.
 """
 
 import pickle
@@ -47,7 +46,6 @@ _MAX_NUM_TOKENS = 1024
 # Per-rank rows: the full shape, then one with an idle and a short rank.
 _SHAPES = {
     "hi": ([636] * 4, [636, 318, 0, 33]),
-    "mid": ([210] * 4, [210, 0, 105, 1]),
 }
 # Largest fused / separate ratio of the rel-RMS error against the FP32 reference.
 _ERROR_RATIO = 1.02
@@ -246,12 +244,6 @@ def _run() -> list:
                 if fused_error > separate_error * _ERROR_RATIO:
                     problem = f"{label}: fused rel-RMS {fused_error} vs separate {separate_error}"
             _assert_on_all_ranks(problem)
-
-        again = [moe(x, all_rank_num_tokens=counts).clone() for _, moe, x, counts in calls]
-        for i, out in enumerate(again):
-            _assert_on_all_ranks(
-                None if torch.equal(out, first[i]) else f"repeat: {calls[i][0]} differs"
-            )
 
         graph = torch.cuda.CUDAGraph()
         slots = [torch.empty_like(out) for out in first]

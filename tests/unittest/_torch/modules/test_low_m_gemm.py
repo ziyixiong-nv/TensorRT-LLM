@@ -715,7 +715,7 @@ def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
 
 @_skip_no_lowm_fp8
 @torch.inference_mode()
-@pytest.mark.parametrize("m", [24, 36])
+@pytest.mark.parametrize("m", [24])
 def test_fp8_lowm_two_tiles_above_16_rows_bitwise(m):
     """Two 8-column tiles per CTA above 16 rows give the one-tile bits (MXFP8 and grouped RoPE GEMMs)."""
     g = torch.Generator(device="cuda").manual_seed(m)

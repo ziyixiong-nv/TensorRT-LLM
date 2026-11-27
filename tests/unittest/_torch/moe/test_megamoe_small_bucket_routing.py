@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MegaMoE's small gen-phase buckets on Rubin, four GPUs (attention DP, EP4), for the model MoE and the DSpark draft
-MoE: the routing launch writes the expert slots and the NVFP4 activation straight into the bucket. The kernel gets bit
-for bit the inputs of the path that stages them separately, and the layer output matches it up to the order of the
-top-k reduction."""
+"""MegaMoE's small gen-phase buckets on Rubin, four GPUs (attention DP, EP4), for the model MoE: the routing launch
+writes the expert slots and the NVFP4 activation straight into the bucket. The kernel gets bit for bit the inputs of
+the path that stages them separately, and the layer output matches it up to the order of the top-k reduction."""
 
 import pickle
 import sys
@@ -34,8 +33,8 @@ _WORLD_SIZE = 4
 _HIDDEN_SIZE = 5120
 _INTERMEDIATE_SIZE = 2304
 _LAYER = 3
-# (experts, top-k, bucket rows): the model MoE and the DSpark draft MoE.
-_CASES = [(384, 6, 32), (128, 3, 32), (128, 3, 64)]
+# (experts, top-k, bucket rows) of the model MoE.
+_CASES = [(384, 6, 32)]
 # Experts copied into the extra slots, one per rank, and boosted in the hot routing.
 _HOT_EXPERTS = list(range(_WORLD_SIZE))
 

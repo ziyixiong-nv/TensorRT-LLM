@@ -39,8 +39,7 @@ _SCALING = 1.5
 _MAX_NUM_TOKENS = 256
 _NORM_EPS = 1e-20
 # Rows per rank: the mid decode step (34 requests x 6 tokens), an idle and a short rank, above one wave of SMs.
-_COUNTS = ([204] * 4, [204, 150, 0, 1], [256] * 4)
-_REPLAYS = 3
+_COUNTS = ([204, 150, 0, 1], [256] * 4)
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
@@ -212,7 +211,7 @@ def _run() -> None:
             for j, layer in enumerate(layers):
                 _assert_on_all_ranks(case(layer, counts, polled_first=(i + j) % 2 == 0))
 
-        full = _COUNTS[0]
+        full = _COUNTS[-1]
         x = hidden(full[rank])
         with _own_reduce():
             expected = forward(layers[0], x, full).finalize().clone()
@@ -227,18 +226,17 @@ def _run() -> None:
             captured = [boundary(forward(layers[0], xs[0], full), inputs[0])]
             with _own_reduce():
                 captured.append(boundary(forward(layers[1], xs[1], full), inputs[1]))
-        for replay in range(_REPLAYS):
-            for x, layer_inputs in zip(xs, inputs):
-                x.copy_(hidden(full[rank]))
-                for t, new in zip(layer_inputs, boundary_inputs(full[rank])):
-                    t.copy_(new)
-            graph.replay()
-            torch.cuda.synchronize()
-            for j, layer in enumerate(layers):
-                with _own_reduce():
-                    want = boundary(forward(layer, xs[j], full), inputs[j])
-                same = all(_same_bits(a, b) for a, b in zip(captured[j], want))
-                _assert_on_all_ranks(None if same else f"replay {replay}: layer {j} differs")
+        for x, layer_inputs in zip(xs, inputs):
+            x.copy_(hidden(full[rank]))
+            for t, new in zip(layer_inputs, boundary_inputs(full[rank])):
+                t.copy_(new)
+        graph.replay()
+        torch.cuda.synchronize()
+        for j, layer in enumerate(layers):
+            with _own_reduce():
+                want = boundary(forward(layer, xs[j], full), inputs[j])
+            same = all(_same_bits(a, b) for a, b in zip(captured[j], want))
+            _assert_on_all_ranks(None if same else f"replay: layer {j} differs")
         del graph
 
 

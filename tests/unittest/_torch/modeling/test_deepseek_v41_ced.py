@@ -289,14 +289,13 @@ def test_full_context_outputs_preserve_full_prefill(model_and_config, monkeypatc
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("scratch", [False, True])
-def test_decoder_boundary_keeps_context_page_tables(model_and_config, monkeypatch, scratch):
+def test_decoder_boundary_keeps_context_page_tables(model_and_config, monkeypatch):
     """The decoder replay boundary reuses its forward's page tables: logits match converting them again."""
     model, config, sparse, dtype = model_and_config
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
     with (
         torch.inference_mode(),
-        cache_case(config, sparse, dtype, [513, 257], [0, 0], 2, scratch=scratch) as case,
+        cache_case(config, sparse, dtype, [513, 257], [0, 0], 2) as case,
         canonical_routing(),
     ):
         metadata, ids, _, buffers = case

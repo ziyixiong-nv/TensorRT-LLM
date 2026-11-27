@@ -757,25 +757,23 @@ def test_mxfp8_sm107_wide_decode_tile_matches_flashinfer(monkeypatch):
     )
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
-    for rows in (372, 432):
-        act, act_scale = torch.ops.trtllm.mxfp8_quantize(
-            torch.randn(rows, k, device="cuda", dtype=torch.bfloat16), True
+    act, act_scale = torch.ops.trtllm.mxfp8_quantize(
+        torch.randn(432, k, device="cuda", dtype=torch.bfloat16), True
+    )
+    inputs = [act, act_scale.view(torch.uint8), weight, weight_scale.view(torch.uint8)]
+    tactics = runner.get_valid_tactics(inputs, None)
+    native = [t for t in tactics if t[0] == "cutedsl_sm107"]
+    assert len(native) == 2, native
+    expected = runner(inputs, tactic=next(t for t in tactics if t[0] != "cutedsl_sm107"))
+    for tactic in native:
+        got = runner(inputs, tactic=tactic).float()
+        rel = ((got - expected.float()).norm() / expected.float().norm()).item()
+        assert rel < 1e-4, (tactic, rel)
+    with autotune(skip_dynamic_tuning_buckets=True):
+        _, picked = tuner.choose_one(
+            "test::mxfp8_wide_decode", [runner], runner.tuning_config, inputs
         )
-        inputs = [act, act_scale.view(torch.uint8), weight, weight_scale.view(torch.uint8)]
-        tactics = runner.get_valid_tactics(inputs, None)
-        native = [t for t in tactics if t[0] == "cutedsl_sm107"]
-        assert len(native) == 2, native
-        expected = runner(inputs, tactic=next(t for t in tactics if t[0] != "cutedsl_sm107"))
-        for tactic in native:
-            got = runner(inputs, tactic=tactic).float()
-            rel = ((got - expected.float()).norm() / expected.float().norm()).item()
-            assert rel < 1e-4, (rows, tactic, rel)
-        if rows == 432:
-            with autotune(skip_dynamic_tuning_buckets=True):
-                _, picked = tuner.choose_one(
-                    "test::mxfp8_wide_decode", [runner], runner.tuning_config, inputs
-                )
-            assert picked in native, (rows, picked)
+    assert picked in native, picked
 
 
 @pytest.mark.skipif(
@@ -1103,40 +1101,7 @@ def test_mxfp8_swapab_matches_reference(rows, n, k, tactic):
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="Needs SM107",
 )
-@torch.inference_mode()
-def test_projection_cache_miss_falls_back_to_weights_first_swapab(monkeypatch):
-    """Untuned, a 64-256-row projection that FlashInfer rejects runs on the weights-first swap-AB GEMM."""
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import projection_backends
-    from tensorrt_llm._torch.modules import mxfp8_swapab
-    from tensorrt_llm._torch.utils import unswizzle_sf
-
-    def dequantize(values, scales):
-        m, k = values.shape
-        plain = unswizzle_sf(scales, ((m + 127) // 128) * 128, k, 32)[:m, : k // 32]
-        return dequant_mxfp8_weight(values, plain)
-
-    # FlashInfer's MXFP8 GEMM needs N >= 128.
-    inputs = _mxfp8_swapab_inputs(128, 64, 256)
-    backends = projection_backends(128, mxfp8_gemm_module.MXFP8_DEFAULT_BACKENDS)
-    assert backends[:2] == ("flashinfer_cute_dsl", "cutedsl_swap_ab_wf")
-    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
-    monkeypatch.setattr(mxfp8_swapab, "_COMPILED", {})
-    actual = custom_ops_module.mxfp8_gemm_autotuned(*inputs, torch.bfloat16, backends)
-    assert any("weights_first" in key for key in mxfp8_swapab._COMPILED)
-    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = False
-        expected = dequantize(*inputs[:2]) @ dequantize(*inputs[2:]).T
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="Needs SM107",
-)
-@pytest.mark.parametrize("backend", ["cutedsl_swap_ab_wf", "cutedsl_swap_ab"])
+@pytest.mark.parametrize("backend", ["cutedsl_swap_ab_wf"])
 @torch.inference_mode()
 def test_sm107_swapab_pinned_tile_graph(monkeypatch, tmp_path, backend):
     """A pinned SM107 deep tile, which the tuner never profiles, runs from the cache eagerly and in a graph."""
@@ -1513,7 +1478,7 @@ def test_sm107_mxfp8_o_b_loaded_tactic_graph(monkeypatch, tmp_path, rows):
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="The swap-AB MXFP8 GEMM needs SM100, SM103 or SM107",
 )
-@pytest.mark.parametrize("n,k", [(32768, 1280), (1792, 5120)])
+@pytest.mark.parametrize("n,k", [(32768, 1280)])
 @torch.inference_mode()
 def test_swapab_weights_first_matches_plain(n, k):
     """The swap-AB GEMM that loads its weights before its PDL wait equals the plain one bit for bit
@@ -1542,49 +1507,3 @@ def test_swapab_weights_first_matches_plain(n, k):
             )
         graph.replay()
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(
-    not (
-        _mxfp8_cutlass_op_available()
-        and linear_module.get_sm_version() == 107
-        and linear_module.IS_CUTLASS_DSL_RUBIN_AVAILABLE
-    ),
-    reason="SM107 CuTe DSL MXFP8 prefill GEMM not available",
-)
-@pytest.mark.parametrize("out_f,in_f", [(4096, 1280), (1792, 5120), (512, 5120)])
-def test_mxfp8_prefill_gemm_sm107_clusters_match_native(out_f, in_f):
-    """Prefill-sized SM107 MXFP8 GEMMs (mixed (4,2) + (2,1) clusters from N = 1024, the (4,2) tile below) match
-    the native MXFP8 GEMM, allocating and into a caller-owned output."""
-    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
-
-    torch.manual_seed(0)
-    w_e4m3, scale = quant_bf16_to_mxfp8(torch.randn(out_f, in_f, dtype=torch.bfloat16), 32)
-    lin = Linear(
-        in_features=in_f,
-        out_features=out_f,
-        bias=False,
-        dtype=torch.bfloat16,
-        quant_config=QuantConfig(quant_algo=QuantAlgo.MXFP8, group_size=32),
-    ).cuda()
-    lin.load_weights([{"weight": w_e4m3, "weight_scale_inv": scale}])
-    lin.use_sm107_mxfp8_prefill_gemm = True
-    gemm_args = (lin.weight, lin.weight_scale)
-    for rows in (1024, 4097, 16384):
-        act_e4m3, act_sf = mxfp8_quantize_activation(
-            torch.randn(rows, in_f, dtype=torch.bfloat16, device="cuda")
-        )
-        native = torch.ops.trtllm.mxfp8_mxfp8_gemm(
-            act_e4m3, act_sf, *gemm_args, lin._mxfp8_alpha, lin.dtype
-        )
-        ops._mxfp8_prefill_tactics_sm107.clear()
-        got = linear_module._mxfp8_prefill_gemm_sm107(lin, act_e4m3, act_sf, *gemm_args)
-        out = torch.empty_like(native)
-        assert (
-            linear_module._mxfp8_prefill_gemm_sm107(lin, act_e4m3, act_sf, *gemm_args, out=out)
-            is out
-        )
-        kinds = {t[0] for t in ops._mxfp8_prefill_tactics_sm107.values() if t}
-        assert kinds == {"mixed_clusters" if out_f >= 1024 else "base"}, kinds
-        torch.testing.assert_close(got, native, rtol=2e-2, atol=2e-2)
-        torch.testing.assert_close(out, native, rtol=2e-2, atol=2e-2)

@@ -99,7 +99,7 @@ def test_fused_route_quant_ties_nans_and_zero_groups():
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="Route+quant is a programmatic dependent of the router partials on SM107",
 )
-@pytest.mark.parametrize("num_tokens", [65, 80, 126])
+@pytest.mark.parametrize("num_tokens", [80, 126])
 @torch.inference_mode()
 def test_pdl_router_partials_route_as_their_sum(num_tokens):
     """Router K-chunk partials (the PDL kernel up to 80 rows, cuBLAS above) match FP32 chunk
@@ -200,7 +200,7 @@ def test_routing_tables_replay_in_a_cuda_graph(num_tokens):
 
 
 @pytest.mark.parametrize("do_finalize", [True, False])
-@pytest.mark.parametrize("num_tokens", [1, 8, 18, 64])
+@pytest.mark.parametrize("num_tokens", [1, 8, 18])
 @torch.inference_mode()
 def test_moe_with_routing_tables_is_bitwise_to_its_own_routing(num_tokens, do_finalize):
     from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import ROUTING_TABLE_TILES

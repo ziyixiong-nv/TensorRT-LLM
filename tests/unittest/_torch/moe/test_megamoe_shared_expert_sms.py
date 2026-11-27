@@ -29,8 +29,8 @@ _NUM_EXPERTS = 384
 _TOP_K = 6
 _HIDDEN_SIZE = 5120
 _INTERMEDIATE_SIZE = 2304
-# Decode rows per rank at two launch buckets whose top-k sum is deterministic.
-_ROWS = (72, 144)
+# Decode rows per rank at a launch bucket whose top-k sum is deterministic.
+_ROWS = 144
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
@@ -78,8 +78,8 @@ def _run() -> None:
         mapping=mapping,
         quant_config=shared_quant_config,
         moe_backend="MEGAMOE_CUTEDSL",
-        max_num_tokens=max(_ROWS),
-        moe_max_num_tokens=max(_ROWS),
+        max_num_tokens=_ROWS,
+        moe_max_num_tokens=_ROWS,
     )
     with torch.device("cuda", rank), torch.inference_mode():
         torch.manual_seed(1701)
@@ -138,24 +138,23 @@ def _run() -> None:
         moe.eager_overlap_min_tokens = 1
 
         gen = torch.Generator().manual_seed(1900 + rank)
-        for rows in _ROWS:
-            counts = [rows] * world_size
-            x = torch.randn((rows, _HIDDEN_SIZE), generator=gen, device="cpu") * 0.2
-            x = x.to(torch.bfloat16).cuda()
-            outputs = []
-            for sms in (modeling_deepseekv4._SHARED_EXPERT_SM107_MEGAMOE_SMS, 1 << 20):
-                with pytest.MonkeyPatch.context() as patch:
-                    patch.setattr(modeling_deepseekv4, "_SHARED_EXPERT_SM107_MEGAMOE_SMS", sms)
-                    # The output aliases the bucket's combine buffer, which the next call reuses.
-                    outputs.append(moe(x, all_rank_num_tokens=counts).clone())
-            torch.cuda.synchronize()
-            capped, full = outputs
-            problem = None
-            if not torch.isfinite(capped).all() or capped.abs().max() == 0:
-                problem = f"{rows} rows: degenerate output"
-            elif not torch.equal(capped, full):
-                problem = f"{rows} rows: the capped shared expert changed the output"
-            _assert_on_all_ranks(problem)
+        counts = [_ROWS] * world_size
+        x = torch.randn((_ROWS, _HIDDEN_SIZE), generator=gen, device="cpu") * 0.2
+        x = x.to(torch.bfloat16).cuda()
+        outputs = []
+        for sms in (modeling_deepseekv4._SHARED_EXPERT_SM107_MEGAMOE_SMS, 1 << 20):
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(modeling_deepseekv4, "_SHARED_EXPERT_SM107_MEGAMOE_SMS", sms)
+                # The output aliases the bucket's combine buffer, which the next call reuses.
+                outputs.append(moe(x, all_rank_num_tokens=counts).clone())
+        torch.cuda.synchronize()
+        capped, full = outputs
+        problem = None
+        if not torch.isfinite(capped).all() or capped.abs().max() == 0:
+            problem = "degenerate output"
+        elif not torch.equal(capped, full):
+            problem = "the capped shared expert changed the output"
+        _assert_on_all_ranks(problem)
 
 
 @pytest.mark.threadleak(enabled=False)

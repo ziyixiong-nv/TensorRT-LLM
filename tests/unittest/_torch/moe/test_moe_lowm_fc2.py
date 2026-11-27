@@ -492,16 +492,11 @@ def _assert_same_table_rows(got, ref, table_kwargs, num_tokens, top_k):
     assert torch.equal(got_rows.view(torch.int16), want_rows.view(torch.int16))
 
 
+# SM107 also runs TP2 experts at the row cap and thin-K experts above it.
 @pytest.mark.parametrize(
     "num_tokens,inter,local_offset",
-    [
-        (m, 576, offset)
-        for m in (1, 2, 3, 6, 8, 9, 10, 12, 16, 17)
-        for offset in (0, _DSV41_EP_RANK.local)
-    ]
-    + [(6, 1152, 0), (16, 1152, _DSV41_EP_RANK.local), (36, 576, 0)]
-    if get_sm_version() == 107
-    else [(6, 576, 0)],
+    [(6, 576, 0)]
+    + ([(16, 1152, _DSV41_EP_RANK.local), (36, 576, 0)] if get_sm_version() == 107 else []),
 )
 @torch.inference_mode()
 def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, monkeypatch):

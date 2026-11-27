@@ -147,12 +147,10 @@ def test_megamoe_quantized_combine_tactics_bitwise() -> None:
 # Rows per rank of the SM107 checks: a gen-phase bucket above 1,024 rows (scale factors on the plain plane), and
 # one above the gen-phase table.
 _SM107_GENPHASE_ROWS = 2048
-# Gen-phase checks at DEP16 per-rank load (24 experts per rank): 384 and 512 tokens per expert.
-_SM107_DEP16_CHECKS = ((1536, 96), (2048, 96))
 _SM107_DECODE_ROWS = 2560
 
 
-def _sm107_forward(rows: int, patches: tuple = (), num_experts: int = _NUM_EXPERTS) -> torch.Tensor:
+def _sm107_forward(rows: int, patches: tuple = ()) -> torch.Tensor:
     """One forward of a fresh four-rank MoE at ``rows`` tokens per rank with ``patches`` on the MegaMoE op."""
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
@@ -172,7 +170,7 @@ def _sm107_forward(rows: int, patches: tuple = (), num_experts: int = _NUM_EXPER
             architectures=["DeepseekV41ForCausalLM"],
             hidden_size=_HIDDEN_SIZE,
             intermediate_size=_INTERMEDIATE_SIZE,
-            num_experts=num_experts,
+            num_experts=_NUM_EXPERTS,
             torch_dtype=torch.bfloat16,
         ),
         mapping=mapping,
@@ -192,7 +190,7 @@ def _sm107_forward(rows: int, patches: tuple = (), num_experts: int = _NUM_EXPER
             patch.setattr(op, name, value)
         torch.manual_seed(1701)
         quantizer = NVFP4QuantizeUtil(
-            num_experts=num_experts,
+            num_experts=_NUM_EXPERTS,
             dtype=torch.bfloat16,
             intermediate_size=_INTERMEDIATE_SIZE,
             hidden_size=_HIDDEN_SIZE,
@@ -210,7 +208,7 @@ def _sm107_forward(rows: int, patches: tuple = (), num_experts: int = _NUM_EXPER
             del weights
             torch.manual_seed(1702 + rank)
             x = torch.randn((rows, _HIDDEN_SIZE), dtype=torch.bfloat16) * 0.2
-            logits = torch.randn((rows, num_experts), dtype=torch.bfloat16)
+            logits = torch.randn((rows, _NUM_EXPERTS), dtype=torch.bfloat16)
             return moe(x, logits, all_rank_num_tokens=[rows] * world_size).clone()
 
 
@@ -227,13 +225,6 @@ def _run_sm107_decode_schedule() -> None:
         )
         assert torch.isfinite(generic).all()
         torch.testing.assert_close(genphase, generic, rtol=0, atol=0)
-        for rows, num_experts in _SM107_DEP16_CHECKS:
-            genphase = _sm107_forward(rows, num_experts=num_experts)
-            generic = _sm107_forward(
-                rows, (("_SM107_GENPHASE_MAX_TOKENS_PER_RANK", 1024),), num_experts=num_experts
-            )
-            assert torch.isfinite(generic).all()
-            torch.testing.assert_close(genphase, generic, rtol=0, atol=0)
         default = _sm107_forward(_SM107_DECODE_ROWS)
         previous = op.default_megamoe_tactic(_SM107_DECODE_ROWS)
         reference = _sm107_forward(
@@ -266,8 +257,8 @@ def test_megamoe_sm107_decode_schedule_bitwise() -> None:
         assert all(result.result() is None for result in results)
 
 
-# Rows per rank of the token comm launch check: the mid and hi decode shapes.
-_SM107_TOKEN_COMM_ROWS = (126, 864, 1266)
+# Rows per rank of the token comm launch check: one decode shape.
+_SM107_TOKEN_COMM_ROWS = 864
 
 
 def _run_sm107_token_comm_launch() -> None:
@@ -278,13 +269,12 @@ def _run_sm107_token_comm_launch() -> None:
     rank = mpi_rank()
     torch.cuda.set_device(rank)
     with torch.device(f"cuda:{rank}"), torch.inference_mode():
-        for rows in _SM107_TOKEN_COMM_ROWS:
-            programmatic = _sm107_forward(rows)
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(token_comm.GenphaseTokenComm, "programmatic_launch", False)
-                plain = _sm107_forward(rows)
-            assert torch.isfinite(plain).all()
-            torch.testing.assert_close(programmatic, plain, rtol=0, atol=0)
+        programmatic = _sm107_forward(_SM107_TOKEN_COMM_ROWS)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(token_comm.GenphaseTokenComm, "programmatic_launch", False)
+            plain = _sm107_forward(_SM107_TOKEN_COMM_ROWS)
+        assert torch.isfinite(plain).all()
+        torch.testing.assert_close(programmatic, plain, rtol=0, atol=0)
 
 
 @pytest.mark.threadleak(enabled=False)

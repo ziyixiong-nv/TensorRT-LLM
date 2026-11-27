@@ -508,7 +508,7 @@ def _run_fc12_placement() -> None:
             with torch.cuda.graph(graph):
                 out.copy_(_forward(moe, balancer, x, logits))
             graphs.append((graph, out))
-        moved, bitwise, worst = 0, True, 0.0
+        moved = 0
         live_rows = _FC12_ROWS - 64
         for step in range(3):
             before = list(moe.initial_global_assignments)
@@ -532,9 +532,7 @@ def _run_fc12_placement() -> None:
                 ref = reference[phase].float()
                 scale = ref.abs().max().item()
                 for got in (out, out_topk, graph_out):
-                    bitwise = bitwise and torch.equal(got, reference[phase])
                     diff = (got.float() - ref).abs().max().item()
-                    worst = max(worst, diff / max(scale, 1e-30))
                     # Each rank sums its experts into a BF16 partial, so near-cancelling partials
                     # differ by BF16 ulps of the partials, not of the output.
                     close = torch.allclose(got.float(), ref, rtol=2**-6, atol=2**-5 * scale)
@@ -558,11 +556,6 @@ def _run_fc12_placement() -> None:
             _assert_on_all_ranks(None if same else f"step {step}: counts differ from the live rows")
         _assert_on_all_ranks(None if moved else "no expert moved")
         _assert_on_all_ranks(None if controller.frozen else "not frozen after the last round")
-        print(
-            f"FC12_PLACEMENT rank {rank}: moved {moved} slots, bitwise {bitwise}, "
-            f"max |diff| / max |ref| {worst:.3e}",
-            flush=True,
-        )
 
 
 @pytest.mark.threadleak(enabled=False)

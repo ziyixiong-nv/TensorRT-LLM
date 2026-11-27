@@ -225,9 +225,6 @@ def test_vision_encoder_on_sm107_matches_math_attention() -> None:
         actual = model(patches, n_h, n_w)
         with sdpa_kernel(SDPBackend.MATH):
             expected = model(patches, n_h, n_w)
-    print(
-        f"max abs diff vs math attention: {(actual.float() - expected.float()).abs().max().item():.4g}"
-    )
     torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
 
 

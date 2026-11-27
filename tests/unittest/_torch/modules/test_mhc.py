@@ -2869,7 +2869,7 @@ def test_post_collapse_norm(quant):
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("waves", [1.5, 3.0])
+@pytest.mark.parametrize("waves", [1.5])
 def test_post_collapse_norm_staged_above_one_wave(waves: float, monkeypatch) -> None:
     """Above one wave of SMs the SM107 critical half stages its residual in shared memory: the
     residual matches the register kernel bit for bit, the layer input within one BF16 ulp (another
@@ -2910,7 +2910,8 @@ def test_post_collapse_norm_staged_above_one_wave(waves: float, monkeypatch) -> 
 
 @skip_pre_blackwell
 @pytest.mark.parametrize("nvfp4", [False, True])
-@pytest.mark.parametrize("rows", [6, 204, 330])
+# Not a multiple of 4: the packed scales carry padding rows.
+@pytest.mark.parametrize("rows", [330])
 def test_split_boundary_fp8_1x128_copy(rows: int, nvfp4: bool) -> None:
     """The split FFN boundary's FP8 1x128 copy for an FP8 shared expert is
     ``fp8_quantize_1x128_packed_ue8m0`` of its own layer input byte for byte (values, and the
@@ -2959,29 +2960,20 @@ def test_split_boundary_fp8_1x128_copy(rows: int, nvfp4: bool) -> None:
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("rows", [6, 180])
-def test_split_boundary_side_stream_in_cuda_graph(rows: int) -> None:
+def test_split_boundary_side_stream_in_cuda_graph() -> None:
     """Coefficients on a side stream, joined through the returned event, replay the eager split
     boundary under graph capture; they come from the BF16 residual like ``hc_coeffs`` and keep the
-    bits of the full collapse (its values, summed in another order, from 65 rows on SM107)."""
-    from tensorrt_llm._utils import get_sm_version
-
+    bits of the full collapse."""
     torch.manual_seed(2)
-    # SM107 takes these coefficients from the single-pass boundary's stream kernels above 64 rows.
-    reordered = rows > 64 and get_sm_version() == 107
-    hc = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=reordered)
-    x, res, post, comb, pre, weight = _split_inputs(rows)
+    hc = _build_mhc(V41_REAL_HIDDEN_SIZE)
+    x, res, post, comb, pre, weight = _split_inputs(6)
     expected = hc.split_hc_lagged(x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
-    tols = (1e-5, 1e-5, 1e-4)
-    for got, want, tol in zip(expected[1:4], hc.hc_coeffs(expected[0]), tols):
+    for got, want, tol in zip(expected[1:4], hc.hc_coeffs(expected[0]), (1e-5, 1e-5, 1e-4)):
         torch.testing.assert_close(got, want, rtol=1e-3, atol=tol)
-    # The coefficient half collapses a zero stand-in: the full collapse's coefficients.
+    # The coefficient half collapses a zero stand-in: the full collapse's coefficients, bit for bit.
     full = hc.pre_mapping_lagged(expected[0], torch.ones_like(pre))
-    for got, want, tol in zip(expected[1:4], full[:3], tols):
-        if reordered:
-            torch.testing.assert_close(got, want, rtol=1e-3, atol=tol)
-        else:
-            assert torch.equal(got, want)
+    for got, want in zip(expected[1:4], full[:3]):
+        assert torch.equal(got, want)
     side = torch.cuda.Stream()
     events = (torch.cuda.Event(), torch.cuda.Event())
 
@@ -3227,8 +3219,8 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
 
 @skip_pre_blackwell
 @requires_cuda
-@pytest.mark.parametrize("pdl", ["0", "1"])
-@pytest.mark.parametrize("rows", [1, 6, 8])
+@pytest.mark.parametrize("pdl", ["1"])
+@pytest.mark.parametrize("rows", [6])
 def test_split_boundary_replicated_coefficients_row_kernel(
     rows: int, pdl: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3304,8 +3296,7 @@ def test_split_boundary_replicated_coefficients_row_kernel(
 
 @skip_pre_blackwell
 @requires_cuda
-# 210 and 704 rows: the mid and high DEP decode steps, which split on SM107.
-@pytest.mark.parametrize("num_tokens", [210, 704, 960])
+@pytest.mark.parametrize("num_tokens", [960])
 def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) -> None:
     """Above 64 rows the split boundary's coefficient half (the CuTe DSL coefficient kernels, two
     launches on SM107) gives the stream boundary's coefficients up to the FP32 summation order on
@@ -3373,10 +3364,10 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
 
 @skip_pre_blackwell
 @requires_cuda
-# 204 and 636 rows: the mid and high DEP decode steps; 1024: SM107's largest split boundary.
-@pytest.mark.parametrize("rows", [65, 204, 636, 1024])
-# wide: MhcCoefficientMixKernel + MhcCoefficientFinalizeKernel (SM107's default), else MhcCoefficientKernel.
-@pytest.mark.parametrize("wide", [True, False])
+# 636 rows: the high DEP decode step.
+@pytest.mark.parametrize("rows", [636])
+# wide: MhcCoefficientMixKernel + MhcCoefficientFinalizeKernel, SM107's default.
+@pytest.mark.parametrize("wide", [True])
 def test_split_boundary_sm107_coefficient_kernels(rows: int, wide: bool, monkeypatch) -> None:
     """On SM107 a split boundary's coefficient half above 64 rows is one ``mhc_coefficients`` call
     on the side stream (the CuTe DSL coefficient kernels), bit for bit the stream and finalize

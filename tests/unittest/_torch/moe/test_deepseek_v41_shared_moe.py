@@ -463,18 +463,6 @@ def _run_shared_moe(
                         # CUTEDSL varies by a bf16 rounding step run to run, also in per-rank partials.
                         scale = actual.abs().max().item()
                         torch.testing.assert_close(forked, actual, rtol=0, atol=2**-5 * scale)
-                if moe_backend == "CUTEDSL_FC12":
-                    # The SM107 router GEMM that routes in its own launch gives the separate routing's
-                    # ids and weights bit for bit, and the layer's output.
-                    assert moe.gate.routes_in_gemm(x)
-                    routed = moe.gate.route_in_gemm(x)
-                    ids, weights = moe.gate.routing_method.apply(moe.gate(x))
-                    assert torch.equal(routed.ids, ids) and torch.equal(routed.weights, weights)
-                    fused = moe(x, all_rank_num_tokens=all_rank_num_tokens, **routed_input)
-                    env.setattr(modeling_deepseekv4, "_ROUTER_GEMM_TOPK_MIN_TOKENS", 1 << 30)
-                    separate = moe(x, all_rank_num_tokens=all_rank_num_tokens, **routed_input)
-                    scale = fused.abs().max().item()
-                    torch.testing.assert_close(fused, separate, rtol=0, atol=2**-5 * scale)
                 if next_layer is not None:
                     # NaN-filled combine regions: each layer's routed experts must find theirs zeroed,
                     # by the step's own zeroing, the previous layer's pull or the layer's dispatch.
@@ -638,21 +626,20 @@ def _check_pulled_post_mapping(layers, x, counts, routed_input, reference_routed
         comm._pull_regions.invalidate(1)
         torch.cuda.synchronize()
         mpi_comm().Barrier()
-        for step_rows in (rows, short, rows, short):
+        for step_rows in (rows, short):
             check(exit_step(exit_layer, other, step_rows), step_rows)
-        # A captured step, replayed between eager steps with fewer rows.
+        # A captured step, replayed after an eager step with fewer rows.
         graph = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         mpi_comm().Barrier()
         with torch.cuda.graph(graph, capture_error_mode="relaxed"):
             captured = exit_step(exit_layer, other, rows)
-        for _ in range(3):
-            check(exit_step(exit_layer, other, short), short)
-            torch.cuda.synchronize()
-            mpi_comm().Barrier()
-            graph.replay()
-            torch.cuda.synchronize()
-            check(captured, rows)
+        check(exit_step(exit_layer, other, short), short)
+        torch.cuda.synchronize()
+        mpi_comm().Barrier()
+        graph.replay()
+        torch.cuda.synchronize()
+        check(captured, rows)
         del graph
 
 

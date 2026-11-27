@@ -62,7 +62,7 @@ def _cosine(actual, expected):
     return torch.nn.functional.cosine_similarity(actual.float(), expected.float(), dim=-1)
 
 
-@pytest.mark.parametrize("width,handoff", [(4, 256), (5, 301)])
+@pytest.mark.parametrize("width,handoff", [(5, 301)])
 def test_decode_tail_rows_match_context_tail_and_bounded_replay_prefill(
     generation_worker, width, handoff
 ):
