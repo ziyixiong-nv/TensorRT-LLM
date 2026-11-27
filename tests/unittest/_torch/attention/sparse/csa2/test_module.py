@@ -1731,12 +1731,11 @@ def test_mega_attention_decode_step_on_release_weights(monkeypatch, layer):
 @torch.inference_mode()
 def test_mega_attention_block_ready_o_a_matches_sequential(monkeypatch):
     """A 528-row decode on MegaAttention whose O-A starts in MegaAttention's last wave
-    (TRTLLM_V41_MEGA_BLOCK_READY=1: rotated rows, two O-A launches) gives the sequential decode's
-    bits, eager and in graph replays, and leaves the block counters zeroed."""
-    from tensorrt_llm._torch.attention.backends.sparse.csa2 import mega_attention
+    (rotated rows, two O-A launches) gives the sequential decode's bits, eager and in graph
+    replays, and leaves the block counters zeroed."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import mega_attention, projection
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import block_ready_split
     from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -1750,7 +1749,7 @@ def test_mega_attention_block_ready_o_a_matches_sequential(monkeypatch):
     if mega_attention.mega_op() is None:
         pytest.skip("This build has no FlashMLA MegaAttention op")
     rows = 528
-    split = block_ready_split(rows, 8, 1024, torch.device("cuda"))
+    split = projection.block_ready_split(rows, 8, 1024, torch.device("cuda"))
     if split is None or not split[1]:
         pytest.skip(f"{rows} rows take no rotated block-ready O-A on this GPU")
     monkeypatch.setattr(CSA2TrtllmAttention, "direct_decode_serves", lambda *args: False)
@@ -1827,9 +1826,11 @@ def test_mega_attention_block_ready_o_a_matches_sequential(monkeypatch):
         assert layer._mega_serves(rows, metadata)
 
         def run(block_ready):
-            monkeypatch.setenv("TRTLLM_V41_MEGA_BLOCK_READY", "1" if block_ready else "0")
-            metadata.reset_routing()
-            return layer(hidden, metadata.csa2_positions, metadata).clone()
+            with monkeypatch.context() as patches:
+                if not block_ready:
+                    patches.setattr(projection, "block_ready_split", lambda *args: None)
+                metadata.reset_routing()
+                return layer(hidden, metadata.csa2_positions, metadata).clone()
 
         sequential = run(False)
         assert readies.pop() is None

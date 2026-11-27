@@ -1,7 +1,6 @@
 --- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
 +++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
-@@ -1,5 +1,22 @@
-+#include <cstdlib>
+@@ -1,5 +1,21 @@
  #include "common.h"
  
 +// TensorRT-LLM builds only the h_q == 64 op without Q norm (DeepSeek-V4.1 decode under attention DP).
@@ -23,7 +22,7 @@
  #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
  
  #include "params.h"
-@@ -209,7 +226,10 @@
+@@ -209,7 +225,10 @@
      uint32_t num_per_channels,
      bool use_tma_aligned_col_major_sf,
      bool round_sf,
@@ -35,7 +34,7 @@
  ) {
  #ifdef FLASH_MLA_IS_BUILD_ON_CUDA
      Arch arch = Arch();
-@@ -335,9 +355,20 @@
+@@ -335,9 +354,20 @@
      auto opts = q.options();
  
      TORCH_CHECK(d_v % (num_per_channels * 4) == 0); // 4 is the number of uint8 in uint32, since `use_packed_ue8m0` is `True`
@@ -59,7 +58,7 @@
      at::Tensor lse = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
      KU_CHECK_CONTIGUOUS(out_fp8);
      TORCH_CHECK(out_sf.stride(0) == 1);
-@@ -398,10 +429,40 @@
+@@ -398,10 +428,34 @@
  
          (fp8_e4m3*)out_fp8.data_ptr(),
          (uint32_t*)out_sf.data_ptr(),
@@ -69,12 +68,7 @@
 +        trtllm_layout ? 0u : (uint32_t)int64_stride_to_int(out_sf.stride(2))
      };
 +    params.trtllm_layout = trtllm_layout;
-+    // Temporary A/B switch (TLLM_FLASHMLA_EARLY_TRIGGER=1), off by default
-+    static const bool early_trigger = [] {
-+        const char *env = std::getenv("TLLM_FLASHMLA_EARLY_TRIGGER");
-+        return env != nullptr && env[0] == '1' && env[1] == '\0';
-+    }();
-+    params.early_trigger = early_trigger;
++    params.early_trigger = block_counters.has_value();
 +    if (block_counters.has_value()) {
 +        // The dependent O-A GEMM starts a 128-row block once its counter reaches the block's rows
 +        TORCH_CHECK(h_q == 64 && trtllm_layout, "block_counters need 64 heads and trtllm_layout");
@@ -83,7 +77,6 @@
 +        KU_CHECK_CONTIGUOUS(block_counters);
 +        TORCH_CHECK(block_counters->numel() >= (s_q + 127) / 128, "block_counters needs one counter per 128 rows");
 +        params.block_counters = (uint32_t*)block_counters->data_ptr();
-+        params.early_trigger = true;
 +    }
 +    TORCH_CHECK(row_rotation == 0 || (row_rotation > 0 && row_rotation < s_q), "row_rotation must be in [0, s_q)");
 +    params.row_rotation = (uint32_t)row_rotation;
@@ -102,7 +95,7 @@
      DISPATCH_NUM_HEADS(h_q, H_Q, ([&]() {
          DISPATCH_BOOLEAN_FLAG(enable_q_norm, ENABLE_Q_NORM, ([&]() {
              if (extra_model_type == ModelType::V41_FP4) {
-@@ -551,12 +612,19 @@
+@@ -551,12 +605,19 @@
  
  
  void register_fused_norm_rope_attn_rope_cast_fwd(pybind11::module_& m) {

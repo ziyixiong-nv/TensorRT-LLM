@@ -79,12 +79,6 @@ def _context_mxfp8_o_a() -> bool:
     return os.environ.get("TRTLLM_V41_CONTEXT_MXFP8_O_A", "0") == "1"
 
 
-def _mega_block_ready() -> bool:
-    """Where faster, the O-A projects each 128-row block of MegaAttention's output once its rows are
-    stored, in MegaAttention's last wave (TRTLLM_V41_MEGA_BLOCK_READY=1)."""
-    return os.environ.get("TRTLLM_V41_MEGA_BLOCK_READY", "0") == "1"
-
-
 def _lowm_tiles(n: int, rows: int) -> int:
     if rows >= _LOWM_TWO_TILE_MIN_ROWS and n % (8 * _LOWM_QUERY_TILES) == 0:
         return _LOWM_QUERY_TILES
@@ -2321,7 +2315,7 @@ class DeepseekV41Attention(nn.Module):
         )
         if prefetch_ctas and self._prefetch_events is None:
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
-        mega_ready = self._mega_block_ready_state(q) if mega and _mega_block_ready() else None
+        mega_ready = self._mega_block_ready_state(q) if mega else None
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
         state = CSA2ForwardState(
             metadata=attn_metadata,
