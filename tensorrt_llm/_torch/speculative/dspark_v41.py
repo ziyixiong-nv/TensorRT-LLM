@@ -3,7 +3,6 @@
 """Embedded DSpark over the CSA2 manager's explicit draft layers."""
 
 import contextlib
-import os
 
 import torch
 import torch.nn.functional as F
@@ -24,11 +23,6 @@ from ..pyexecutor import device_copy
 from .dspark import DSparkSpecMetadata, DSv4DSparkWorker, _backfills_main_kv
 from .dspark_v41_ring import RingFill, ring_entries
 from .dspark_v41_tables import RING_ENTRY_WORDS, PageTableStage
-
-# Set to 0 to project the attention-DP back-fill after the acceptance instead of beside the verify head.
-_DP_BACKFILL_FORK_ENV = "TRTLLM_DSPARK_DP_BACKFILL_FORK"
-# Set to 0 to fork only the interim rows' K/V (the draft then projects each bonus row's main-KV frame).
-_DP_BACKFILL_ALL_ROWS_ENV = "TRTLLM_DSPARK_DP_BACKFILL_ALL_ROWS"
 
 
 def _record_stream(tensors, stream) -> None:
@@ -209,12 +203,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         while the target's verify head runs (after the target's last MoE layer, so the fork never
         shares SMs with a MegaMoE kernel). The acceptance's back-fill then takes the result
         (``_take_prep_fork``) instead of projecting after it."""
-        if (
-            not self._prep_fork_model
-            or not do_multi_stream()
-            or attn_metadata.num_contexts != 0
-            or os.environ.get(_DP_BACKFILL_FORK_ENV, "1") != "1"
-        ):
+        if not self._prep_fork_model or not do_multi_stream() or attn_metadata.num_contexts != 0:
             return
         draft_model = self._prep_fork_model[0]
         num_gens = spec_metadata.num_generations
@@ -241,10 +230,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 # The back-fill reads the side-staged draft tables after joining this projection.
                 wait_dspark_stage()
             rows = torch.arange(num_tokens, device=captured.device).view(num_gens, width)
-            all_rows = (
-                os.environ.get(_DP_BACKFILL_ALL_ROWS_ENV, "1") == "1"
-                and self._backfill_writes_main_kv()
-            )
+            all_rows = self._backfill_writes_main_kv()
             main_x, kv = draft_model.project_backfill_rows(
                 captured, rows, all_rows=all_rows, in_order=all_rows
             )
@@ -347,33 +333,28 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 self._draft_ring_tables = torch.full_like(
                     self._draft_block_tables, self._scratch_slot
                 )
-                if os.environ.get("TLLM_DSPARK_FUSED_RING_FILL", "1") != "0":
-                    self._ring_fill = RingFill.create(self._draft_rings, self._draft_kv_buffers)
-            if os.environ.get("TLLM_DSPARK_PAGE_STAGE", "1") != "0":
-                ring = None
-                if (
-                    self._ring_fill is not None
-                    and os.environ.get("TLLM_DSPARK_STAGE_RING", "1") != "0"
-                ):
-                    ring = (
-                        self._ring_fill,
-                        self._draft_rings,
-                        self._draft_ring_tables,
-                        self._ctx_len,
-                        self._valid_len,
-                        self._position_initialized,
-                    )
-                # Staged entries address the slot rows and, written directly, the fallback rows.
-                self._page_stage = PageTableStage.create(
-                    self._draft_table_storage,
-                    self._batch_to_slot,
-                    self._draft_capacities,
-                    self._draft_fallback_block_tables,
-                    ring,
+                self._ring_fill = RingFill.create(self._draft_rings, self._draft_kv_buffers)
+            ring = None
+            if self._ring_fill is not None:
+                ring = (
+                    self._ring_fill,
+                    self._draft_rings,
+                    self._draft_ring_tables,
+                    self._ctx_len,
+                    self._valid_len,
+                    self._position_initialized,
                 )
-                if self._stage_side and self._page_stage is not None:
-                    # The staged row's copy does not wait for the previous step.
-                    self._page_stage.upload_early()
+            # Staged entries address the slot rows and, written directly, the fallback rows.
+            self._page_stage = PageTableStage.create(
+                self._draft_table_storage,
+                self._batch_to_slot,
+                self._draft_capacities,
+                self._draft_fallback_block_tables,
+                ring,
+            )
+            if self._stage_side and self._page_stage is not None:
+                # The staged row's copy does not wait for the previous step.
+                self._page_stage.upload_early()
         spec_metadata._dspark_worker = self
         self._prepare_page_tables(
             spec_metadata.request_ids,
