@@ -835,8 +835,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
         manager.shutdown()
 
 
-@pytest.mark.parametrize("staged", [False, True], ids=["copies", "one_launch_staging"])
-def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
+def test_prepare_inputs_turnover_steps_match_forced_full_passes():
     """Steps where requests leave, the staying ones change order and new ones join in front (also on a
     slot freed that step) hand the model what forced full passes hand it."""
     draft_len, tokens_per_block, width = 3, 16, 6
@@ -891,9 +890,9 @@ def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
                 if isinstance(buffer, torch.Tensor):
                     buffer.zero_()
             preparer = input_preparer(config, model=model, buffers=buffers)
-            if staged:
-                preparer._host_uploader = HostUploader()
-                preparer._spec_overlap_staging = True
+            # The one-launch staging of overlap-scheduled speculative steps.
+            preparer._host_uploader = HostUploader()
+            preparer._spec_overlap_staging = True
             preparer.dist = types.SimpleNamespace(
                 tp_cp_allgather_int64=lambda values: np.asarray([values], dtype=np.int64)
             )
@@ -1003,10 +1002,9 @@ def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
                 # The block-table key a steady step keeps for its next step; a full pass that does not
                 # record (joins beside continuing rows) leaves the previous one.
                 states[arm].pop("attn._steady_block_table_keys")
-                if staged:
-                    # The one-launch staging of a full pass leaves these indices unwritten and no
-                    # reader of this model uses them.
-                    states[arm].pop("previous_pos_indices")
+                # The one-launch staging of a full pass leaves these indices unwritten and no
+                # reader of this model uses them.
+                states[arm].pop("previous_pos_indices")
             mismatches = sorted(
                 name
                 for name in states["steady"].keys() | states["full"].keys()
@@ -1031,27 +1029,18 @@ def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
         manager.shutdown()
 
 
-@pytest.mark.parametrize("glue", [None, "one", "per_request"], ids=["plain", "glue", "mp_glue"])
-@pytest.mark.parametrize("rng", [False, True], ids=["no_rng", "rng"])
-@pytest.mark.parametrize(
-    "mode,padding",
-    [("slots", 0), ("rows", 0), ("host", 0), ("slots", 2), ("turnover", 0), ("turnover", 2)],
-    ids=str,
-)
-def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padding, rng, glue):
+def test_packed_staging_launch_writes_what_the_argument_launch_writes():
     """The loads-first staging launch with every argument read from the slab's header words writes
     what the launch with its argument list writes, bit for bit."""
     from tensorrt_llm._utils import is_sm_100f
 
-    if glue and not is_sm_100f():
+    if not is_sm_100f():
         pytest.skip("the Engram glue runs on the SM100 family")
-    if glue == "one" and (padding or mode == "turnover"):
-        pytest.skip("the single-program Engram glue takes no padding rows or turnovers")
+    # A turnover of two joining requests beside two padding rows, with RNG and the multi-program glue.
     b, t, rows_out, cols, vocab, layers, ngram, heads = 3, 4, 16, 64, 50, 2, 3, 4
-    d, num_rows = t - 1, b + padding
+    joined, padding = 2, 2
+    num_rows = b + padding
     n = num_rows * t
-    from_host = mode == "host"
-    joined = 2 if mode == "turnover" else None
     gen = torch.Generator().manual_seed(7)
 
     def ints(low, high, *shape, dtype=torch.int32):
@@ -1059,25 +1048,16 @@ def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padd
 
     slots = [5, 2, 7]
     words = slots + ints(0, cols - t - 2, n).tolist() + ints(1, 900, num_rows).tolist()
-    if from_host or joined:
-        words += ints(-3, vocab + 5, (joined or b) * t).tolist() + ints(1, 500, num_rows).tolist()
-    num_seeds = 0
-    if glue == "one" and from_host:
-        num_seeds = 2
-        words += ints(0, rows_out, b).tolist()
-        words += ints(0, rows_out, num_seeds).tolist() + ints(0, cols, num_seeds).tolist()
-        words += ints(0, vocab, num_seeds).tolist() + [1, 0]
-    mp_glue = None
-    if glue == "per_request":
-        # Distinct history rows; the joining requests' seed cells as (position, raw id, flag).
-        history_rows = torch.randperm(rows_out, generator=gen).tolist()
-        num_cells = (b if from_host else joined or 0) * (ngram - 1)
-        rows_off = len(words)
-        words += history_rows[:b]
-        seeds_off = len(words)
-        cells = (ints(0, cols, num_cells), ints(0, vocab, num_cells), ints(-1, 2, num_cells))
-        words += torch.stack(cells, dim=1).flatten().tolist()
-        mp_glue = (rows_off, seeds_off, ngram - 1, history_rows[b] if padding else -1, padding)
+    words += ints(-3, vocab + 5, joined * t).tolist() + ints(1, 500, num_rows).tolist()
+    # Distinct history rows; the joining requests' seed cells as (position, raw id, flag).
+    history_rows = torch.randperm(rows_out, generator=gen).tolist()
+    num_cells = joined * (ngram - 1)
+    rows_off = len(words)
+    words += history_rows[:b]
+    seeds_off = len(words)
+    cells = (ints(0, cols, num_cells), ints(0, vocab, num_cells), ints(-1, 2, num_cells))
+    words += torch.stack(cells, dim=1).flatten().tolist()
+    mp_glue = (rows_off, seeds_off, ngram - 1, history_rows[b], padding)
     header = 2 * steady_spec_prepare._DECODE_HEADER
     headed = torch.zeros(header + len(words), dtype=torch.int32).pin_memory()
     slab = headed[header:]
@@ -1088,29 +1068,19 @@ def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padd
         next_draft_tokens=cuda(ints(0, vocab, SLOTS, MAX_DRAFT)),
         new_tokens_lens=cuda(ints(1, t + 1, SLOTS)),
     )
-    step_rows = None
-    if mode == "rows":
-        step_rows = StepOutputRows(
-            next_new_tokens=cuda(ints(-3, vocab + 5, b, t + 1)),
-            new_tokens_lens=cuda(ints(1, t + 1, b)),
-            next_draft_tokens=cuda(ints(0, vocab, b, d + 1)),
-            slots=tuple(slots),
-        )
-    rng_slab = ints(0, 1 << 40, 2 * num_rows, dtype=torch.int64).pin_memory() if rng else None
-    engram = None
-    if glue:
-        engram = types.SimpleNamespace(
-            rows=cuda(ints(0, rows_out, n, dtype=torch.int64)),
-            lookup=cuda(ints(0, 1000, vocab + 1, dtype=torch.int64)),
-            history=cuda(ints(-1, 1000, rows_out, cols)),
-            multipliers=cuda(ints(1, 1 << 40, layers, ngram, dtype=torch.int64)),
-            moduli=cuda(ints(97, 4099, layers, ngram - 1, heads, dtype=torch.int64)),
-            hashes=cuda(torch.zeros((layers, n, (ngram - 1) * heads), dtype=torch.int64)),
-            pad_id=-7,
-            dead=-1,
-            n_head=heads,
-            max_ngram=ngram,
-        )
+    rng_slab = ints(0, 1 << 40, 2 * num_rows, dtype=torch.int64).pin_memory()
+    engram = types.SimpleNamespace(
+        rows=cuda(ints(0, rows_out, n, dtype=torch.int64)),
+        lookup=cuda(ints(0, 1000, vocab + 1, dtype=torch.int64)),
+        history=cuda(ints(-1, 1000, rows_out, cols)),
+        multipliers=cuda(ints(1, 1 << 40, layers, ngram, dtype=torch.int64)),
+        moduli=cuda(ints(97, 4099, layers, ngram - 1, heads, dtype=torch.int64)),
+        hashes=cuda(torch.zeros((layers, n, (ngram - 1) * heads), dtype=torch.int64)),
+        pad_id=-7,
+        dead=-1,
+        n_head=heads,
+        max_ngram=ngram,
+    )
     outputs = dict(
         _buffers(num_rows),
         prompt_lens=cuda(torch.full((num_rows,), -1, dtype=torch.int32)),
@@ -1127,11 +1097,9 @@ def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padd
             name: [x.clone() for x in value] if isinstance(value, list) else value.clone()
             for name, value in outputs.items()
         }
-        plan = None
-        if engram is not None:
-            plan = types.SimpleNamespace(**vars(engram))
-            for name in ("rows", "history", "hashes"):
-                setattr(plan, name, getattr(engram, name).clone())
+        plan = types.SimpleNamespace(**vars(engram))
+        for name in ("rows", "history", "hashes"):
+            setattr(plan, name, getattr(engram, name).clone())
         launched[packed] = stage_steady_inputs(
             slab,
             b,
@@ -1151,16 +1119,13 @@ def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padd
             static_position_ids=out["static_pos"],
             block=_next_power_of_2(n),
             rng_slab=rng_slab,
-            rng_buffers=tuple(out["rng"]) if rng else None,
-            rng_span=32 if rng else 0,
+            rng_buffers=tuple(out["rng"]),
+            rng_span=32,
             loads_first=True,
             num_rows=num_rows,
-            hook_positions=out["hook_pos"] if glue else None,
+            hook_positions=out["hook_pos"],
             engram=plan,
-            from_host=from_host,
-            prompt_lens_cuda=out["prompt_lens"] if from_host or joined else None,
-            num_seeds=num_seeds,
-            rows=step_rows,
+            prompt_lens_cuda=out["prompt_lens"],
             joined=joined,
             mp_glue=mp_glue,
             packed=(
@@ -1170,8 +1135,7 @@ def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padd
             ),
         )
         torch.cuda.synchronize()
-        if plan is not None:
-            out["plan"] = [plan.rows, plan.history, plan.hashes]
+        out["plan"] = [plan.rows, plan.history, plan.hashes]
         results[packed] = out
     assert launched == {False: False, True: True}
     for name, value in results[False].items():

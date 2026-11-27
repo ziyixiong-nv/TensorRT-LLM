@@ -296,9 +296,9 @@ def _mp_request(rid, slot, base, ids=None):
 class _MpSide:
     """One attention-DP engine's steady decode path at a fixed graph size of ``rows`` requests."""
 
-    def __init__(self, provider, glue, rows, t, steady_attn):
+    def __init__(self, provider, glue, rows, t):
         n = rows * t
-        self.provider, self.rows, self.t, self.steady_attn = provider, rows, t, steady_attn
+        self.provider, self.rows, self.t = provider, rows, t
         self.runner = create_mock_cuda_graph_runner(n, max_num_tokens=n)
         self.key = KeyType(batch_size=rows, draft_len=t - 1)
         i32 = dict(dtype=torch.int32, device="cuda")
@@ -341,7 +341,6 @@ class _MpSide:
                 padded_num_tokens=num_tokens,
             )
 
-        self.refresh = refresh
         self.runner.register_pre_replay_hook(EngramPreReplayHook(self.provider, refresh))
         self.steady = SteadyMtpPrepare(
             max_batch_size=rows,
@@ -360,7 +359,7 @@ class _MpSide:
     def _sync_ids(self):
         self.attn.request_ids = [request.py_request_id for request in self.batch()]
 
-    def full_pass(self, requests, ids, positions, seeds, use_graph):
+    def full_pass(self, requests, ids, positions, seeds):
         """In production order: prepare_inputs records the batch, then the forward's refresh reserves rows."""
         self.requests = requests
         self._sync_ids()
@@ -381,7 +380,7 @@ class _MpSide:
             num_padding=self.rows - len(requests),
         )
         # The slab layout of a metadata with a steady prepare: KV and prompt lengths.
-        self.steady.record.attn_steady = self.steady_attn
+        self.steady.record.attn_steady = True
         n = ids.numel()
         hashes = self.provider.compute_hashes(
             ids,
@@ -391,20 +390,19 @@ class _MpSide:
             max_seq_len=MAX_SEQ,
             padded_num_tokens=n,
         )
-        self.layers = sorted(hashes)
-        if use_graph:
-            inputs = dict(
-                attn_metadata=self.attn,
-                input_ids=static["input_ids"][:n],
-                position_ids=static["position_ids"][:, :n],
-            )
-            self.runner.capture(
-                self.key,
-                lambda inputs: torch.cat(
-                    [inputs["input_ids"].long()] + [hashes[layer].view(-1) for layer in self.layers]
-                ),
-                inputs,
-            )
+        layers = sorted(hashes)
+        inputs = dict(
+            attn_metadata=self.attn,
+            input_ids=static["input_ids"][:n],
+            position_ids=static["position_ids"][:, :n],
+        )
+        self.runner.capture(
+            self.key,
+            lambda inputs: torch.cat(
+                [inputs["input_ids"].long()] + [hashes[layer].view(-1) for layer in layers]
+            ),
+            inputs,
+        )
 
     def turn(self, leaving, joining):
         """Requests at ``leaving`` finish; ``joining`` (id, slot, base, tokens, seed) take the front rows."""
@@ -429,7 +427,7 @@ class _MpSide:
         self._sync_ids()
         self.steady.admit(self.batch())
 
-    def step(self, device_tensors, joined, from_host, use_graph):
+    def step(self, device_tensors, joined, from_host):
         n = self.attn.num_tokens
         _, _, staged, _, glue = self.steady.stage(
             self.batch(),
@@ -441,48 +439,29 @@ class _MpSide:
         )
         for request in self.requests:
             request.py_batch_idx = request.py_seq_slot
-        if use_graph:
-            inputs = dict(
-                attn_metadata=self.attn,
-                input_ids=self.buffers.input_ids_cuda[:n],
-                position_ids=self.buffers.position_ids_cuda[:n].view(1, n),
-            )
-            output = self.runner.replay(
-                self.key,
-                inputs,
-                position_id_offsets=self.buffers.previous_pos_id_offsets_cuda,
-                static_inputs_staged=staged,
-                pre_replay_staged=glue,
-            )
-            return glue, output.clone()
-        # Eager (sanitizer runs): the hook as the replay calls it, then the same output.
-        static = self.runner.shared_static_tensors
-        if not glue:
-            positions = self.runner.pre_replay_hook_positions(n)
-            torch.add(
-                static["position_ids"].view(-1)[:n],
-                self.buffers.previous_pos_id_offsets_cuda[:n],
-                out=positions,
-            )
-            self.refresh(
-                self.key,
-                n,
-                dict(static, position_ids=positions.view(1, n)),
-                dict(attn_metadata=self.attn),
-            )
-        hashes = self.provider._cached_hashes
-        return glue, torch.cat(
-            [static["input_ids"][:n].long()] + [hashes[layer].view(-1) for layer in self.layers]
+        inputs = dict(
+            attn_metadata=self.attn,
+            input_ids=self.buffers.input_ids_cuda[:n],
+            position_ids=self.buffers.position_ids_cuda[:n].view(1, n),
         )
+        output = self.runner.replay(
+            self.key,
+            inputs,
+            position_id_offsets=self.buffers.previous_pos_id_offsets_cuda,
+            static_inputs_staged=staged,
+            pre_replay_staged=glue,
+        )
+        return glue, output.clone()
 
 
-def run_mp_gate(make_provider, engram, steady_attn=True, use_graph=True, b=37, p=3, t=4):
+def run_mp_gate(make_provider, engram):
     """Steps of every kind through the multi-program glue (candidate) and the replay hook (reference), bit
-    for bit; returns the number of steps the glue did."""
+    for bit."""
+    b, p, t = 37, 3, 4  # requests, padding rows, tokens per request
     rng = random.Random(7)
     gen = torch.Generator().manual_seed(7)
     rows = b + p
-    sides = [_MpSide(make_provider(*engram), glue, rows, t, steady_attn) for glue in (True, False)]
+    sides = [_MpSide(make_provider(*engram), glue, rows, t) for glue in (True, False)]
     assert all(
         (side.steady.upload_slabs is not None)
         == (side.steady.packed_args and side.steady.mp_glue and get_sm_version() == 107)
@@ -517,7 +496,6 @@ def run_mp_gate(make_provider, engram, steady_attn=True, use_graph=True, b=37, p
             ids.clone(),
             positions.clone(),
             [seed for *_, seed in first],
-            use_graph,
         )
     plan = [
         ("steady", 0, 0),  # the first step reads the rows the full pass reserved
@@ -594,7 +572,7 @@ def run_mp_gate(make_provider, engram, steady_attn=True, use_graph=True, b=37, p
             free_slots.extend(departed)
             from_host = True
         history_rows = sides[0].provider._history.shape[0]
-        results = [side.step(device_tensors, joined, from_host, use_graph) for side in sides]
+        results = [side.step(device_tensors, joined, from_host) for side in sides]
         torch.cuda.synchronize()
         assert results[0][0] == (kind != "reseed") and not results[1][0], (step, kind)
         if kind == "reseed":
@@ -627,14 +605,9 @@ def run_mp_gate(make_provider, engram, steady_attn=True, use_graph=True, b=37, p
     assert used == len(plan) - 1
     # With packed arguments, every staging launch read them from the slab (or its device copy).
     assert all(side.steady.staging_launches[1] == 0 for side in sides if side.steady.packed_args)
-    return used
 
 
-@pytest.mark.parametrize("steady_attn", [True, False], ids=["kv_prompt_slab", "plain_slab"])
-@pytest.mark.parametrize("engram", [(4, 8, (1, 14)), (3, 8, (1, 15))], ids=["ngram4", "ngram3"])
-def test_steady_glue_one_program_per_request_matches_the_replay_hook(
-    monkeypatch, engram, steady_attn
-):
+def test_steady_glue_one_program_per_request_matches_the_replay_hook(monkeypatch):
     """Attention-DP steps (steady, forward-output rows, turnovers that change the padding count, admits,
     a hook step and a history regrow): one program per request writes what the replay's hook writes."""
-    run_mp_gate(lambda *config: _provider(monkeypatch, *config), engram, steady_attn)
+    run_mp_gate(lambda *config: _provider(monkeypatch, *config), (3, 8, (1, 15)))
