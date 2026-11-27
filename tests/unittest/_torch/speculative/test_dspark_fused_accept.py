@@ -48,11 +48,12 @@ class _StubWorker(SpecWorkerBase):
         return self._target_tokens
 
 
+@pytest.mark.parametrize("num_gens,K", [(4, 5), (132, 3)])
 @pytest.mark.parametrize("force", [0.0, 2.51])
-def test_fused_accept_matches_eager_path(force):
+def test_fused_accept_matches_eager_path(force, num_gens, K):
     """Strict acceptance (with the forced counts) on greedy logits, whose argmax the fused path
     takes itself: ties to the lowest column, -0.0 == 0.0, the first NaN wins, padded rows."""
-    K, num_gens, vocab = 5, 4, 129280
+    vocab, old = 129280, 300
     torch.manual_seed(int(force * 10))
     rows = num_gens * (K + 1)
     logits = torch.empty((rows, vocab + 64), dtype=torch.bfloat16, device="cuda")[:, :vocab]
@@ -73,14 +74,23 @@ def test_fused_accept_matches_eager_path(force):
         use_rejection_sampling=False,
         is_all_greedy_sample=True,
     )
-    attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0)
-    eager, fused = _StubWorker(target, force), _StubWorker(target, force)
+    attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0, num_ctx_tokens=0)
+    # ``prepared`` accepts in the launch that also advances the generation state.
+    eager, fused, prepared = (_StubWorker(target, force) for _ in range(3))
+    _slot_state(prepared, num_gens, num_gens, old)
+    position_ids = (torch.arange(K + 1, device="cuda") + old + 1).repeat(num_gens)
     # Later steps see the RNG counter the earlier ones advanced.
     for _ in range(3):
         want = eager.sample_and_accept_draft_tokens(logits, attn, spec)
         got = fused._fused_accept(logits, attn, spec)
+        accepted, num_accepted, bonus = prepared._fused_accept(
+            logits, attn, spec, prepare=(position_ids, rows)
+        )[:3]
         for g, w in zip(got, want):
             assert g.dtype == w.dtype and torch.equal(g, w)
+        for g, w in zip((accepted, num_accepted), want):
+            assert g.dtype == w.dtype and torch.equal(g, w)
+        assert torch.equal(bonus, want[0].gather(1, want[1].long()[:, None] - 1)[:, 0].long())
 
 
 class _StubV41Worker(DSv41DSparkWorker):

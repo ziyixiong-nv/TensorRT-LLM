@@ -6,7 +6,6 @@ the generation-block preparation (bonus tokens, captured rows, positions, slot s
 draft block inputs)."""
 
 import functools
-import os
 from typing import Optional
 
 import cutlass
@@ -16,7 +15,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
-from tensorrt_llm.logger import logger
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.math_utils import ceil_div
 
 try:
@@ -416,34 +415,22 @@ def _compact(dtype, shape):
     )
 
 
-_NOTED: set = set()
+# Smallest verify batch at which the wide argmax tile was measured faster on SM107.
+_WIDE_ARGMAX_TILE_MIN_ROWS = 204  # 51 requests at K=3
 
 
-def _note(message: str) -> None:
-    if message not in _NOTED:
-        _NOTED.add(message)
-        logger.info(message)
-
-
-def _argmax_tile() -> tuple[int, int]:
-    """(columns per block, threads) of the argmax partials: TLLM_DSPARK_ARGMAX_TILE=COLUMNSxTHREADS
-    (default 4096x128); fewer, wider blocks read the logits closer to HBM speed."""
-    value = os.environ.get("TLLM_DSPARK_ARGMAX_TILE", "")
-    if not value:
-        return DSparkArgmaxPartialKernel.columns, DSparkArgmaxPartialKernel.threads
-    columns, threads = (int(part) for part in value.split("x"))
-    _note(f"DSpark argmax partials: {columns} columns per block, {threads} threads")
-    return columns, threads
+def _argmax_tile(rows: int) -> tuple[int, int]:
+    """(columns per block, threads) of the argmax partials of ``rows`` logits rows; fewer, wider
+    blocks read a large SM107 batch closer to HBM speed."""
+    if rows >= _WIDE_ARGMAX_TILE_MIN_ROWS and get_sm_version() == 107:
+        return 16384, 256
+    return DSparkArgmaxPartialKernel.columns, DSparkArgmaxPartialKernel.threads
 
 
 def _accept_group(draft_len: int) -> int:
-    """Lanes per request in the fused accept-prepare: 32, or with TLLM_DSPARK_ACCEPT_GROUPED=1 the
-    next power of two above ``draft_len`` so one warp accepts several requests."""
-    if os.environ.get("TLLM_DSPARK_ACCEPT_GROUPED", "0") != "1":
-        return 32
-    group = 1 << draft_len.bit_length()
-    _note(f"DSpark accept-prepare: {group} lanes per request")
-    return group
+    """Lanes per request in the fused accept-prepare: on SM107 the next power of two above
+    ``draft_len``, so one warp accepts several requests; elsewhere the whole warp."""
+    return 1 << draft_len.bit_length() if get_sm_version() == 107 else 32
 
 
 @functools.cache
@@ -546,13 +533,13 @@ def dspark_argmax_partials(
 ) -> torch.Tensor:
     """``DSparkArgmaxPartialKernel`` partials ``[rows, ceil(vocab / columns)]`` of ``logits``
     (``[rows, vocab]``, unit column stride) with ``tile`` = (columns, threads) (default
-    ``_argmax_tile()``), or ``torch.argmax(logits, -1)`` for rows that are not whole 16-byte
+    ``_argmax_tile(rows)``), or ``torch.argmax(logits, -1)`` for rows that are not whole 16-byte
     vectors."""
     rows, vocab = logits.shape
     vec = 16 // logits.element_size()
     if vocab % vec or logits.stride(0) % vec or logits.data_ptr() % 16:
         return torch.argmax(logits, dim=-1)
-    columns, threads = _argmax_tile() if tile is None else tile
+    columns, threads = _argmax_tile(rows) if tile is None else tile
     partial = torch.empty((rows, ceil_div(vocab, columns)), dtype=torch.int64, device=logits.device)
     _compile_argmax_partial(logits.dtype, columns, threads)(logits, partial)
     return partial
