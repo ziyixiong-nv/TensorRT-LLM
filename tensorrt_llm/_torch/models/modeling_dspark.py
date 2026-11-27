@@ -1663,7 +1663,6 @@ _MAX_EXACT_FLOAT_ID = 1 << 24
 _GROUP_DRAFT_HEAD_MAX_ROWS = 192
 # The head GEMV's row limit (``mxfp8_draft_head.MAX_ROWS``); the W8A8 MXFP8 GEMM runs above it.
 _HEAD_STREAM_MAX_ROWS = 16
-_MARKOV_FIRST_NOTED: list = []
 
 
 def _vocab_split(head: LMHead) -> tuple[int, int]:
@@ -1716,65 +1715,6 @@ class CompactTPArgmax:
         self.next_new_tokens: torch.Tensor | None = None
         # Sorted row counts of the MXFP8 head GEMM that a tuning pass profiled on this rank.
         self._tuned_head_rows: list[int] = []
-        # TLLM_DSPARK_MARKOV_FIRST_EARLY: (bonus-token key, latent, bias, done event) of the chain's first
-        # position, computed on a side stream as soon as the bonus tokens exist; None otherwise.
-        self._first_bias: tuple | None = None
-
-    def start_first_bias(
-        self, head: LMHead, markov: VanillaMarkov, bonus_tokens: torch.Tensor
-    ) -> None:
-        """With TLLM_DSPARK_MARKOV_FIRST_EARLY=1, compute the Markov chain's first-position bias (the bonus
-        tokens' ``w1`` rows times ``w2``) on a side stream, for the loop of :meth:`try_propose` to take; the
-        caller joins it with :meth:`join_first_bias` whether or not the loop runs."""
-        self._first_bias = None
-        if (
-            os.environ.get("TLLM_DSPARK_MARKOV_FIRST_EARLY", "0") != "1"
-            or self.group is not None
-            or markov.markov_rank <= 0
-            or not bonus_tokens.is_cuda
-            or bonus_tokens.shape[0] == 0
-            or not self.supports_head(head)
-            or _vocab_split(head)[1] != 1
-        ):
-            return
-        self._prepare_weights(head, markov)
-        main = torch.cuda.current_stream()
-        side = private_stream(bonus_tokens.device.index, "dspark_markov_first")
-        side.wait_stream(main)
-        with torch.cuda.stream(side):
-            latent = torch.empty(
-                (bonus_tokens.shape[0], markov.markov_rank),
-                device=bonus_tokens.device,
-                dtype=torch.bfloat16,
-            )
-            tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
-            bias = F.linear(latent, self._w2)
-            done = torch.cuda.Event()
-            done.record(side)
-        self._first_bias = (
-            (bonus_tokens.data_ptr(), tuple(bonus_tokens.shape)),
-            latent,
-            bias,
-            done,
-        )
-        if not _MARKOV_FIRST_NOTED:
-            _MARKOV_FIRST_NOTED.append(True)
-            logger.info("DSpark Markov: first-position bias computed beside the draft stages")
-
-    def join_first_bias(self, bonus_tokens: Optional[torch.Tensor] = None) -> torch.Tensor | None:
-        """Join the side stream of :meth:`start_first_bias`; returns its bias when it was computed for these
-        ``bonus_tokens``, else None."""
-        pending, self._first_bias = self._first_bias, None
-        if pending is None:
-            return None
-        key, _, bias, done = pending
-        main = torch.cuda.current_stream()
-        main.wait_event(done)
-        # The side stream allocated the bias; this stream reads it.
-        bias.record_stream(main)
-        if bonus_tokens is None or key != (bonus_tokens.data_ptr(), tuple(bonus_tokens.shape)):
-            return None
-        return bias
 
     @staticmethod
     def supports_head(head: LMHead) -> bool:
@@ -1962,15 +1902,10 @@ class CompactTPArgmax:
             latent = torch.empty(
                 (batch, markov.markov_rank), device=base.device, dtype=torch.bfloat16
             )
-            first_bias = self.join_first_bias(bonus_tokens) if ranks == 1 else None
-            if first_bias is None:
-                tp_argmax.masked_embedding(previous, self._w1, latent)
+            tp_argmax.masked_embedding(previous, self._w1, latent)
             sampled = []
             for step in range(block_size):
-                if step == 0 and first_bias is not None:
-                    bias = first_bias
-                else:
-                    bias = F.linear(latent, self._w2)
+                bias = F.linear(latent, self._w2)
                 packet = torch.empty((batch, parts, 2), device=base.device, dtype=torch.float32)
                 tp_argmax.local_candidates(base[:, step], bias, offset, vocab, packet)
                 # Rank-major output avoids a post-collective column concatenation.
@@ -4362,18 +4297,6 @@ class DSv4DSparkDraftModel(nn.Module):
                 "DSpark attention weights are not bound; load the draft checkpoint with "
                 "load_weights(weights) before running the drafter."
             )
-        last_markov = self.mtp_layers[-1].markov_head
-        early_markov = (
-            not return_confidence
-            and not return_logits
-            and temperature <= 0.0
-            and self.uses_lagged_pre
-            and type(last_markov) is VanillaMarkov
-            and is_full_vocab_head(self.lm_head, last_markov)
-        )
-        if early_markov:
-            # The chain's first position needs only the bonus tokens: start it beside the stages.
-            self._compact_tp_argmax.start_first_bias(self.lm_head, last_markov, bonus_token_ids)
         freqs_cis = self._dspark_freqs_table(bonus_token_ids.device)
         if first_stage is None:
             first_stage = self.first_stage_inputs(bonus_token_ids, start_pos, valid_len)
@@ -4453,7 +4376,7 @@ class DSv4DSparkDraftModel(nn.Module):
             elif self.uses_lagged_pre:
                 h, pre_mix = h
 
-        result = self.forward_head(
+        return self.forward_head(
             h,
             bonus_token_ids,
             temperature=temperature,
@@ -4464,10 +4387,6 @@ class DSv4DSparkDraftModel(nn.Module):
             all_rank_num_tokens=all_rank_num_tokens,
             next_tokens=next_tokens,
         )
-        if early_markov:
-            # A head that did not take the first-position bias still joins its stream.
-            self._compact_tp_argmax.join_first_bias()
-        return result
 
     def take_next_new_tokens(self) -> Optional[torch.Tensor]:
         """``[G, block + 1]`` int32 ``[bonus, drafts]`` from the fused Markov chain of the last
