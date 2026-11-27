@@ -1607,7 +1607,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def _encode_scale_codes(self) -> Optional[Dict[str, torch.Tensor]]:
         """The routed weights' scale codes and the alphas with their base exponents, or None when a slot's scales
         are not representable (weight_scale_codes.py)."""
-        from .weight_scale_codes import encode, fold_base, unblock_scales
+        from .weight_scale_codes import CTA_ROWS, K_TILE, encode, fold_base, unblock_scales
 
         hidden = int(self.hidden_size)
         gate_up = int(self.expand_intermediate_size_per_partition)
@@ -1616,6 +1616,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             ("fc1", self.mega_fc1_weight_sf.data, gate_up, hidden // 16, self.fc31_alpha.data),
             ("fc2", self.mega_fc2_weight_sf.data, hidden, gate_up // 2 // 16, self.fc2_alpha.data),
         ):
+            # Codes cover whole 128-row and 256-column tiles; other shapes keep their E4M3 scales.
+            if rows % CTA_ROWS or (sf_cols * 16) % K_TILE:
+                return None
             words, bases = [], []
             for lo in range(0, blocked.shape[0], self._SCALE_CODE_SLOT_CHUNK):
                 chunk = blocked[lo : lo + self._SCALE_CODE_SLOT_CHUNK].view(torch.uint8)
