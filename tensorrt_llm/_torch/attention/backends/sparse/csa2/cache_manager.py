@@ -335,6 +335,8 @@ class CSA2CacheManager(KVCacheManagerV2):
     _gpu_tier_quota: int | None = None
 
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
+    # _can_commit_generation_blocks only narrows the base's.
+    _narrows_generation_commit = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:

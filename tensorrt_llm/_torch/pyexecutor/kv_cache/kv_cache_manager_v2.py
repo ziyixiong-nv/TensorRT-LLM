@@ -2429,6 +2429,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _lean_max_window: Optional[int] = None
     _cached_index_views = False
     _index_view_cache: Optional[Tuple[torch.Tensor, Dict[int, Tuple[memoryview, ...]]]] = None
+    # True on a subclass whose _can_commit_generation_blocks only narrows the base's through super().
+    _narrows_generation_commit = False
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -3635,6 +3637,7 @@ class KVCacheManagerV2(BaseResourceManager):
             and self._fresh_page_fill is None
             and cls._ensure_generation_beam_width is KVCacheManagerV2._ensure_generation_beam_width
             and cls._log_window_crossing is KVCacheManagerV2._log_window_crossing
+            and cls._generation_history_length is KVCacheManagerV2._generation_history_length
         )
         # The draft width is get_draft_token_length's whenever that is non-zero, unless a subclass says otherwise.
         self._lean_draft_slots = (
@@ -3643,10 +3646,15 @@ class KVCacheManagerV2(BaseResourceManager):
             and cls._effective_draft_len is KVCacheManagerV2._effective_draft_len
             and cls._generation_draft_slots is KVCacheManagerV2._generation_draft_slots
         )
-        # try_commit_generation_blocks' manager-wide terms are checked once per update when not overridden.
+        # The commit check's manager-wide terms are read once per update while
+        # _can_commit_generation_blocks is the base's or only narrows it.
         self._lean_commit_check = (
             self._lean_step
-            and cls._can_commit_generation_blocks is KVCacheManagerV2._can_commit_generation_blocks
+            and (
+                cls._narrows_generation_commit
+                or cls._can_commit_generation_blocks
+                is KVCacheManagerV2._can_commit_generation_blocks
+            )
             and cls.try_commit_generation_blocks is KVCacheManagerV2.try_commit_generation_blocks
         )
         # Opt-in on top of the lean step: a run of generation requests is grown, and a step's caches
@@ -9956,8 +9964,8 @@ class KVCacheManagerV2(BaseResourceManager):
         if request.context_remaining_length == 0 and not keep_committing:
             kv_cache.stop_committing()
 
-    def _can_commit_generation_blocks(self, request: LlmRequest) -> bool:
-        """Whether decode KV remains a valid reusable logical prefix."""
+    def _generation_commit_enabled(self) -> bool:
+        """The request-independent terms of the base ``_can_commit_generation_blocks``."""
         return (
             self.enable_block_reuse
             and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
@@ -9971,6 +9979,12 @@ class KVCacheManagerV2(BaseResourceManager):
             and not self.is_draft
             # Committed blocks keep only beam 0, but beams diverge in decode.
             and self.max_beam_width == 1
+        )
+
+    def _can_commit_generation_blocks(self, request: LlmRequest) -> bool:
+        """Whether decode KV remains a valid reusable logical prefix."""
+        return (
+            self._generation_commit_enabled()
             and not request.is_dummy_request
             and not request.is_context_only_request
         )
@@ -11308,14 +11322,7 @@ class KVCacheManagerV2(BaseResourceManager):
         keep_growth = self._keep_growth_block and not manages_history
         sharing = self._sharing
         # Off for every request when a manager-wide term of _can_commit_generation_blocks is off.
-        commit = not self._lean_commit_check or (
-            self.enable_block_reuse
-            and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
-            and not manages_history
-            and self.kv_connector_manager is None
-            and sharing is None
-            and not is_draft
-        )
+        commit = not self._lean_commit_check or self._generation_commit_enabled()
         finished = (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
         if self._native_step is True and not keep_growth and sharing is None and not commit:
             self._update_generation_native(requests, finished)
