@@ -1501,8 +1501,6 @@ class SteadyMtpPrepare:
         self.record: SteadyMtpRecord | None = None
         self.use_mrope = use_mrope
         self.steady_decode_prepare = steady_decode_prepare
-        # Steps where requests left or joined the recorded batch are staged too (turns_over).
-        self.turnover_enabled = os.environ.get("TLLM_STEADY_MTP_TURNOVER", "1") != "0"
         max_requests = max(1, int(max_batch_size))
         # One staging-kernel BLOCK for every batch size of this engine, and its variant compiled now.
         self.block: int | None = None
@@ -1527,22 +1525,11 @@ class SteadyMtpPrepare:
 
                     # One program refreshes a batch the block (the engine's maximum batch and draft
                     # width) covers; attention DP and larger blocks take one program per request.
-                    mp = (
+                    self.glue_runner, self.glue_provider = graph_runner, hook.provider
+                    self.mp_glue = (
                         graph_runner.config.enable_attention_dp
                         or self.block > DECODE_REFRESH_MAX_ROWS
                     )
-                    if not mp or os.environ.get("TLLM_STEADY_MTP_ENGRAM_GLUE", "1") != "0":
-                        self.glue_runner, self.glue_provider = graph_runner, hook.provider
-                        self.mp_glue = mp
-                    else:
-                        logger.info(
-                            "Engram refresh uses the replay hook: TLLM_STEADY_MTP_ENGRAM_GLUE=0 turns off "
-                            "its one-program-per-request form (staging block %d, fused refresh limit %d, "
-                            "attention DP %s)",
-                            self.block,
-                            DECODE_REFRESH_MAX_ROWS,
-                            graph_runner.config.enable_attention_dp,
-                        )
         # The joining requests' seed cells carry four words each.
         seed_words = 0
         if self.glue_provider is not None:
@@ -1551,13 +1538,8 @@ class SteadyMtpPrepare:
         # With pinned memory the kernel reads the host slab through its device mapping (no H2D copy); otherwise
         # the slab goes through a device copy.
         self.zero_copy = prefer_pinned()
-        # A loads-first launch from a zero-copy slab reads its arguments from int64 words in front of the slab
-        # (TLLM_STEADY_MTP_PACKED_ARGS=0: from its argument list).
-        self.packed_args = (
-            steady_decode_prepare
-            and self.zero_copy
-            and os.environ.get("TLLM_STEADY_MTP_PACKED_ARGS", "1") != "0"
-        )
+        # A loads-first launch from a zero-copy slab reads its arguments from int64 words in front of the slab.
+        self.packed_args = steady_decode_prepare and self.zero_copy
         header = 2 * _DECODE_HEADER if self.packed_args else 0
         self.host_headed_slabs = [
             torch.zeros(header + self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
@@ -1919,8 +1901,7 @@ class SteadyMtpPrepare:
         self._turnover_scan = None
         rec = self.record
         if (
-            not self.turnover_enabled
-            or rec is None
+            rec is None
             or attn_metadata is not rec.attn_metadata
             or spec_metadata is not rec.spec_metadata
             or not attn_metadata.is_cuda_graph

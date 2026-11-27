@@ -838,8 +838,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
 @pytest.mark.parametrize("staged", [False, True], ids=["copies", "one_launch_staging"])
 def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
     """Steps where requests leave, the staying ones change order and new ones join in front (also on a
-    slot freed that step) hand the model what forced full passes hand it; with the turnover off they take
-    the full pass."""
+    slot freed that step) hand the model what forced full passes hand it."""
     draft_len, tokens_per_block, width = 3, 16, 6
     t = draft_len + 1
     config = decoder_config(
@@ -886,7 +885,7 @@ def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
             request.py_batch_idx = request.py_seq_slot
         resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
         arms = {}
-        for arm in ("steady", "full", "off"):
+        for arm in ("steady", "full"):
             buffers = DecoderInputBuffers.for_config(config, False)
             for buffer in vars(buffers).values():
                 if isinstance(buffer, torch.Tensor):
@@ -905,7 +904,6 @@ def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
                 take_agreed_replay_key=lambda _: None,
             )
             preparer.attach_cuda_graph_runners(enabled_graph_runner, None)
-            preparer._steady_mtp.turnover_enabled = arm != "off"
             preparer._steady_mtp.turnover = Mock(wraps=preparer._steady_mtp.turnover)
             metadata = DecoderMetadata(
                 config=config,
@@ -1009,30 +1007,26 @@ def test_prepare_inputs_turnover_steps_match_forced_full_passes(staged):
                     # The one-launch staging of a full pass leaves these indices unwritten and no
                     # reader of this model uses them.
                     states[arm].pop("previous_pos_indices")
-            for arm in ("steady", "off"):
-                mismatches = sorted(
-                    name
-                    for name in states[arm].keys() | states["full"].keys()
-                    if not _same(states[arm].get(name), states["full"].get(name))
-                )
-                assert not mismatches, (arm, step, mismatches)
+            mismatches = sorted(
+                name
+                for name in states["steady"].keys() | states["full"].keys()
+                if not _same(states["steady"].get(name), states["full"].get(name))
+            )
+            assert not mismatches, (step, mismatches)
         turnovers = [
             step
             for step, (leaving, reverse, joining) in enumerate(schedule)
             if leaving or reverse or joining
         ]
-        # Every turnover step is staged and the step after it is steady again; switched off, the
-        # turnover path is never taken and those steps take the full pass like the forced arm.
+        # Every turnover step is staged and the step after it is steady again.
         assert [modes["steady"][step] for step in turnovers] == [
             len(schedule[step][2]) for step in turnovers
         ], modes["steady"]
         assert all(
             modes["steady"][step + 1] is None for step in turnovers if step + 1 not in turnovers
         ), modes["steady"]
-        assert all(modes["off"][step] == "full" for step in turnovers), modes["off"]
         assert modes["full"] == ["full"] * len(schedule), modes["full"]
         assert arms["steady"][0]._steady_mtp.turnover.call_count == len(turnovers)
-        assert arms["off"][0]._steady_mtp.turnover.call_count == 0
     finally:
         manager.shutdown()
 
