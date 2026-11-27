@@ -2993,11 +2993,12 @@ class TestDeepSeekV41FlashDSpark(LlmapiAccuracyTestHarness):
             f"bounded_replay={bounded_replay}, results={tmp_path}")
 
     @pytest.mark.skip_less_mpi_world_size(4)
-    def test_packed_adp_sync_delivers_every_token(self) -> None:
-        """Packed attention-DP exchanges deliver every request's tokens as per-vote collectives do.
+    def test_packed_adp_sync_delivers_every_token(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Packed attention-DP sync delivers every request's tokens.
 
-        All off; TLLM_ADP_PACKED_SYNC + TLLM_ADP_PACKED_RESPONSES; both plus
-        TLLM_ADP_OVERLAP_RESPONSES.
+        attention_dp_config.enable_packed_sync with DSpark decoding and
+        iteration stats under the overlap scheduler.
         """
         model_path = self.MODEL_PATH + "-1017-NVFP4"
         prompts = [
@@ -3019,67 +3020,55 @@ class TestDeepSeekV41FlashDSpark(LlmapiAccuracyTestHarness):
             SamplingParams(max_tokens=tokens, temperature=0, ignore_eos=True)
             for tokens in max_tokens
         ]
-        knobs = ("TLLM_ADP_PACKED_SYNC", "TLLM_ADP_PACKED_RESPONSES",
-                 "TLLM_ADP_OVERLAP_RESPONSES")
-        # How many leading knobs each arm turns on. Every arm sets all of them
-        # and the plain arm runs last, so they end off for later tests.
-        arms = {"overlapped": 3, "packed": 2, "plain": 0}
-        results = {}
-        for arm, num_on in arms.items():
-            env = {
-                "TRTLLM_V41_ENCODER_REPLAY": "0",
-                "TRTLLM_V41_DECODER_BOUNDED_REPLAY": "0",
-                "TLLM_KV_CACHE_MANAGER_V2_BACKEND": "cpp",
-                **{
-                    knob: str(int(i < num_on))
-                    for i, knob in enumerate(knobs)
-                },
-            }
-            with LLM(model_path,
-                     env_overrides=env,
-                     tensor_parallel_size=4,
-                     moe_expert_parallel_size=4,
-                     gpus_per_node=4,
-                     enable_attention_dp=True,
-                     enable_lm_head_tp_in_adp=True,
-                     custom_tokenizer="deepseek_v41",
-                     trust_remote_code=True,
-                     max_seq_len=4096,
-                     max_num_tokens=4096,
-                     max_batch_size=len(prompts),
-                     disable_overlap_scheduler=False,
-                     enable_iter_perf_stats=True,
-                     iter_perf_stats_interval=4,
-                     cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8],
-                                                       enable_padding=True),
-                     kv_cache_config=KvCacheConfig(
-                         dtype="fp8",
-                         enable_block_reuse=False,
-                         tokens_per_block=128,
-                         free_gpu_memory_fraction=0.5),
-                     cache_transceiver_config=CacheTransceiverConfig(
-                         backend="NIXL", transceiver_runtime="PYTHON"),
-                     sparse_attention_config={"algorithm": "csa2"},
-                     speculative_config=DSparkDecodingConfig(
-                         max_draft_len=3,
-                         block_size=3,
-                         speculative_model=model_path)) as llm:
-                first = [
-                    llm.generate_async(prompt, sampling_params=params)
-                    for prompt, params in zip(prompts[:4], sampling_params[:4])
-                ]
-                time.sleep(1)
-                rest = [
-                    llm.generate_async(prompt, sampling_params=params)
-                    for prompt, params in zip(prompts[4:], sampling_params[4:])
-                ]
-                outputs = [request.result() for request in first + rest]
-            results[arm] = [(len(output.outputs[0].token_ids),
-                             output.outputs[0].finish_reason)
-                            for output in outputs]
-        # Text is not compared: two plain instances already diverge in the first tokens.
-        expected = [(tokens, "length") for tokens in max_tokens]
-        assert results == {arm: expected for arm in arms}
+        env = {
+            "TRTLLM_V41_ENCODER_REPLAY": "0",
+            "TRTLLM_V41_DECODER_BOUNDED_REPLAY": "0",
+        }
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        with LLM(model_path,
+                 env_overrides=env,
+                 tensor_parallel_size=4,
+                 moe_expert_parallel_size=4,
+                 gpus_per_node=4,
+                 enable_attention_dp=True,
+                 enable_lm_head_tp_in_adp=True,
+                 attention_dp_config=AttentionDpConfig(enable_packed_sync=True),
+                 custom_tokenizer="deepseek_v41",
+                 trust_remote_code=True,
+                 max_seq_len=4096,
+                 max_num_tokens=4096,
+                 max_batch_size=len(prompts),
+                 disable_overlap_scheduler=False,
+                 enable_iter_perf_stats=True,
+                 iter_perf_stats_interval=4,
+                 cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8],
+                                                   enable_padding=True),
+                 kv_cache_config=KvCacheConfig(dtype="fp8",
+                                               enable_block_reuse=False,
+                                               tokens_per_block=128,
+                                               free_gpu_memory_fraction=0.5),
+                 cache_transceiver_config=CacheTransceiverConfig(
+                     backend="NIXL", transceiver_runtime="PYTHON"),
+                 sparse_attention_config={"algorithm": "csa2"},
+                 speculative_config=DSparkDecodingConfig(
+                     max_draft_len=3,
+                     block_size=3,
+                     speculative_model=model_path)) as llm:
+            first = [
+                llm.generate_async(prompt, sampling_params=params)
+                for prompt, params in zip(prompts[:4], sampling_params[:4])
+            ]
+            time.sleep(1)
+            rest = [
+                llm.generate_async(prompt, sampling_params=params)
+                for prompt, params in zip(prompts[4:], sampling_params[4:])
+            ]
+            outputs = [request.result() for request in first + rest]
+        assert [
+            (len(output.outputs[0].token_ids), output.outputs[0].finish_reason)
+            for output in outputs
+        ] == [(tokens, "length") for tokens in max_tokens]
 
 
 @pytest.mark.timeout(14400)

@@ -2663,10 +2663,13 @@ class AttentionDpConfig(StrictBaseModel):
         description="Pack the per-iteration attention-DP host collectives of "
         "the disaggregated executor loops (error and KV-timeout votes, rank "
         "state, can-queue and the CUDA-graph padding vector) into two "
-        "fixed-width all-gathers. Inactive, with an info log naming the "
-        "reason, in modes the packing does not cover (for example PP or CP, "
-        "speculative decoding, KV connectors, an aggregated executor). Every "
-        "rank must see the same value.")
+        "fixed-width all-gathers. With the overlap scheduler over MPI, each "
+        "pass's response gather also moves to the next pass's exchange and "
+        "runs non-blocking. Inactive, with an info log naming the reason, in "
+        "modes the packing does not cover (for example PP or CP, speculative "
+        "decoding without the overlap scheduler or with a dynamic draft "
+        "length, KV connectors, an aggregated executor). Every rank must see "
+        "the same value.")
     timeout_iters: int = Field(
         default=50, description="The number of iterations to timeout.")
     batching_wait_iters: int = Field(

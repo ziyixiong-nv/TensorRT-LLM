@@ -411,9 +411,12 @@ def test_gate_is_config_derived(monkeypatch):
         dict(drafter=object()),
         dict(enable_early_first_token_response=True),
         # the iteration payload is variable-width and carries a float
-        dict(enable_iter_perf_stats=True),
+        dict(enable_iter_perf_stats=True, disable_overlap_scheduler=True),
         dict(
-            model_engine=SimpleNamespace(is_spec_decode=True, make_graph_batch=lambda b, rm, **_: b)
+            model_engine=SimpleNamespace(
+                is_spec_decode=True, make_graph_batch=lambda b, rm, **_: b
+            ),
+            disable_overlap_scheduler=True,
         ),
         # conditional attention DP (remote-tail replay) gathers its own votes
         dict(_enable_remote_tail_adp=True),

@@ -571,7 +571,7 @@ class _ADPLoopHeadResult:
     any_retiring_gen_receives: bool = False
     # TP rank 0 holds an iteration-stats payload, which only the object gather carries.
     rank0_stats_pending: bool = False
-    # Every rank's pickled owed-response bytes (TLLM_ADP_PACKED_RESPONSES).
+    # Every rank's pickled owed-response bytes (PyExecutor._owe_pass_responses).
     owed_response_nbytes: Optional[List[int]] = None
 
 
@@ -592,7 +592,7 @@ class _OwedResponses:
 
 @dataclasses.dataclass
 class _OwedGather:
-    """An owed response gather in flight (TLLM_ADP_OVERLAP_RESPONSES)."""
+    """An owed response gather in flight (PyExecutor._overlap_responses)."""
     owed: Optional[_OwedResponses]
     # The Distributed.tp_igather_bytes handle; it keeps the send buffer alive.
     pending: object
@@ -891,12 +891,12 @@ class PyExecutor:
     # the next _enqueue_responses gather delivers.
     _merged_transfer_flush: Optional[Tuple[List[Tuple[int, LlmResponse]],
                                            List[LlmRequest]]] = None
-    # TLLM_ADP_PACKED_RESPONSES: whether the overlap loop owes its per-pass
-    # response gather to the next loop head, the open owe window, and the debt.
+    # Whether the overlap loop owes its per-pass response gather to the next
+    # loop head (enable_packed_sync), the open owe window, and the debt.
     _fold_responses = False
     _owing_responses = False
     _owed_responses: Optional[_OwedResponses] = None
-    # TLLM_ADP_OVERLAP_RESPONSES: the owed gather runs non-blocking; the one in flight.
+    # Whether the owed gather runs non-blocking, and the one in flight.
     _overlap_responses = False
     _owed_gather: Optional[_OwedGather] = None
     # The longest a received request waits for its parse to overlap a GPU wait.
@@ -1965,16 +1965,11 @@ class PyExecutor:
         # requests terminate, which only the MPI path (no Ray result queues) allows.
         self._fold_responses = (self._packed_sync_enabled
                                 and not self.disable_overlap_scheduler
-                                and not self._disable_mpi and os.environ.get(
-                                    "TLLM_ADP_PACKED_RESPONSES", "0") == "1")
+                                and not self._disable_mpi)
         self._owing_responses = False
         self._owed_responses = None
-        self._overlap_responses = (self._fold_responses and os.environ.get(
-            "TLLM_ADP_OVERLAP_RESPONSES", "0") == "1")
+        self._overlap_responses = self._fold_responses
         self._owed_gather = None
-        if self._overlap_responses and self.dist.rank == 0:
-            logger.info("TLLM_ADP_OVERLAP_RESPONSES: owed response gather "
-                        "overlapped with the sampler wait")
         self._stage_timing = os.environ.get("TLLM_EXECUTOR_STAGE_TIMING",
                                             "0") == "1"
         # Guided decoding reads the C++ draft tokens and beam search the C++ decoding iteration,
@@ -7162,17 +7157,14 @@ class PyExecutor:
         Modes whose collectives the packing does not cover keep today's code:
         non-ADP TP, PP > 1, CP, aggregated ADP (no transceiver, so no
         loop-head vote exists), in-flight cancel (world poison all-reduce), KV
-        connectors (second _can_queue), benchmark disagg, speculative decoding
-        / drafters, enable_early_first_token_response, iteration stats (their
-        payload is variable-width and holds a float), conditional attention DP and
-        KV-load routing telemetry. TLLM_ADP_PACKED_SYNC=1 also requests the
-        packing and extends it, in the overlap loop, to one-model speculative
-        decoding with a static draft length and to iteration stats.
+        connectors (second _can_queue), benchmark disagg, drafters, one-model
+        speculative decoding without the overlap loop or with a dynamic draft
+        length, enable_early_first_token_response, iteration stats without the
+        overlap loop (their payload is variable-width and holds a float),
+        conditional attention DP and KV-load routing telemetry.
         """
         attention_dp_config = self.llm_args.attention_dp_config
-        extended = os.environ.get("TLLM_ADP_PACKED_SYNC", "0") == "1"
-        if not extended and (attention_dp_config is None
-                             or not attention_dp_config.enable_packed_sync):
+        if attention_dp_config is None or not attention_dp_config.enable_packed_sync:
             return False
         dist = self.dist
         world_size = self._dist_size(dist, "world_size")
@@ -7198,15 +7190,14 @@ class PyExecutor:
         if self.drafter is not None:
             inactive_reasons.append("drafter")
         if getattr(self.model_engine, "is_spec_decode", False):
-            spec_gap = (self._packed_sync_spec_decode_gap()
-                        if extended else "speculative decoding")
+            spec_gap = self._packed_sync_spec_decode_gap()
             if spec_gap is not None:
                 inactive_reasons.append(spec_gap)
         if self.enable_early_first_token_response:
             inactive_reasons.append("enable_early_first_token_response")
-        if self.enable_iter_perf_stats and not (
-                extended and not self.disable_overlap_scheduler):
-            inactive_reasons.append("enable_iter_perf_stats")
+        if self.enable_iter_perf_stats and self.disable_overlap_scheduler:
+            inactive_reasons.append(
+                "enable_iter_perf_stats without the overlap scheduler")
         if not hasattr(self.model_engine, "make_graph_batch"):
             inactive_reasons.append("engine without make_graph_batch")
         if not hasattr(getattr(self, "adp_router", None),
@@ -7227,15 +7218,14 @@ class PyExecutor:
             inactive_reasons.append("KV load routing telemetry")
         enabled = not inactive_reasons
         if getattr(dist, "rank", 0) == 0:
-            source = ("TLLM_ADP_PACKED_SYNC"
-                      if extended else "attention_dp_config.enable_packed_sync")
             if enabled:
-                logger.info(f"{source}: packed attention-DP executor state "
-                            "exchange enabled")
+                logger.info("attention_dp_config.enable_packed_sync: packed "
+                            "attention-DP executor state exchange enabled")
             else:
-                logger.info(f"{source} requested but inactive "
-                            f"({', '.join(inactive_reasons)}); using the "
-                            "per-vote collectives")
+                logger.info(
+                    "attention_dp_config.enable_packed_sync requested but inactive "
+                    f"({', '.join(inactive_reasons)}); using the "
+                    "per-vote collectives")
         return enabled
 
     def _packed_sync_spec_decode_gap(self) -> Optional[str]:
@@ -14013,8 +14003,7 @@ class PyExecutor:
 
     @contextmanager
     def _owe_pass_responses(self):
-        """Defer this pass's response gather to the next loop-head exchange
-        (TLLM_ADP_PACKED_RESPONSES).
+        """Defer this pass's response gather to the next loop-head exchange.
 
         Entered once per pass on every rank, so every rank owes the gather
         at the same points; _enqueue_responses calls inside only append.
@@ -14036,7 +14025,7 @@ class PyExecutor:
         ``nbytes`` are every rank's pickled payload sizes from the loop-head
         exchange; without them (a response collective before the loop head)
         the owed responses take today's object gather. With
-        TLLM_ADP_OVERLAP_RESPONSES the gather is only posted here and
+        _overlap_responses the gather is only posted here and
         _finish_owed_gather completes it.
         """
         # At most one gather in flight, and earlier responses go out first.
