@@ -11,7 +11,6 @@ cluster, merge through distributed shared memory instead. Ids and weights are bi
 """
 
 import functools
-import os
 from typing import Tuple
 
 import cutlass
@@ -885,11 +884,9 @@ _AB_STAGES = 6
 
 
 def _cluster_merge(cluster_shape_mn: Tuple[int, int]) -> bool:
-    """TRTLLM_V4_ROUTER_CLUSTER_MERGE=1: three epilogue warp groups and the halves merged inside the (2, 2) cluster
-    (same ids and weights); other cluster shapes keep the global-memory merge."""
-    return os.environ.get("TRTLLM_V4_ROUTER_CLUSTER_MERGE", "0") == "1" and tuple(
-        cluster_shape_mn
-    ) == (2, 2)
+    """Three epilogue warp groups and the halves merged inside the (2, 2) cluster (same ids and weights); other
+    cluster shapes keep the global-memory merge."""
+    return tuple(cluster_shape_mn) == (2, 2)
 
 
 def applies(x: torch.Tensor, weight: torch.Tensor, top_k: int) -> bool:

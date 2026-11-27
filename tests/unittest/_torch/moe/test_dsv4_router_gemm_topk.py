@@ -32,6 +32,11 @@ def _inputs(num_tokens, ties):
         bias[1::2] = bias[0::2]
         weight[NUM_EXPERTS // 2 :: 7] = weight[0 : NUM_EXPERTS // 2 : 7]
         bias[NUM_EXPERTS // 2 :: 7] = bias[0 : NUM_EXPERTS // 2 : 7]
+        # Strong experts tied across the 64-expert borders of the three epilogue groups, in both halves.
+        later, earlier = [64, 128, 256, 320], [63, 127, 255, 319]
+        weight[later] = (weight[later].float() * 3).bfloat16()
+        weight[earlier] = weight[later]
+        bias[earlier] = bias[later]
     return x, weight, bias
 
 
@@ -74,43 +79,3 @@ def test_router_gemm_topk_is_bitwise_to_gemm_then_apply(num_tokens, ties):
         for actual in (eager, graphed):
             torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
             torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
-
-
-# Grids of 2 and 4 clusters run several tiles per CTA, so the cross-half hand-off slots get reused.
-@pytest.mark.parametrize(
-    "num_tokens, ties, max_clusters",
-    [(1037, True, 2), (8192, True, 4), (32768, False, 0), (65536, True, 0)],
-)
-def test_router_gemm_topk_cluster_merge_is_bitwise_to_default(
-    monkeypatch, num_tokens, ties, max_clusters
-):
-    from tensorrt_llm._torch.kernels.rubin import router_gemm_topk as module
-
-    x, weight, bias = _inputs(num_tokens, ties)
-    if ties:
-        # Strong experts tied across the 64-expert borders of the three epilogue groups, in both halves.
-        later, earlier = [64, 128, 256, 320], [63, 127, 255, 319]
-        weight[later] = (weight[later].float() * 3).bfloat16()
-        weight[earlier] = weight[later]
-        bias[earlier] = bias[later]
-    compiled = []
-    compile_kernel = module._compile
-    monkeypatch.setattr(
-        module, "_compile", lambda *args: compiled.append(args[-1]) or compile_kernel(*args)
-    )
-    results = []
-    for knob in ("0", "1"):
-        monkeypatch.setenv("TRTLLM_V4_ROUTER_CLUSTER_MERGE", knob)
-        out = (
-            torch.full((num_tokens, TOP_K), -1, dtype=torch.int32, device="cuda"),
-            torch.full((num_tokens, TOP_K), float("nan"), device="cuda"),
-        )
-        for _ in range(2):
-            module.router_gemm_topk(
-                x, weight, bias, TOP_K, SCALING, max_clusters=max_clusters, out=out
-            )
-        results.append(out)
-    torch.cuda.synchronize()
-    assert compiled == [False, False, True, True]
-    torch.testing.assert_close(results[1][0], results[0][0], atol=0, rtol=0)
-    torch.testing.assert_close(results[1][1], results[0][1], atol=0, rtol=0)
