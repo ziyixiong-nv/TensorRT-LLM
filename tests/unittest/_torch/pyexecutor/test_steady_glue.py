@@ -16,7 +16,7 @@ from tensorrt_llm._torch.modules.engram import engram as engram_module
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare
 from tensorrt_llm._torch.speculative.spec_sampler_base import StepOutputRows
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),
@@ -476,9 +476,7 @@ class _MpSide:
         )
 
 
-def run_mp_gate(
-    make_provider, engram, steady_attn=True, use_graph=True, b=37, p=3, t=4, upload=False
-):
+def run_mp_gate(make_provider, engram, steady_attn=True, use_graph=True, b=37, p=3, t=4):
     """Steps of every kind through the multi-program glue (candidate) and the replay hook (reference), bit
     for bit; returns the number of steps the glue did."""
     rng = random.Random(7)
@@ -486,7 +484,8 @@ def run_mp_gate(
     rows = b + p
     sides = [_MpSide(make_provider(*engram), glue, rows, t, steady_attn) for glue in (True, False)]
     assert all(
-        (side.steady.upload_slabs is not None) == (upload and side.steady.packed_args)
+        (side.steady.upload_slabs is not None)
+        == (side.steady.packed_args and side.steady.mp_glue and get_sm_version() == 107)
         for side in sides
     )
     free_slots = list(range(NUM_SLOTS))
@@ -626,22 +625,16 @@ def run_mp_gate(
             for request in side.requests:
                 request.max_beam_num_tokens += t - 1
     assert used == len(plan) - 1
-    # With packed arguments, every staging launch read them from the slab (or, with the upload, its device copy).
+    # With packed arguments, every staging launch read them from the slab (or its device copy).
     assert all(side.steady.staging_launches[1] == 0 for side in sides if side.steady.packed_args)
-    assert not upload or all(
-        side.steady.staging_launches[0] for side in sides if side.steady.packed_args
-    )
     return used
 
 
-@pytest.mark.parametrize("upload", [False, True], ids=["zero_copy", "slab_upload"])
 @pytest.mark.parametrize("steady_attn", [True, False], ids=["kv_prompt_slab", "plain_slab"])
 @pytest.mark.parametrize("engram", [(4, 8, (1, 14)), (3, 8, (1, 15))], ids=["ngram4", "ngram3"])
 def test_steady_glue_one_program_per_request_matches_the_replay_hook(
-    monkeypatch, engram, steady_attn, upload
+    monkeypatch, engram, steady_attn
 ):
     """Attention-DP steps (steady, forward-output rows, turnovers that change the padding count, admits,
-    a hook step and a history regrow): one program per request writes what the replay's hook writes, also when
-    the launch reads a device copy of its slab (TRTLLM_STEADY_SLAB_UPLOAD)."""
-    monkeypatch.setenv("TRTLLM_STEADY_SLAB_UPLOAD", "1" if upload else "0")
-    run_mp_gate(lambda *config: _provider(monkeypatch, *config), engram, steady_attn, upload=upload)
+    a hook step and a history regrow): one program per request writes what the replay's hook writes."""
+    run_mp_gate(lambda *config: _provider(monkeypatch, *config), engram, steady_attn)

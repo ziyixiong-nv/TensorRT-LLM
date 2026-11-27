@@ -33,7 +33,6 @@ the delivery changes.
 
 import functools
 import operator
-import os
 import types
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -44,7 +43,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.kernels.blackwell.engram.steady_refresh import scatter_and_hash_decode_rows
-from tensorrt_llm._utils import current_cuda_stream, is_sm_100f, prefer_pinned
+from tensorrt_llm._utils import current_cuda_stream, get_sm_version, is_sm_100f, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
@@ -64,10 +63,6 @@ __all__ = ["SteadyMtpPrepare", "SteadyMtpRecord", "stage_steady_inputs", "steady
 
 # Depth of the host slab ring.
 _RING = 3
-
-# TRTLLM_STEADY_SLAB_UPLOAD=1 (default off): a written slab is copied to a device slab of its ring slot on a side
-# stream, and the packed launch reads the copy instead of host memory (every program reads the whole header).
-_SLAB_UPLOAD_ENV = "TRTLLM_STEADY_SLAB_UPLOAD"
 
 # Staging launches between the launch-count log lines: at the first, the 1000th and every 100000th.
 _STAGING_LOG_EVERY = 1000
@@ -1550,16 +1545,14 @@ class SteadyMtpPrepare:
         self.host_headers = [
             slab[:header].view(torch.int64).numpy() for slab in self.host_headed_slabs
         ]
-        # TRTLLM_STEADY_SLAB_UPLOAD (read once per instance): one device slab per ring slot.
+        # A multi-program launch reads its slab from a device copy: every program reads the whole header.
         self.upload_slabs = None
-        if self.packed_args and os.environ.get(_SLAB_UPLOAD_ENV, "0") == "1":
+        if self.packed_args and self.mp_glue and get_sm_version() == 107:
+            # Uninitialized: a launch reads only the words its upload wrote.
             self.upload_slabs = [
-                torch.zeros(header + self.slab_capacity, dtype=torch.int32, device="cuda")
+                torch.empty(header + self.slab_capacity, dtype=torch.int32, device="cuda")
                 for _ in range(_RING)
             ]
-            logger.info(
-                f"[steady glue] {_SLAB_UPLOAD_ENV}=1: the staging launch reads a device copy of its slab"
-            )
         self.stage_header = _DecodeStageHeader()
         # Packed and argument launches of the staging kernel.
         self.staging_launches = [0, 0]
