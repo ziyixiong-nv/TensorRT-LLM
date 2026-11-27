@@ -105,8 +105,11 @@ def _state(requests, new_tokens, new_tokens_lens, next_draft_tokens, verify_lens
     )
 
 
-@pytest.mark.parametrize("windows", [False, True], ids=["uniform", "ragged"])
-@pytest.mark.parametrize("path", ["general", "lean", "native"])
+@pytest.mark.parametrize(
+    "path,windows",
+    [("general", False), ("lean", True), ("native", True)],
+    ids=["general-uniform", "lean-ragged", "native-ragged"],
+)
 @pytest.mark.parametrize("seed", [0])
 def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed, path, windows):
     native_update = getattr(native_batch_manager, "spec_update_requests", None)

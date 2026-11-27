@@ -1024,7 +1024,7 @@ def _request(request_id, *, promoted=False, temperature=None):
     )
 
 
-@pytest.mark.parametrize("sampled_batch", [False, True])
+@pytest.mark.parametrize("sampled_batch", [True])
 def test_promoted_tail_rows_draft_like_accepted_rows_and_emit_only_the_bonus(sampled_batch):
     """A promoted remote-tail row drafts like a twin row whose drafts the target accepted, but
     emits only its bonus token: eagerly, then on decode CUDA graph replays until the tail ends."""

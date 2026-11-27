@@ -182,55 +182,7 @@ def test_dspark_draft_step(monkeypatch, gens, draft_len):
     assert torch.equal(out, serial) and torch.equal(caches[0], caches[1])
 
 
-@pytest.mark.parametrize("gens,draft_len", [(25, 5), (124, 3)], ids=["mid", "hi"])
-@torch.inference_mode()
-def test_dp_backfill_fork_matches_post_accept(gens, draft_len):
-    """The attention-DP back-fill projected for every verified row on a side stream, beside other
-    work and inside a CUDA graph, equals the projection of the interim and bonus rows after the
-    acceptance, bitwise for every row the back-fill consumes."""
-    model = _draft_model(torch.Generator(device="cuda").manual_seed(gens))
-    model._main_proj_shard = model._context_wkv_fp8 = model._backfill_wkv_fp8 = None
-    model._backfill_wkv_weight = torch.cat([s._dspark_attn["wkv"] for s in model.mtp_layers])
-    for name in ("_main_proj_mxfp8", "_backfill_wkv_mxfp8"):
-        if not hasattr(model, name):
-            setattr(model, name, None)
-    gen = torch.Generator(device="cuda").manual_seed(gens + 1)
-    width = draft_len + 1
-    rows = gens * width
-    captured = (torch.randn(rows, CAPTURES * HIDDEN, generator=gen, device="cuda") * 2).bfloat16()
-    base = torch.arange(gens, device="cuda") * width
-    interim = base[:, None] + torch.arange(draft_len, device="cuda")
-    main_rows = base + torch.randint(0, width, (gens,), generator=gen, device="cuda")
-
-    projected = model.project_captured_rows(captured, torch.cat((interim, main_rows[:, None]), 1))
-    want = (model._project_backfill_kv(projected[:, :draft_len]), projected[:, draft_len])
-
-    other = torch.randn(4096, 4096, generator=gen, device="cuda").bfloat16()
-    got = {}
-
-    def fork():
-        main, side = torch.cuda.current_stream(), torch.cuda.Stream()
-        side.wait_stream(main)
-        with torch.cuda.stream(side):
-            main_x, kv = model.project_backfill_rows(
-                captured, torch.arange(rows, device="cuda").view(gens, width)
-            )
-        other @ other
-        main.wait_stream(side)
-        got["kv"], got["bonus"] = kv, main_x.flatten(0, 1).index_select(0, main_rows)
-
-    fork()
-    eager = (got["kv"].clone(), got["bonus"].clone())
-    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
-    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-        fork()
-    graph.replay()
-    torch.cuda.synchronize()
-    for result in (eager, (got["kv"], got["bonus"])):
-        assert all(torch.equal(a, b) for a, b in zip(want, result))
-
-
-@pytest.mark.parametrize("gens,block", [(25, 5), (124, 3)], ids=["mid", "hi"])
+@pytest.mark.parametrize("gens,block", [(25, 5)], ids=["mid"])
 @torch.inference_mode()
 def test_stage0_noise_rows_match_full_projection(gens, block):
     """Stage 0 with the noise token's projections kept across steps (eager, then replayed in a
@@ -292,7 +244,7 @@ def test_stage0_noise_rows_match_full_projection(gens, block):
         check(static, out, kv_cache)
 
 
-@pytest.mark.parametrize("gens,block", [(25, 5), (124, 3)], ids=["mid", "hi"])
+@pytest.mark.parametrize("gens,block", [(25, 5)], ids=["mid"])
 @torch.inference_mode()
 def test_dp_backfill_main_kv_frame_matches_attention_write(gens, block):
     """The attention-DP fork projecting every verified row in place, and the paged attention

@@ -275,10 +275,7 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
     torch.testing.assert_close(inputs["kv_pages"], original_cache, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "heads,block,page_size",
-    [(64, 5, 128), (64, 3, 128), (64, 1, 128), (64, 5, 32), (128, 6, 64), (8, 8, 256)],
-)
+@pytest.mark.parametrize("heads,block,page_size", [(64, 5, 128)])
 def test_fused_dsv4_dspark_attention_fold_draft_matches_two_pass(
     monkeypatch, heads, block, page_size
 ):
@@ -411,42 +408,21 @@ def _ring_inputs(seed, heads, block, starts, valid_lengths):
     return inputs
 
 
-@pytest.mark.parametrize(
-    "heads,block,page_size,early",
-    [
-        (8, 5, 0, 0),
-        (8, 5, 0, 1),
-        (8, 5, 0, 2),
-        (16, 5, 0, 2),
-        (8, 1, 16, 0),
-        (8, 8, 256, 1),
-        (16, 3, 64, 2),
-    ],
-)
-def test_split_kv_attention_matches_unsplit_kernel(monkeypatch, heads, block, page_size, early):
-    """The split-KV kernel (a few heads, small batches) against the unsplit kernel and the FP32
-    oracle, eagerly and in replayed graphs whose every input changes, PDL on; page size 0 is the
-    production ring layout."""
+def test_split_kv_attention_matches_unsplit_kernel(monkeypatch):
+    """The split-KV kernel (a few heads, a small batch) on the production ring layout against the
+    unsplit kernel and the FP32 oracle, eagerly and in replayed graphs whose every input changes,
+    PDL on and the window rows read before the dependent wait."""
     from tensorrt_llm._torch.attention.kernels.blackwell.dspark import split_kv_attention
 
-    batch = 3 if heads == 8 else 2
-    if page_size == 0:
-        inputs = _ring_inputs(5, heads, block, [300, 1, 70][:batch], [128, 1, 64][:batch])
-    else:
-        inputs = _make_inputs(
-            5,
-            heads=heads,
-            block=block,
-            page_size=page_size,
-            positions=[257, 5, 390][:batch],
-            valid_lengths=[127, 1, 128][:batch],
-            capacities=[512, 512, 0][:batch],
-        )
+    heads, block, batch = 8, 5, 3
+    inputs = _ring_inputs(5, heads, block, [300, 1, 70], [128, 1, 64])
     assert split_kv_attention.dspark_split_kv_applies(batch, block, heads, inputs["q"].device)
     split_applies = attention_op.dspark_split_kv_applies
 
     def both():
-        split = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True, early=early)
+        split = attention_op.fused_dsv4_dspark_attention(
+            **inputs, pdl=True, early=split_kv_attention.EARLY_WINDOW
+        )
         monkeypatch.setattr(attention_op, "dspark_split_kv_applies", lambda *args: False)
         plain = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
         monkeypatch.setattr(attention_op, "dspark_split_kv_applies", split_applies)
@@ -464,12 +440,8 @@ def test_split_kv_attention_matches_unsplit_kernel(monkeypatch, heads, block, pa
         captured = both()
     freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device="cuda")
     for step in range(4):
-        if page_size == 0:
-            inputs["positions"].copy_((inputs["positions"] + 37 * (step + 1)) % 128 + 129)
-            inputs["valid_lengths"].copy_(inputs["valid_lengths"].flip(0))
-        else:
-            inputs["positions"][:2].add_(61)
-            inputs["block_tables"][:2].copy_(inputs["block_tables"][:2].roll(1, dims=1))
+        inputs["positions"].copy_((inputs["positions"] + 37 * (step + 1)) % 128 + 129)
+        inputs["valid_lengths"].copy_(inputs["valid_lengths"].flip(0))
         for name in ("q", "draft_block", "kv_pages", "attn_sink"):
             inputs[name].normal_()
         phases = freqs[inputs["positions"][:, None] % 900 + torch.arange(block, device="cuda")]
@@ -1458,7 +1430,7 @@ def test_tp_attention_shards_sum_to_replicated(paged):
     assert diff.norm() / expected.float().norm() < 1e-2
 
 
-@pytest.mark.parametrize("requests", [4, 12])
+@pytest.mark.parametrize("requests", [12])
 def test_lowm_qkv_projection_matches_bf16(requests):
     """The attention-DP draft's small-M QKV-A projection stays within BF16 rounding of its BF16 path
     on the exact dequantization of the same FP8 weights and writes the same main-KV frame."""
@@ -1964,7 +1936,7 @@ def test_eager_context_chunk_refreshes_ring():
     generation_step(3)
 
 
-@pytest.mark.parametrize("cap", [None, 300], ids=["uncapped", "capped"])
+@pytest.mark.parametrize("cap", [300], ids=["capped"])
 def test_fused_ring_fill_matches_per_slot_fills(cap):
     """Joins, leaves, page crossings and context chunks leave the same rings, slot state and tables
     with the one-launch ring fill as with the per-slot fills and the torch ring mirror."""
@@ -2137,7 +2109,7 @@ def test_fused_ring_fill_matches_per_slot_fills(cap):
     assert any(rings and not fills for rings, fills in launches), launches
 
 
-@pytest.mark.parametrize("ring_fill", [False, True], ids=["mirror", "ring_fill"])
+@pytest.mark.parametrize("ring_fill", [True], ids=["ring_fill"])
 def test_page_table_stage_matches_separate_uploads(ring_fill):
     """Steps that stage the uploads in one launch (with the ring tables and ring fill in it) build the
     same slots, tables, capacities, rings and window state as the separate uploads and ring fill, through

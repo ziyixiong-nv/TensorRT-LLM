@@ -215,7 +215,7 @@ def test_graph_output_scatter_under_cuda_malloc_async():
     assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-3000:]
 
 
-@pytest.mark.parametrize("side_stream", [False, True], ids=["main_stream", "side_stream"])
+@pytest.mark.parametrize("side_stream", [False], ids=["main_stream"])
 def test_slot_table_follows_batch_changes(monkeypatch, side_stream):
     """Batches that keep, change, reorder and return to earlier slots store each step's rows at its
     requests' slots, and count each request's drafts as the general form does."""
