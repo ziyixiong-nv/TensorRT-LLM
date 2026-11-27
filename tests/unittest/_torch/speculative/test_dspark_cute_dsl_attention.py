@@ -234,7 +234,7 @@ def test_fused_dsv4_dspark_attention_rejects_invalid_inputs_before_launch(
         pytest.fail("invalid inputs reached compilation or a kernel launch")
 
     monkeypatch.setattr(attention_op, "_get_dspark_arch_str", lambda: "sm_100")
-    key = (6, 128, 32, attention_op._get_dspark_arch_str(), False)
+    key = (6, 128, 32, attention_op._get_dspark_arch_str(), False, False)
     monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", {key: unexpected_launch})
     monkeypatch.setattr(attention_op, "_compile_dspark_attention", unexpected_launch)
     with pytest.raises(ValueError, match=reason):
@@ -282,7 +282,7 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
 def test_fused_dsv4_dspark_attention_fold_draft_matches_two_pass(
     monkeypatch, heads, block, page_size
 ):
-    """TLLM_DEV_DSPARK_ATTN_FOLD's one-pass tile matches the reference and the two-pass kernel."""
+    """The folded one-pass tile matches the reference and the two-pass kernel."""
     inputs = _make_inputs(
         29,
         heads=heads,
@@ -294,9 +294,9 @@ def test_fused_dsv4_dspark_attention_fold_draft_matches_two_pass(
     )
     # Draft rows past the block are masked; large values there would dominate if they leaked in.
     inputs["draft_block"][:, block:] = 1024.0
-    monkeypatch.setattr(attention_op, "_fold_draft_keys", lambda: False)
+    monkeypatch.setattr(attention_op, "_fold_draft_for_arch", lambda arch_str: False)
     two_pass = attention_op.fused_dsv4_dspark_attention(**inputs)
-    monkeypatch.setattr(attention_op, "_fold_draft_keys", lambda: True)
+    monkeypatch.setattr(attention_op, "_fold_draft_for_arch", lambda arch_str: True)
     folded = attention_op.fused_dsv4_dspark_attention(**inputs)
     torch.testing.assert_close(folded, _reference(**inputs), rtol=5e-2, atol=3e-2)
     torch.testing.assert_close(folded, two_pass, rtol=1e-2, atol=1e-2)
@@ -527,6 +527,7 @@ def test_self_jit_reuses_one_kernel_across_runtime_shapes_and_scales(monkeypatch
 
 def test_compile_without_real_specimens_and_cached_wrapper_avoids_views(monkeypatch):
     arch_str = attention_op._get_dspark_arch_str()
+    fold_draft = attention_op._fold_draft_for_arch(arch_str)
 
     def unexpected_compile_op(*args, **kwargs):
         pytest.fail("DSpark compilation used a real tensor specimen")
@@ -535,11 +536,13 @@ def test_compile_without_real_specimens_and_cached_wrapper_avoids_views(monkeypa
         patch.setattr(torch, "empty", unexpected_compile_op)
         patch.setattr(torch, "empty_like", unexpected_compile_op)
         patch.setattr(attention_op.cute.runtime, "from_dlpack", unexpected_compile_op)
-        compiled = attention_op._compile_dspark_attention(5, arch_str, 32, 128)
+        compiled = attention_op._compile_dspark_attention(
+            5, arch_str, 32, 128, fold_draft=fold_draft
+        )
     monkeypatch.setattr(
         attention_op,
         "_dspark_attention_kernel_cache",
-        {(5, 128, 32, arch_str, False): compiled},
+        {(5, 128, 32, arch_str, False, fold_draft): compiled},
     )
     inputs = _make_inputs(41, block=5, positions=[257, 9])
 

@@ -3,8 +3,6 @@
 
 """Paged DSpark attention and Rubin FP8 projection operators."""
 
-import functools
-import os
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Tuple
@@ -68,10 +66,9 @@ _DSV4_DSPARK_PAGE_SIZES = (16, 32, 64, 128, 256)
 _dspark_attention_kernel_cache: dict[tuple, Callable[..., None]] = {}
 
 
-@functools.lru_cache(maxsize=None)
-def _fold_draft_keys() -> bool:
-    """TLLM_DEV_DSPARK_ATTN_FOLD=1 (default off): one softmax pass over the window and draft keys."""
-    return os.environ.get("TLLM_DEV_DSPARK_ATTN_FOLD", "0") == "1"
+def _fold_draft_for_arch(arch_str: str) -> bool:
+    """One softmax pass over the window and draft keys on SM107; two passes elsewhere."""
+    return arch_str == "sm_107"
 
 
 def _attention_pdl(pdl: bool, arch_str: str) -> bool:
@@ -523,10 +520,8 @@ def is_fused_dsv4_dspark_attention_supported(
 
 
 def _get_dspark_attention_kernel(block, heads, page_size, arch_str, use_pdl=False):
-    cache_key = (block, heads, page_size, arch_str, use_pdl)
-    fold_draft = _fold_draft_keys()
-    if fold_draft:
-        cache_key += ("fold_draft",)
+    fold_draft = _fold_draft_for_arch(arch_str)
+    cache_key = (block, heads, page_size, arch_str, use_pdl, fold_draft)
     compiled = _dspark_attention_kernel_cache.get(cache_key)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
