@@ -22,13 +22,13 @@ routes them to no expert where it can (``routes_padding_nowhere``).
 
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, Sequence
 
 import torch
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from ..autotuner import AutoTuner
@@ -61,6 +61,9 @@ ENCODER_MAX_PAD = 2048
 # Decoder passes above this many rows run eagerly: they are rare, and capturing them grows the
 # shared graph pool.
 DECODER_MAX_ROWS = 8064  # 63 x 128
+# Replay windows up to which every multiple of the window has its own decoder-pass bucket on SM107
+# (four elsewhere): the padding-free replays outweigh the extra captures there.
+_DECODER_DENSE_WINDOWS = 20
 
 
 @dataclass
@@ -340,12 +343,12 @@ class DecoderPassGraph(_PassGraph):
     def __init__(self, body: Callable[..., HCState], window: int, pool: PassGraphPool):
         super().__init__(body, pool)
         self._window = window
-        # The shared expert runs beside the routed path (TRTLLM_V41_DECODER_SHARED_FORK=1).
-        fork = os.environ.get("TRTLLM_V41_DECODER_SHARED_FORK", "0") == "1"
-        self.forks_in_capture = self.forks_any_size = fork
-        # Replay windows up to which every multiple of the window has its own bucket.
-        self._dense_windows = int(os.environ.get("TRTLLM_V41_DECODER_DENSE_WINDOWS", "0"))
-        self.masks_o_a = os.environ.get("TRTLLM_V41_DECODER_MASKED_O_A", "0") == "1"
+        # SM107 only, where each is faster: the shared expert runs beside the routed path at every
+        # row count, buckets are dense up to _DECODER_DENSE_WINDOWS and O-A reads the live rows.
+        sm107 = get_sm_version() == 107
+        self.forks_in_capture = self.forks_any_size = sm107
+        self._dense_windows = _DECODER_DENSE_WINDOWS if sm107 else 0
+        self.masks_o_a = sm107
 
     def select(self, attn_metadata: "CSA2TrtllmMetadata") -> Optional[int]:
         """The row bucket this forward replays, or ``None`` to run the layers eagerly.

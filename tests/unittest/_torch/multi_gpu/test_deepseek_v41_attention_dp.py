@@ -11,7 +11,7 @@ import pickle
 import sys
 import weakref
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1310,14 +1310,12 @@ def _decoder_pass_case(
 
 
 @contextmanager
-def _decoder_pass_model(
-    fuse_qkv: bool = False, env: dict[str, str] | None = None
-) -> Iterator[tuple]:
+def _decoder_pass_model(fuse_qkv: bool = False, sm107: bool = False) -> Iterator[tuple]:
     """This DEP2 rank's CED test model with bounded replay and its decoder-pass graph.
 
     Yields ``(model, config, sparse, mapping, cases, full)``: this rank's decoder-pass cases and
     the full-window case both ranks run. ``fuse_qkv``: Q-A and KV become views of one MXFP8
-    copy, as loading a checkpoint makes them. ``env``: knobs set while the model lives.
+    copy, as loading a checkpoint makes them. ``sm107``: the graph is built as on SM107.
     """
     import os
     from pathlib import Path
@@ -1327,6 +1325,7 @@ def _decoder_pass_model(
     from _torch.modeling._deepseek_v41_test_utils import _init_random_weights
     from test_modeling_deepseekv41 import _tiny_v41_model_config
 
+    from tensorrt_llm._torch.models import deepseekv41_decoder_graph
     from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausalLM
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
     from tensorrt_llm._torch.utils import (
@@ -1353,14 +1352,12 @@ def _decoder_pass_model(
             "TRTLLM_V41_DECODER_BOUNDED_REPLAY",
             "TRTLLM_FORCE_COMM_METHOD",
             "TRTLLM_V41_DECODER_FP8_QUERY",
-            *(env or {}),
         )
     }
     saved_graph_flag = get_per_request_prefill_cuda_graph_flag()
     os.environ["TRTLLM_V41_DECODER_BOUNDED_REPLAY"] = "1"
     # The platform's own MoE communication, as served (EP all-to-all where supported).
     os.environ.pop("TRTLLM_FORCE_COMM_METHOD", None)
-    os.environ.update(env or {})
     set_per_request_prefill_cuda_graph_flag(False)
     try:
         # The CED test model of _deepseek_v41_test_utils.cache_config with FP8 KV.
@@ -1379,7 +1376,12 @@ def _decoder_pass_model(
         config._frozen = False
         config.mapping = mapping
         config._frozen = True
-        model = DeepseekV41ForCausalLM(config).cuda()
+        with (
+            patch.object(deepseekv41_decoder_graph, "get_sm_version", return_value=107)
+            if sm107
+            else nullcontext()
+        ):
+            model = DeepseekV41ForCausalLM(config).cuda()
         _init_random_weights(model)
         if fuse_qkv:
             for layer in model.model.layers:
@@ -1392,13 +1394,13 @@ def _decoder_pass_model(
                 attention.wq_a.weight_scale.data = scale[:scale_rows]
                 attention.wkv.weight_scale.data = scale[scale_rows:]
                 attention._fused_qkv_weight, attention._fused_qkv_scale = weight, scale
-        if (env or {}).get("TRTLLM_V41_DECODER_MASKED_O_A") == "1":
+        if model.model._decoder_pass_graph.masks_o_a:
             from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
                 mxfp8_weight_scale,
             )
 
-            # Checkpoint block-128 O-A scales, which the served grouped MXFP8 O-A projects; the
-            # eager reference's few-row steps take it too instead of the small-M kernels.
+            # Checkpoint block-128 O-A scales, which the served grouped MXFP8 O-A projects and
+            # masks; the eager reference's few-row steps take it too instead of the small-M kernels.
             for layer in model.model.layers[model.model.decoder_replay_split :]:
                 attention = layer.self_attn
                 groups, lora_rank, depth = attention.o_a_proj.shape
@@ -1442,35 +1444,49 @@ def _decoder_pass_model(
 
 
 @torch.inference_mode()
-def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
+def _run_decoder_pass_graph(sm107_paths: bool) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_projection
     from tensorrt_llm._torch.models import modeling_deepseekv4
     from tensorrt_llm._torch.modules import multi_stream_utils
     from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+    from tensorrt_llm._utils import get_sm_version
 
-    any_size, bounded = [], []
+    # The shared fork, dense buckets, strided shared decodes and masked O-A run on SM107 only.
+    sm107 = sm107_paths or get_sm_version() == 107
+    any_size, strided, bounded = [], [], []
+    capability = torch.cuda.get_device_capability
+    stage_shared_rows = csa2_kernel.stage_shared_rows.__code__
     inverse_rope_mxfp8 = csa2_projection.inverse_rope_mxfp8
 
     def forks_any_size():
         any_size.append(multi_stream_utils.forks_any_size())
         return any_size[-1]
 
+    def device_capability(device=None):
+        value = capability(device)
+        # stage_shared_rows asks only whether a decode that keeps its main rows strides over them.
+        if sys._getframe(1).f_code is stage_shared_rows:
+            value = (10, 7) if sm107_paths else value
+            strided.append(value == (10, 7))
+        return value
+
     def quantize_o_a_input(*args, **kwargs):
         bounded.append((args[4] if len(args) > 4 else kwargs.get("live")) is not None)
         return inverse_rope_mxfp8(*args, **kwargs)
 
     with (
-        _decoder_pass_model(env=env) as (model, config, sparse, mapping, cases, full),
+        _decoder_pass_model(sm107=sm107_paths) as (model, config, sparse, mapping, cases, full),
         patch.object(modeling_deepseekv4, "forks_any_size", forks_any_size),
+        patch.object(torch.cuda, "get_device_capability", device_capability),
         patch.object(csa2_projection, "inverse_rope_mxfp8", quantize_o_a_input),
     ):
         graph = model.model._decoder_pass_graph
         rank = mapping.rank
         window = model.model.decoder_replay_window
-        dense = bool((env or {}).get("TRTLLM_V41_DECODER_DENSE_WINDOWS"))
         steps = [*cases, full]
-        if dense:
+        if sm107:
             # Seven requests size the buckets past four windows; five of them end their prompt
             # in this window, so both ranks run five windows of decoder rows.
             steps.insert(0, ([window] * 7, [0] * 7, [window] * 5 + [1000, 1000], 7))
@@ -1550,20 +1566,21 @@ def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
                 error for error in MPI.COMM_WORLD.allgather(capture_error) if error is not None
             ]
             assert not errors, errors
-        # The captures fork the shared expert at these row counts exactly when asked to.
-        fork = (env or {}).get("TRTLLM_V41_DECODER_SHARED_FORK") == "1"
-        error = None if any(any_size) == fork else f"rank {rank}: any-size forks {any(any_size)}"
+        # The captures fork the shared expert at these row counts exactly on SM107.
+        error = None if any(any_size) == sm107 else f"rank {rank}: any-size forks {any(any_size)}"
         # Dense buckets replay the five windows without padding rows.
-        if dense and replayed[0] != 5 * window:
+        if sm107 and replayed[0] != 5 * window:
             error = f"rank {rank}: five windows replayed at {replayed[0]} of {graph.buckets}"
-        # The captured O-A inputs read only the live rows exactly when asked to, and rows past the
-        # live count quantize as the zero rows the eager breaks would have written.
-        masked = (env or {}).get("TRTLLM_V41_DECODER_MASKED_O_A") == "1"
-        if any(bounded) != masked:
+        # Shared-bank decodes that keep their main rows stride over them exactly on SM107.
+        if not strided or any(strided) != sm107:
+            error = f"rank {rank}: strided shared decodes {strided.count(True)} of {len(strided)}"
+        # The captured O-A inputs read only the live rows exactly on SM107, and rows past the live
+        # count quantize as the zero rows the eager breaks would have written.
+        if any(bounded) != sm107:
             error = (
                 f"rank {rank}: bounded O-A quantizations {bounded.count(True)} of {len(bounded)}"
             )
-        if masked:
+        if sm107:
             attention = model.model.layers[model.model.decoder_replay_split].self_attn
             bucket, live = graph.buckets[0], 3
             generator = torch.Generator(device="cuda").manual_seed(rank)
@@ -1591,24 +1608,17 @@ def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize(
-    "env",
-    [
-        pytest.param({}, id="default"),
-        pytest.param({"TRTLLM_V41_DECODER_SHARED_FORK": "1"}, id="shared_fork"),
-        pytest.param({"TRTLLM_V41_DECODER_DENSE_WINDOWS": "20"}, id="dense_buckets"),
-        pytest.param({"TRTLLM_V41_DECODER_MASKED_O_A": "1"}, id="masked_o_a"),
-    ],
-)
+@pytest.mark.parametrize("sm107_paths", [False, True], ids=["default", "sm107_paths"])
 @pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
 def test_attention_dp_decoder_pass_graph(
-    parallel_moe_executor: MPIPoolExecutor | None, env: dict[str, str]
+    parallel_moe_executor: MPIPoolExecutor | None, sm107_paths: bool
 ) -> None:
-    """The decoder-pass CUDA graph reproduces the eager decoder pass on every DEP2 rank."""
+    """The decoder-pass CUDA graph reproduces the eager decoder pass on every DEP2 rank, also with
+    SM107's paths taken on any GPU (``sm107_paths``)."""
     if parallel_moe_executor is None:
-        _run_decoder_pass_graph(env)
+        _run_decoder_pass_graph(sm107_paths)
         return
-    results = [parallel_moe_executor.submit(_run_decoder_pass_graph, env) for _ in range(2)]
+    results = [parallel_moe_executor.submit(_run_decoder_pass_graph, sm107_paths) for _ in range(2)]
     assert all(result.result() is None for result in results)
 
 
