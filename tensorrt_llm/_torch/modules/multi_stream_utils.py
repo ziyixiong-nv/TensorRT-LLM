@@ -286,18 +286,11 @@ def maybe_execute_in_parallel_and_combine(
     return result
 
 
-# TRTLLM_STEP_GLUE_OVERLAP=1 (default off): The one-engine speculative model records step_done_event() as the
-# last op of its forward (an event-record node at the end of a CUDA graph); the CSA2 metadata's page-table
-# conversion and steady refresh for the next step then run on side_stream_after_step(), which waits for that
-# record only, beside the next step's staging on the executor's stream, and join back before the next forward.
-STEP_GLUE_OVERLAP_ENV = "TRTLLM_STEP_GLUE_OVERLAP"
+# With attention metadata that overlaps the step glue, the one-engine speculative model records step_done_event() as
+# the last op of its forward (an event-record node at the end of a CUDA graph); the metadata's page-table conversion
+# and steady refresh for the next step then run on side_stream_after_step(), beside the next step's staging.
 _STEP_DONE_EVENTS: dict = {}
 _STEP_DONE_RECORDED: set = set()
-_STEP_GLUE_NOTED: list = []
-
-
-def step_glue_overlap_enabled() -> bool:
-    return os.environ.get(STEP_GLUE_OVERLAP_ENV, "0") == "1"
 
 
 def step_done_event() -> torch.cuda.Event:
@@ -315,34 +308,16 @@ def record_step_done() -> None:
     _STEP_DONE_RECORDED.add(torch.cuda.current_device())
 
 
-def step_glue_copy_only() -> bool:
-    """Test-only (the in-model check's control): the refresh's copy alone on the side stream
-    (its sources are converted later on the executor stream), as the positive control."""
-    return os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_COPY_ONLY", "0") == "1"
-
-
-def step_glue_check() -> bool:
-    """Test-only (the in-model check): after each steady refresh has joined back, count the copied table
-    entries that differ from their source."""
-    return os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_CHECK", "0") == "1"
-
-
 def side_stream_after_step() -> Optional[torch.cuda.ExternalStream]:
-    """A private side stream already waiting for the last recorded step-done event; None (today's path) with
-    the switch off, while capturing, or before any step recorded the event."""
-    if not step_glue_overlap_enabled(
-    ) or torch.cuda.is_current_stream_capturing():
+    """A private side stream already waiting for the last recorded step-done event; None while capturing or
+    before any step recorded the event."""
+    if torch.cuda.is_current_stream_capturing():
         return None
     device = torch.cuda.current_device()
     if device not in _STEP_DONE_RECORDED:
         return None
     stream = private_stream(device, "step_glue_overlap")
     stream.wait_event(_STEP_DONE_EVENTS[device])
-    if not _STEP_GLUE_NOTED:
-        _STEP_GLUE_NOTED.append(True)
-        logger.info(
-            "[step glue] TRTLLM_STEP_GLUE_OVERLAP=1: the steady page-table conversion and refresh run in order on "
-            "a side stream after the previous forward")
     return stream
 
 

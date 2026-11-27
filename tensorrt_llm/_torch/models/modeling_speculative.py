@@ -31,8 +31,7 @@ from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (Linear, TensorParallelMode, WeightMode,
                               WeightsLoadingConfig)
 from ..modules.logits_processor import LogitsProcessor
-from ..modules.multi_stream_utils import (record_step_done,
-                                          step_glue_overlap_enabled)
+from ..modules.multi_stream_utils import record_step_done
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import moe_load_balancer_set_repeated_for_next_layer
 from ..pyexecutor.dwdp import get_global_dwdp_manager
@@ -2370,14 +2369,9 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                            and not is_torch_compiling())
         if hoist_positions:
             position_ids = position_ids.contiguous()
-        # TRTLLM_STEP_GLUE_OVERLAP (default off): the step's last op records that its page tables are free, so the
-        # next step's conversion and refresh run beside its staging. _EARLY is the test-only control that must fail.
-        record_done = self.spec_worker is not None and step_glue_overlap_enabled(
-        )
-        if record_done and os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_EARLY",
-                                          "0") == "1":
-            record_step_done()
-            record_done = False
+        # With metadata that overlaps the step glue, the step's last op records that its page tables are free.
+        record_done = self.spec_worker is not None and getattr(
+            attn_metadata, "overlaps_step_glue", False)
         hidden_states = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,

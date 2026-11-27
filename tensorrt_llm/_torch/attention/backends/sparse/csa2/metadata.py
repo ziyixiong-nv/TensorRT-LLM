@@ -19,12 +19,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.host_staging import PinnedUpload, current_stream
 from tensorrt_llm._torch.metadata import KVCacheParams
-from tensorrt_llm._torch.modules.multi_stream_utils import (
-    private_stream,
-    side_stream_after_step,
-    step_glue_check,
-    step_glue_copy_only,
-)
+from tensorrt_llm._torch.modules.multi_stream_utils import private_stream, side_stream_after_step
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, maybe_pin_memory, prefer_pinned
 from tensorrt_llm.math_utils import ceil_div
 
@@ -1722,13 +1717,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # (block-offset copies, whether on_update_kv_lens ran meanwhile)
             self._csa2_pending_prepare = (block_offsets, False)
             return
-        # TRTLLM_STEP_GLUE_OVERLAP=1 (default off): as in prepare_steady_decode_step, a generation-only
-        # prepare's page-table conversion (copy_batch_block_offsets in super().prepare()) and the steady
-        # refresh's copy run in that order on one side stream after the previous step's forward, beside the
-        # staging, each joined back where it ran. A prepare with context rows (decoder replay runs one mid-forward)
-        # stays on the current stream.
+        # After a forward that recorded the step-done event (overlaps_step_glue), as in
+        # prepare_steady_decode_step, a generation-only prepare's page-table conversion
+        # (copy_batch_block_offsets in super().prepare()) and the steady refresh's copy run in that order on one
+        # side stream that waits only for that forward, beside the staging, each joined back where it ran. A
+        # prepare with context rows (decoder replay runs one mid-forward) stays on the current stream.
         csa2_manager = isinstance(manager, CSA2CacheManager)
-        if csa2_manager and self.num_contexts == 0 and not step_glue_copy_only():
+        if csa2_manager and self.num_contexts == 0:
             manager._step_glue_stream = side_stream_after_step()
         try:
             with scope as publication:
@@ -1737,8 +1732,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         finally:
             if csa2_manager:
                 manager._step_glue_stream = None
-        if step_glue_check():
-            self._check_step_glue_copy()
+
+    @property
+    def overlaps_step_glue(self) -> bool:
+        """Whether the one-engine speculative model records the step-done event that lets the next
+        generation prepare's page-table work overlap its staging (attention DP on SM107)."""
+        return (
+            self.mapping is not None
+            and self.mapping.enable_attention_dp
+            and get_sm_version() == 107
+        )
 
     @property
     def supports_steady_decode_step(self) -> bool:
@@ -1771,20 +1774,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._publish_decode_tail_floors()
         manager = self.kv_cache_manager
         assert isinstance(manager, CSA2CacheManager)
-        # TRTLLM_STEP_GLUE_OVERLAP=1 (default off): this step's page-table conversion
-        # (copy_batch_block_offsets) and the steady refresh's copy run in that order on one side stream that
-        # waits only for the previous step's forward, beside the staging; each joins the executor stream back where
-        # it ran.
-        side = None if step_glue_copy_only() else side_stream_after_step()
-        manager._step_glue_stream = side
+        # After a forward that recorded the step-done event (overlaps_step_glue), this step's page-table
+        # conversion (copy_batch_block_offsets) and the steady refresh's copy run in that order on one side stream
+        # that waits only for that forward, beside the staging; each joins the executor stream back where it ran.
+        manager._step_glue_stream = side_stream_after_step()
         try:
             with manager._swa_publication_scope() as publication:
                 super().prepare_steady_decode_step(kv_lens, prompt_lens)
                 self.prepare_csa2(swa_publication=publication)
         finally:
             manager._step_glue_stream = None
-        if step_glue_check():
-            self._check_step_glue_copy()
 
     def _publish_decode_tail_floors(self) -> None:
         """Upload ``csa2_decode_tail_starts`` to ``csa2_decode_tail_floors`` when they changed."""
@@ -2940,12 +2939,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         upload.release(stream)
 
     def _refresh_steady_page_tables(self, *args) -> None:
-        """:meth:`_refresh_steady_page_tables_now`; with ``TRTLLM_STEP_GLUE_OVERLAP=1`` (default off) on the side
-        stream that ran this step's conversion, after it, then joined back. The test-only COPY_ONLY switch runs
-        the copy alone on the side stream (a control that must fail the in-model check)."""
+        """:meth:`_refresh_steady_page_tables_now`, on the step-glue side stream that ran this step's conversion
+        when there is one, after it, then joined back."""
         side = getattr(self.kv_cache_manager, "_step_glue_stream", None)
-        if side is None and step_glue_copy_only():
-            side = side_stream_after_step()
         if side is None:
             self._refresh_steady_page_tables_now(*args)
             return
@@ -3071,21 +3067,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 # Published SWA backing can also be written by the block-offset converter,
                 # so a bank-local bound can't limit a copy back into that storage.
                 bounded = not swa_targets
-                columns = (
-                    min(page_count, max(live, copied)) if bounded and copied is not None else None
-                )
-                poison = (
-                    descriptors is not None
-                    and os.environ.get("TRTLLM_STEP_GLUE_OVERLAP_POISON", "0") == "1"
-                )
-                if poison:
-                    # Test-only (the step-glue overlap's in-model check): the columns about to be
-                    # copied hold an out-of-range page index for ~100 us, so a reader the refresh
-                    # is not ordered after reads poison.
-                    columns = page_count if columns is None else columns
-                    for target in targets:
-                        target[:, :columns].fill_(0x3FFFFFFF)
-                    torch.cuda._sleep(200_000)
                 self._copy_page_tables(
                     "page_table_refresh",
                     targets,
@@ -3094,46 +3075,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     descriptors,
                     max_rows,
                     page_count,
-                    fallback_columns=columns,
-                    # A poisoned copy must rewrite every poisoned column.
-                    use_row_bounds=bounded and not poison,
+                    fallback_columns=(
+                        min(page_count, max(live, copied))
+                        if bounded and copied is not None
+                        else None
+                    ),
+                    use_row_bounds=bounded,
                     shared_entries=bound_entries,
                 )
             if descriptors is not None:
                 plan[7] = None if copies_published else live
-            checked = None if descriptors is None else page_count if columns is None else columns
-            self._step_glue_copied = (targets, sources, checked) if step_glue_check() else None
-
-    def _check_step_glue_copy(self) -> None:
-        """Test-only (``TRTLLM_STEP_GLUE_OVERLAP_CHECK=1``, the in-model check): after this step's page-table
-        work has joined the executor stream, add the copied entries that differ from their source to a device
-        count; log the running count at the 1st, 10th and every 100th refresh (a host read)."""
-        copied = getattr(self, "_step_glue_copied", None)
-        self._step_glue_copied = None
-        if copied is None:
-            return
-        from tensorrt_llm.logger import logger
-
-        targets, sources, columns = copied
-        state = getattr(self, "_step_glue_check_state", None)
-        if state is None:
-            state = self._step_glue_check_state = [
-                torch.zeros((), dtype=torch.int64, device="cuda"),
-                0,
-            ]
-        for target, source in zip(targets, sources):
-            rows = min(target.shape[0], source.shape[0])
-            cols = min(target.shape[-1], source.shape[-1])
-            if columns is not None:
-                cols = min(cols, columns)
-            if rows and cols:
-                state[0] += (target[:rows, :cols] != source[:rows, :cols]).sum()
-        state[1] += 1
-        if state[1] in (1, 10) or state[1] % 100 == 0:
-            logger.info(
-                f"[step glue check] refreshes {state[1]}, copied entries differing from their source "
-                f"{int(state[0].item())}"
-            )
 
     def _finish_prepare_csa2(self, snapshot, *, defer_outputs: bool) -> None:
         manager = self.kv_cache_manager

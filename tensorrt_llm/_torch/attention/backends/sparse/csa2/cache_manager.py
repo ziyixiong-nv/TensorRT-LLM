@@ -1454,7 +1454,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         stream = current_cuda_stream()
         upload = None
         if self._step_glue_stream is not None:
-            # TRTLLM_STEP_GLUE_OVERLAP: the upload runs at once on a stream of its own, after the
+            # Under the step-glue overlap the upload runs at once on a stream of its own, after the
             # previous partial conversion read the buffer.
             upload = private_stream(
                 self._device_batch_rows.device.index, "csa2_changed_rows_upload"
