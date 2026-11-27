@@ -288,8 +288,8 @@ def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():
         # States are stale after the error handler; the fetch gathers again.
         assert ex._prefetched_rank_states is None
     width = len(RankState(rank=0).serialize())
-    assert group.payloads[0][0][width:] == [0, 0, 0, 0, 0, 0]
-    assert group.payloads[1][0][width:] == [1, 0, 0, 0, 0, 0]
+    assert group.payloads[0][0][width:] == [0, 0, 0, 0, 0, 0, 0]
+    assert group.payloads[1][0][width:] == [1, 0, 0, 0, 0, 0, 0]
 
 
 def test_loop_head_timeout_vote_fails_drained_buffer_on_every_rank():

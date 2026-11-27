@@ -7272,6 +7272,9 @@ class PyExecutor:
         # pass takes _fetch_new_requests' object gather instead.
         stats_pending = int(self.enable_iter_perf_stats
                             and self._adp_iter_stats.next_payload() is not None)
+        # The per-vote gather carries this flag on each rank's stats payload.
+        pending_work = int(self.enable_iter_perf_stats
+                           and self._has_pending_iteration_stats_work())
         # The previous pass's owed response gather: non-root ranks send pickled
         # bytes, the root keeps its own responses.
         owed = self._owed_responses
@@ -7286,7 +7289,7 @@ class PyExecutor:
                 self.executor_request_queue.get_request_queue_size())
         extra_ints = [
             n_error_ids, n_blocked_ids, has_kv_timeout, has_retiring,
-            stats_pending, owed_nbytes
+            stats_pending, owed_nbytes, pending_work
         ]
         rank_states, vectors = self.adp_router.gather_all_rank_states_with_extras(
             self.active_requests,
@@ -7332,6 +7335,8 @@ class PyExecutor:
                 or result.rank0_stats_pending):
             self._prefetched_rank_states = None
         else:
+            for state, vector in zip(result.rank_states, result.vectors):
+                state.iter_stats.has_pending_work = bool(vector[6])
             self._prefetched_rank_states = result.rank_states
         return flush_transfer_errors
 
