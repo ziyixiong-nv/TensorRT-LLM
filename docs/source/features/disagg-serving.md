@@ -462,6 +462,21 @@ requests that bypass the handoff retain the configured retry policy. With
 remote-tail replay disabled, ordinary disaggregated requests retain their
 configured retry policy, including the transient TCP retry budget.
 
+### DeepSeek-V4.1 generation admission cadence
+
+On an attention-DP generation worker without pipeline parallelism, the
+environment variable `TLLM_ADP_ADMIT_EVERY=K` (K > 1) starts generation of
+received requests only on every K-th executor pass and admits new KV transfers
+only on the pass before it. Between these joins the batch keeps its rows in
+place. Set it on generation workers only, with the same value on every rank;
+context workers (`TRTLLM_DISAGG_ROLE=context`) and other configurations ignore
+it with a warning.
+
+Since KV transfers are admitted on one pass in K, a rank with
+`scheduler_config.max_gen_init_admissions_per_pass: N` admits at most N
+requests every K passes, N/K per pass on average. Size N for the request rate
+the worker must sustain.
+
 ### Generation slot preemption (prototype)
 
 GEN slot preemption pauses a resident decode request when all batch slots are

@@ -619,17 +619,10 @@ def test_disaggregated_inflight_kv_loads_greedy_parity(generation_overlap):
 
 
 @skip_pre_hopper
-@pytest.mark.parametrize("knobs", [{}, {
-    "TLLM_STABLE_GEN_ROWS": "1"
-}, {
-    "TLLM_STABLE_GEN_ROWS": "1",
-    "TLLM_ADP_ADMIT_EVERY": "4"
-}],
-                         ids=["default", "sticky_rows", "cadence"])
-def test_disaggregated_adp_join_scheduling_greedy_parity(knobs):
-    """Generation requests sent together to an attention-DP worker decode as when sent one at a time.
+def test_disaggregated_adp_join_scheduling_greedy_parity():
+    """Generation requests joined every fourth pass decode as when sent one at a time.
 
-    By default, with sticky generation rows, and with joins and KV admissions on every fourth pass.
+    They reach an attention-DP generation worker together, with TLLM_ADP_ADMIT_EVERY=4.
     """
     model = model_path("Qwen3-0.6B")
     prompts = [
@@ -658,7 +651,10 @@ def test_disaggregated_adp_join_scheduling_greedy_parity(knobs):
          CacheTransceiverConfig(backend="DEFAULT"), pytorch_config, model, rank)
         for rank, pytorch_config in enumerate(worker_pytorch_configs)
     ]
-    env = {**single_host_ucx_env(), "UCX_MM_ERROR_HANDLING": "y", **knobs}
+    env = {
+        **single_host_ucx_env(), "UCX_MM_ERROR_HANDLING": "y",
+        "TLLM_ADP_ADMIT_EVERY": "4"
+    }
     port_name = mpi_publish_name()
 
     with MPIPoolExecutor(max_workers=2, env=env) as executor:

@@ -1977,8 +1977,6 @@ class PyExecutor:
                         "overlapped with the sampler wait")
         self._stage_timing = os.environ.get("TLLM_EXECUTOR_STAGE_TIMING",
                                             "0") == "1"
-        self._gen_row_layout = (_GenerationRowLayout() if os.environ.get(
-            "TLLM_STABLE_GEN_ROWS", "0") == "1" else None)
         # Guided decoding reads the C++ draft tokens and beam search the C++ decoding iteration,
         # which plain requests leave unwritten until they respond.
         self._lean_request_loops = (os.environ.get("TLLM_LEAN_REQUEST_LOOPS",
@@ -1997,6 +1995,9 @@ class PyExecutor:
                 "generation worker without pipeline parallelism; ignored")
             self._admit_every = 1
         self._admit_pass = 0
+        # Between joins the scheduled batch is unchanged, so its rows can stay in place.
+        self._gen_row_layout = (_GenerationRowLayout()
+                                if self._admit_every > 1 else None)
         if self._admit_every > 1:
             logger.info(f"Attention-DP admission cadence: joins every "
                         f"{self._admit_every} passes, KV admissions on the "
