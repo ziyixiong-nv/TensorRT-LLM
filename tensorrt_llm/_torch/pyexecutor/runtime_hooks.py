@@ -323,6 +323,12 @@ class RuntimeHooks:
     # remainder, and a request ordered as short whose first preparation shows a long remainder is
     # retried after the rest of the iteration. Without demotion it does nothing.
     exact_context_demotion: bool = False
+    # On a two-rank attention-DP context server whose scheduler chunks context requests, the ranks agree on
+    # each pass which of their next few passes to run, pairing passes of close cost (scheduler/ctx_pass_pairing.py).
+    ctx_pass_pairing: bool = False
+    # Plain requests (beam width 1, no guided decoding) take short paths through the executor's, the KV cache
+    # manager V2 scheduler's and the one-model speculative sampler's per-request loops, with the same results.
+    lean_request_loops: bool = False
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None

@@ -857,7 +857,7 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
-    # TLLM_LEAN_REQUEST_LOOPS: plain requests take short paths through the per-request loops.
+    # RuntimeHooks.lean_request_loops: plain requests take short paths through the per-request loops.
     # Read as `is True`, since mock executors answer every attribute.
     _lean_request_loops = False
     # Context chunks given back since the last stats record, by cause, and their tokens.
@@ -1972,10 +1972,13 @@ class PyExecutor:
                                             "0") == "1"
         # Guided decoding reads the C++ draft tokens and beam search the C++ decoding iteration,
         # which plain requests leave unwritten until they respond.
-        self._lean_request_loops = (os.environ.get("TLLM_LEAN_REQUEST_LOOPS",
-                                                   "0") == "1"
+        self._lean_request_loops = (model_hooks.lean_request_loops
                                     and self.guided_decoder is None
                                     and self.max_beam_width == 1)
+        if self._lean_request_loops:
+            for owner in (self.scheduler, self.sampler):
+                if hasattr(owner, "enable_lean_request_loops"):
+                    owner.enable_lean_request_loops()
         self._admit_every = max(
             1, int(os.environ.get("TLLM_ADP_ADMIT_EVERY", "1")))
         role = os.environ.get("TRTLLM_DISAGG_ROLE", "").lower()
@@ -1988,7 +1991,7 @@ class PyExecutor:
                 "generation worker without pipeline parallelism; ignored")
             self._admit_every = 1
         self._admit_pass = 0
-        # Between joins the scheduled batch is unchanged, so its rows can stay in place.
+        # Under the cadence most passes repeat the previous batch, which then keeps its rows.
         self._gen_row_layout = (_GenerationRowLayout()
                                 if self._admit_every > 1 else None)
         if self._admit_every > 1:

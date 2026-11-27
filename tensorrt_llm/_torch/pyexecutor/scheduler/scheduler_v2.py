@@ -347,10 +347,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._prioritize_first_token_gen = (
             os.environ.get("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "0") == "1"
         )
-        # Opt-in: plain generation requests take a short path through _schedule_loop.
-        self._lean_generation = (
-            os.environ.get("TLLM_LEAN_REQUEST_LOOPS", "0") == "1" and self._single_beam
-        )
 
         # Long-prefill demotion (opt-in). Context scheduling is FCFS, so a
         # multi-hundred-k-token prefill takes the whole token budget for as many
@@ -470,6 +466,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         generation-init requests (KV allocation, transfer start) once it is full."""
         self.max_num_requests = decode_batch_cap
         self._admit_gen_init_past_full_batch = True
+
+    def enable_lean_request_loops(self) -> None:
+        """Let plain generation requests take a short path through ``_schedule_loop`` (beam width 1 only)."""
+        self._lean_generation = self._single_beam
 
     def _pregrown_context_tokens(self, req: LlmRequest) -> int:
         """KV capacity a context request holds past its position, left by a skipped forward.

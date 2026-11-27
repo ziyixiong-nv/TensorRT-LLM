@@ -24,7 +24,6 @@ requests host-side. Buffer shapes derive entirely from ``TorchSampler.Args``.
 
 import math
 import operator
-import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -319,7 +318,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     # Keep the stored rows' slot ids in a device buffer re-uploaded only when they change
     # (RuntimeHooks.spec_small_h2d).
     static_slot_ids: bool = False
-    # TLLM_LEAN_REQUEST_LOOPS: update_requests takes _update_requests_lean.
+    # update_requests takes _update_requests_lean (enable_lean_request_loops).
     _lean_update: bool = False
     # Its batched native form (spec_update_requests), when the bindings have it.
     _native_update = None
@@ -531,9 +530,6 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         self._fused_sampling = fused_sampling
         self._logit_edits_unsupported = logit_edits_unsupported
         self._async_worker_init(args.enable_async_worker)
-        self._lean_update = os.environ.get("TLLM_LEAN_REQUEST_LOOPS", "0") == "1"
-        if self._lean_update:
-            self._native_update = getattr(native_batch_manager, "spec_update_requests", None)
         self.mapping = None
         self.max_seq_len = args.max_seq_len
         # Wire width minus one: the number of draft slots the target verifies
@@ -644,6 +640,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         """Let the model's forward store into this sampler's per-slot store (see SpecStepFold)."""
         self.spec_step_fold = spec_step_fold
         spec_step_fold.bind_sampler_store(self.store)
+
+    def enable_lean_request_loops(self) -> None:
+        """Let update_requests take _update_requests_lean, natively where the bindings have it."""
+        self._lean_update = True
+        self._native_update = getattr(native_batch_manager, "spec_update_requests", None)
 
     def update_requests(
         self,

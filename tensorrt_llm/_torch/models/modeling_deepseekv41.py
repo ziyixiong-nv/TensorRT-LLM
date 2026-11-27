@@ -4058,7 +4058,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         """Enable steady staging on the SM100 family, which also writes the sampler's Philox state,
         and share tuned tactics across ranks. The iteration timing event goes to a side stream: two
         timing events back to back on the replay stream hold the next decode step's staging behind
-        them."""
+        them. Context passes pair across two attention-DP ranks, and the executor takes its lean request loops."""
         steady = is_sm_100f()
         return replace(
             super().runtime_hooks,
@@ -4066,6 +4066,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             pack_spec_rng_uploads=steady,
             merge_tuned_tactics_across_ranks=True,
             iteration_timing_one_event=True,
+            ctx_pass_pairing=True,
+            lean_request_loops=True,
         )
 
     def __pp_init__(self) -> None:

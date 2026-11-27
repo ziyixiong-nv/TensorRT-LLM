@@ -13,16 +13,17 @@ times, and started requests are never moved. Scheduling only.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional, Sequence
 
 from tensorrt_llm.logger import logger
 
+from ..runtime_hooks import runtime_hooks_of
+
 if TYPE_CHECKING:
     from .scheduler_v2 import KVCacheV2Scheduler
 
-# Passes each rank offers per decision: TLLM_CTX_PASS_PAIRING (0 turns pairing off).
+# Passes each rank offers per decision, and the most a pairer can offer.
 DEFAULT_DEPTH = 4
 MAX_DEPTH = 8
 # A pass's cost in prefill tokens: its tokens, ~1M attended query x key pairs per token and a
@@ -100,22 +101,14 @@ class CtxPassPairer:
         self.scheduler.set_ctx_pair_deferred(set())
 
 
-def pairing_depth() -> int:
-    """Passes each rank offers per decision (TLLM_CTX_PASS_PAIRING, default 4, at most 8; 0 or 1 off)."""
-    value = os.environ.get("TLLM_CTX_PASS_PAIRING")
-    depth = DEFAULT_DEPTH if value is None else int(value)
-    return min(max(depth, 0), MAX_DEPTH)
-
-
 def install_ctx_pass_pairing(executor) -> Optional[CtxPassPairer]:
-    """Attach a pairer to a disaggregated two-rank attention-DP context executor whose scheduler
-    chunks context requests."""
+    """Attach a pairer to a disaggregated two-rank attention-DP context executor whose model opts in
+    (RuntimeHooks.ctx_pass_pairing) and whose scheduler chunks context requests."""
     from .scheduler_v2 import KVCacheV2Scheduler
 
-    depth = pairing_depth()
     scheduler = executor.scheduler
     if not (
-        depth > 1
+        runtime_hooks_of(executor.model_engine.model).ctx_pass_pairing
         and isinstance(scheduler, KVCacheV2Scheduler)
         and scheduler.chunking_enabled
         and executor.enable_attention_dp is True
@@ -124,5 +117,5 @@ def install_ctx_pass_pairing(executor) -> Optional[CtxPassPairer]:
         and executor.dist.pp_size == 1
     ):
         return None
-    logger.info(f"Context pass pairing: each rank offers its next {depth} passes")
-    return CtxPassPairer(executor, scheduler, depth)
+    logger.info(f"Context pass pairing: each rank offers its next {DEFAULT_DEPTH} passes")
+    return CtxPassPairer(executor, scheduler, DEFAULT_DEPTH)

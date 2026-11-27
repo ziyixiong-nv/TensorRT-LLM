@@ -1074,7 +1074,7 @@ def _hog_free_pages(manager):
 @skip_pre_blackwell
 @pytest.mark.parametrize("attention_dp", [True], ids=["adp"])
 @torch.inference_mode()
-def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
+def test_lean_generation_step_matches_full_step(attention_dp):
     """With the lean decode step and cached page-index views, and then also native runs and updates
     under the lean scheduler loop, the scheduler admits the same requests, and caches, page-index
     rows, free pages and forward inputs match the full path over overlap decode steps with rejected
@@ -1082,7 +1082,6 @@ def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
     rng = random.Random(0)
     arms = []
     for name in ("full", "lean", "native"):
-        monkeypatch.setenv("TLLM_LEAN_REQUEST_LOOPS", "1" if name == "native" else "0")
         # Resumes are not refused while the hogs fill the pool, and the ladder only suspends.
         manager = _manager(attention_dp, True, False, max_util_for_resume=1.0)
         scheduler = KVCacheV2Scheduler(
@@ -1092,6 +1091,8 @@ def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
             scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
             enable_recompute_pause=False,
         )
+        if name == "native":
+            scheduler.enable_lean_request_loops()
         arms.append(
             SimpleNamespace(
                 manager=manager,

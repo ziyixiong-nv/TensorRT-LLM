@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TLLM_LEAN_REQUEST_LOOPS: a decode run under KV pressure schedules and responds as with the general loops."""
+"""Lean request loops: a decode run under KV pressure schedules and responds as with the general loops."""
 
 import gc
 from unittest.mock import MagicMock
@@ -59,6 +59,8 @@ def _replay(lean: bool) -> list:
         scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
         enable_recompute_pause=False,
     )
+    if lean:
+        scheduler.enable_lean_request_loops()
     assert scheduler._lean_generation is lean
 
     active = []
@@ -142,11 +144,10 @@ def _replay(lean: bool) -> list:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates real KV cache pools")
-def test_lean_request_loops_match_general_loops(monkeypatch) -> None:
+def test_lean_request_loops_match_general_loops() -> None:
     torch.cuda.init()
     transcripts = []
     for lean in (False, True):
-        monkeypatch.setenv("TLLM_LEAN_REQUEST_LOOPS", "1" if lean else "0")
         transcripts.append(_replay(lean))
         gc.collect()
         torch.cuda.empty_cache()
