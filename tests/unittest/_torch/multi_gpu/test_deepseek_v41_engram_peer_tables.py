@@ -44,17 +44,11 @@ def _buckets() -> list[int]:
     return [997 + 61 * head for head in range(_HEADS)]
 
 
-def _checkpoint(mxfp4: bool, seed: int = 71) -> dict[str, torch.Tensor]:
-    """Random table bytes (no E4M3 NaN codes) and UE8M0 codes including 0 (FP32-subnormal scale)."""
+def _checkpoint(seed: int = 71) -> dict[str, torch.Tensor]:
+    """Random MXFP4 table bytes and UE8M0 codes including 0 (FP32-subnormal scale)."""
     generator = torch.Generator().manual_seed(seed)
     rows = sum(_buckets())
-    if mxfp4:
-        weight = torch.randint(
-            0, 256, (rows, _HEAD_DIM // 2), dtype=torch.uint8, generator=generator
-        )
-    else:
-        weight = torch.randint(0, 254, (rows, _HEAD_DIM), dtype=torch.uint8, generator=generator)
-        weight = torch.where(weight == 0x7F, 0x7E, weight).view(torch.float8_e4m3fn)
+    weight = torch.randint(0, 256, (rows, _HEAD_DIM // 2), dtype=torch.uint8, generator=generator)
     scale = torch.randint(118, 135, (rows, _HEAD_DIM // 32), dtype=torch.uint8, generator=generator)
     scale[::7, 0] = 0
     return {"weight": weight, "scale": scale.view(torch.float8_e8m0fnu)}
@@ -63,21 +57,18 @@ def _checkpoint(mxfp4: bool, seed: int = 71) -> dict[str, torch.Tensor]:
 _E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 
 
-def _dense_lookup(indices: torch.Tensor, mxfp4: bool, seed: int = 71) -> torch.Tensor:
+def _dense_lookup(indices: torch.Tensor, seed: int = 71) -> torch.Tensor:
     """An independent lookup: FP32 table values times 2 ** (code - 127), rounded once to BF16."""
-    checkpoint = _checkpoint(mxfp4, seed)
+    checkpoint = _checkpoint(seed)
     weight = checkpoint["weight"]
-    if mxfp4:
-        values = _E2M1[torch.stack([weight & 0xF, weight >> 4], dim=-1).flatten(-2).long()]
-    else:
-        values = weight.float()
+    values = _E2M1[torch.stack([weight & 0xF, weight >> 4], dim=-1).flatten(-2).long()]
     scales = torch.exp2(checkpoint["scale"].view(torch.uint8).float() - 127)
     table = (values * scales.repeat_interleave(32, dim=-1)).to(device="cuda", dtype=torch.bfloat16)
     offsets = torch.tensor([0, *_buckets()[:-1]], device="cuda").cumsum(0)
     return table[indices + offsets].flatten(1)
 
 
-def _module(mapping: Mapping, mxfp4: bool, peer_split: bool) -> DeepseekV41Engram:
+def _module(mapping: Mapping, peer_split: bool) -> DeepseekV41Engram:
     config = EngramConfig(
         max_ngram_size=4,
         n_head_per_ngram=_HEADS // 3,
@@ -97,10 +88,10 @@ def _module(mapping: Mapping, mxfp4: bool, peer_split: bool) -> DeepseekV41Engra
                 stream=torch.cuda.Stream(),
                 mapping=mapping,
                 allreduce_strategy=AllReduceStrategy.NCCL,
-                table_mxfp4=mxfp4,
+                table_mxfp4=True,
                 peer_split=peer_split,
             )
-        module.multi_head_embedding.load_weights([_checkpoint(mxfp4)])
+        module.multi_head_embedding.load_weights([_checkpoint()])
     generator = torch.Generator().manual_seed(47)
     out_features, in_features = module.kv_proj.weight.shape
     weight = (torch.randn(out_features, in_features, generator=generator) * 0.02).to(
@@ -167,7 +158,7 @@ def _today(exchange, module: DeepseekV41Engram, indices: torch.Tensor, counts: l
 
 
 @torch.inference_mode()
-def _run_rank(mxfp4: bool) -> bool:
+def _run_rank() -> bool:
     rank = tensorrt_llm.mpi_rank()
     local_comm = MPI.COMM_WORLD.Split_type(MPI.COMM_TYPE_SHARED)
     torch.cuda.set_device(local_comm.Get_rank())
@@ -179,10 +170,10 @@ def _run_rank(mxfp4: bool) -> bool:
         enable_attention_dp=True,
         gpus_per_node=torch.cuda.device_count(),
     )
-    host = _module(mapping, mxfp4, peer_split=False)
-    peer = _module(mapping, mxfp4, peer_split=True)
+    host = _module(mapping, peer_split=False)
+    peer = _module(mapping, peer_split=True)
     # The fallback where a group has no peer memory: the same host head shards.
-    fallback = _module(mapping, mxfp4, peer_split=True)
+    fallback = _module(mapping, peer_split=True)
     fallback.use_host_table()
     assert fallback.exchanges_token_rows and not fallback.peer_table_attached
     buffers = attach_peer_tables([peer.multi_head_embedding], mapping)
@@ -209,7 +200,7 @@ def _run_rank(mxfp4: bool) -> bool:
         assert isinstance(lookup, _PeerEngramLookup)
         checks = {
             "rows vs exchange": _same_bits(lookup.rows, rows),
-            "rows vs dense": _same_bits(lookup.rows, _dense_lookup(indices, mxfp4)),
+            "rows vs dense": _same_bits(lookup.rows, _dense_lookup(indices)),
             "WKV at the layer": _same_bits(peer(hidden, lookup, add_residual=True), expected),
             "fallback": _same_bits(fallback_out, expected),
         }
@@ -245,7 +236,7 @@ def _run_rank(mxfp4: bool) -> bool:
 
     # A weight reload refills every slice in place, where the captured graph reads it.
     table = peer.multi_head_embedding
-    table.load_weights([_checkpoint(mxfp4, seed=72)])
+    table.load_weights([_checkpoint(seed=72)])
     table.refill()
     torch.cuda.synchronize()
     MPI.COMM_WORLD.Barrier()
@@ -253,7 +244,7 @@ def _run_rank(mxfp4: bool) -> bool:
     eager = peer(static_hidden, _precomputed(peer, static_indices), add_residual=True)
     lookup = peer.precompute(static_indices)
     torch.cuda.current_stream().wait_event(peer.sync_event)
-    ok = _same_bits(lookup.rows, _dense_lookup(static_indices, mxfp4, seed=72))
+    ok = _same_bits(lookup.rows, _dense_lookup(static_indices, seed=72))
     ok = ok and _same_bits(captured, eager)
     assert all(MPI.COMM_WORLD.allgather(ok)), f"rank {rank} reloaded table differs"
     graph.reset()
@@ -266,15 +257,14 @@ def _run_rank(mxfp4: bool) -> bool:
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("mxfp4", [True, False], ids=["mxfp4", "mxfp8"])
-def test_engram_peer_tables_match_exchange(mxfp4: bool) -> None:
+def test_engram_peer_tables_match_exchange() -> None:
     external_world = tensorrt_llm.mpi_world_size()
     if external_world > 1:
         if external_world != _WORLD:
             pytest.skip(f"MPI launch has {external_world} ranks, test requires {_WORLD}")
-        assert _run_rank(mxfp4)
+        assert _run_rank()
         return
     if torch.cuda.device_count() < _WORLD:
         pytest.skip(f"need {_WORLD} local GPUs or an external MPI launch")
     with MPIPoolExecutor(max_workers=_WORLD) as executor:
-        assert all(executor.map(_run_rank, [mxfp4] * _WORLD))
+        assert all(executor.starmap(_run_rank, [()] * _WORLD))

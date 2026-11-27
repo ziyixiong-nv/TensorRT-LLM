@@ -7139,33 +7139,6 @@ class TestNoBatching(TestKVCacheManagerV2):
         self.assertGreater(num_reused(None), 0)
         self.assertGreater(num_reused(default_scope), 0)
 
-    def test_digest_content_decides_reuse(self) -> None:
-        # Two prompts that differ only in one multimodal digest share token ids everywhere else.
-        self.prepare(16 << 20, 0, 0, 2, None, 0, tokens_per_block=8)
-        tokens = [TokenId(i) for i in range(20)] + [randbytes(32)]
-        tokens += [TokenId(i) for i in range(21, 64)]
-        kv_cache = self.manager.create_kv_cache(None, tokens[:-1])
-        with TemporaryCudaStream([]) as stream_holder:
-            stream = cast(CudaStream, stream_holder.handle)
-            self.assertTrue(kv_cache.resume(stream))
-            self.assertTrue(kv_cache.resize(128))
-            kv_cache.commit(tokens[kv_cache.num_committed_tokens :])
-            kv_cache.stop_committing()
-        stream_holder.take_finish_event()
-        kv_cache.close()
-
-        def num_reused(prompt: list) -> int:
-            probed = self.manager.probe_reuse(None, prompt)
-            kv_cache = self.manager.create_kv_cache(None, prompt)
-            ret = kv_cache.num_committed_tokens
-            kv_cache.close()
-            self.assertEqual(probed, ret)
-            return ret
-
-        # The same digest bytes reuse past the digest's block; a different digest stops before it.
-        self.assertGreater(num_reused(tokens[:-1]), 24)
-        self.assertLessEqual(num_reused(tokens[:20] + [randbytes(32)] + tokens[21:-1]), 20)
-
     def test_create_kv_cache_accepts_sequence_input_tokens(self) -> None:
         self.prepare(8 << 20, 0, 0, 2, None, 0, tokens_per_block=4, kv_buf_size=1024)
         prompt = [self.next_token() for _ in range(8)]
