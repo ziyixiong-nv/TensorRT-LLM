@@ -1201,12 +1201,6 @@ def _shared_expert_takes_fp8_1x128(mlp: nn.Module) -> bool:
     )
 
 
-def _early_index_descriptors() -> bool:
-    """Derive the Full layers' paged indexer descriptors at the forward start
-    (TRTLLM_V41_IDX_DESC_EARLY=1)."""
-    return os.environ.get("TRTLLM_V41_IDX_DESC_EARLY", "0") == "1"
-
-
 class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
     """V4 decoder scaffolding with CSA2 attention and lagged mHC coefficients.
 
@@ -2148,13 +2142,13 @@ class DeepseekV41Model(DeepseekV4Model):
         return output
 
     def _derive_index_descriptors_early(self, attn_metadata) -> Optional[torch.cuda.Stream]:
-        """Derive the Full layers' paged indexer descriptors on their side stream before the first
-        layer (they depend only on the step's page tables and visible lengths); each Full layer's
-        own derivation, queued behind them on that stream, then finds them current."""
+        """Under attention TP, derive the Full layers' paged indexer descriptors on their side stream
+        before the first layer (they depend only on the step's page tables and visible lengths); each
+        Full layer's own derivation, queued behind them on that stream, then finds them current."""
         from ..attention.backends.sparse.csa2.metadata import csa2_side_stream
 
         if (
-            not _early_index_descriptors()
+            self.model_config.mapping.enable_attention_dp
             or not do_multi_stream()
             or is_in_breakable_cuda_graph()
             or not isinstance(attn_metadata, CSA2TrtllmMetadata)
@@ -4133,8 +4127,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
 
     def post_load_weights(self):
         super().post_load_weights()
-        # TLLM_CSA2_INDEXER_SHARE=1: both attention-DP ranks allocate the sharing buffers here,
-        # outside meta-init construction and before KV sizing counts the memory.
+        # On an eligible server (two attention-DP ranks of SM107 GPUs on MNNVL), both ranks allocate
+        # the index sharing buffers here, outside meta-init construction and before KV sizing.
         create_index_share(self.model_config)
         # Cross-layer deferral of hc_ffn.post_mapping into the next layer's fused lagged
         # entry (mHC.fused_hc_lagged): one fewer kernel per layer at decode. An engram entry and
