@@ -7,7 +7,6 @@ from __future__ import annotations
 import functools
 import math
 import operator
-import os
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -1322,7 +1321,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         if page_versions is None:
             page_versions = [cache.page_storage_version for cache in caches]
         rows = None
-        if self._row_cache and not num_contexts:
+        if not num_contexts:
             try:
                 rows = np.fromiter(
                     map(self._request_rows.__getitem__, request_ids), dtype=np.int32, count=count
@@ -1454,7 +1453,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             return
         stream = current_cuda_stream()
         upload = None
-        if self._row_cache and self._step_glue_stream is not None:
+        if self._step_glue_stream is not None:
             # TRTLLM_STEP_GLUE_OVERLAP: the upload runs at once on a stream of its own, after the
             # previous partial conversion read the buffer.
             upload = private_stream(
@@ -1475,11 +1474,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                 device=self._device_batch_rows.device,
             )
         # The changed rows' base rows, then their destination rows and column bounds.
-        values = (
-            self._changed_upload.take(4 * size).view(np.int32)
-            if self._row_cache
-            else np.empty(size, np.int32)
-        )
+        values = self._changed_upload.take(4 * size).view(np.int32)
         snapshot = values[:base_size].reshape(pools, count, width)
         host = self.host_kv_cache_block_offsets.numpy()
         for index, row in enumerate(self._batch_rows[changed].tolist()):
@@ -1490,19 +1485,14 @@ class CSA2CacheManager(KVCacheManagerV2):
             # A buffer the allocator handed out on this stream: its block's earlier users here run first.
             upload.wait_stream(stream)
             self._changed_upload_target = buffer
-        if self._row_cache:
-            target = stream if upload is None else upload
-            self._changed_upload.copy_to(buffer, 0, 4 * size, target)
-            self._changed_upload.release(target)
-            if upload is not None:
-                uploaded = torch.cuda.Event()
-                uploaded.record(upload)
-                stream.wait_event(uploaded)
-                buffer.record_stream(upload)
-        else:
-            copy_host_to_device(
-                self._host_staging, "changed_rows", buffer[:size], torch.from_numpy(values)
-            )
+        target = stream if upload is None else upload
+        self._changed_upload.copy_to(buffer, 0, 4 * size, target)
+        self._changed_upload.release(target)
+        if upload is not None:
+            uploaded = torch.cuda.Event()
+            uploaded.record(upload)
+            stream.wait_event(uploaded)
+            buffer.record_stream(upload)
         device_base = buffer[:base_size].view(pools, count, width)
         rows_and_bounds = buffer[base_size:size]
         kernel.convert_page_tables(
@@ -1555,18 +1545,10 @@ class CSA2CacheManager(KVCacheManagerV2):
             or uploaded[0] is not stream
             or not np.array_equal(uploaded[1], rows_and_bounds)
         ):
-            if self._row_cache:
-                upload = self._batch_rows_upload
-                upload.take(rows_and_bounds.nbytes)[:] = rows_and_bounds.view(np.uint8)
-                upload.copy_to(device_rows, 0, rows_and_bounds.nbytes, stream)
-                upload.release(stream)
-            else:
-                copy_host_to_device(
-                    self._host_staging,
-                    "batch_rows",
-                    device_rows,
-                    torch.from_numpy(rows_and_bounds),
-                )
+            upload = self._batch_rows_upload
+            upload.take(rows_and_bounds.nbytes)[:] = rows_and_bounds.view(np.uint8)
+            upload.copy_to(device_rows, 0, rows_and_bounds.nbytes, stream)
+            upload.release(stream)
             # The device rows stay valid for later batches of these rows on this stream.
             self._uploaded_batch_rows = (stream, rows_and_bounds)
         if scratch is not None:
@@ -1891,9 +1873,6 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._device_changed_base = None
         # (stream, rows and bounds) of the last upload into _device_batch_rows.
         self._uploaded_batch_rows = None
-        # TLLM_CSA2_ROW_CACHE=0: generation batches read their rows with get_copy_index, and the
-        # conversions and steady prepares upload through the staged copies.
-        self._row_cache = os.environ.get("TLLM_CSA2_ROW_CACHE", "1") != "0"
         self._batch_rows_upload = PinnedUpload()
         self._changed_upload = PinnedUpload()
         self._changed_rows_read = torch.cuda.Event()

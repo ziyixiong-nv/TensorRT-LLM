@@ -2917,12 +2917,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         replay = self._get_csa2_buffer("replay_starts", (count,), torch.int64)
         self._csa2_query_base = query_base
         self.csa2_replay_start_positions = replay
-        if not (
-            count
-            and query_base.is_cuda
-            and prefer_pinned()
-            and getattr(self.kv_cache_manager, "_row_cache", False)
-        ):
+        if not (count and query_base.is_cuda and prefer_pinned()):
             uploads = _CoalescedUploads(self)
             starts32 = starts.astype(np.int32)
             uploads.copy("query_base", starts32)

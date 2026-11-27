@@ -236,9 +236,8 @@ def _batch_tables(manager):
 
 @contextmanager
 def _always_convert(manager):
-    """Convert every call over the full table width, as before the reuse, with rows from
-    get_copy_index and staged uploads; the reusing executor keeps its record of its own
-    previous conversion."""
+    """Convert every call over the full table width, as before the reuse; the reusing
+    executor keeps its record of its own previous conversion."""
     convert = manager.compute_batch_page_tables
 
     def full(request_ids, num_contexts, swa_out=None, **kwargs):
@@ -247,11 +246,7 @@ def _always_convert(manager):
         manager._batch_conversion_inputs = None
         manager._table_live[:] = manager.host_kv_cache_block_offsets.shape[-1]
         manager._swa_table_live[:] = manager.host_kv_cache_block_offsets.shape[-1]
-        row_cache, manager._row_cache = manager._row_cache, False
-        try:
-            written = convert(request_ids, num_contexts, swa_out=swa_out, **kwargs)
-        finally:
-            manager._row_cache = row_cache
+        written = convert(request_ids, num_contexts, swa_out=swa_out, **kwargs)
         manager._batch_conversion_inputs = previous
         np.maximum(manager._table_live, live[0], out=manager._table_live)
         np.maximum(manager._swa_table_live, live[1], out=manager._swa_table_live)
