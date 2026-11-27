@@ -67,13 +67,6 @@ _LOWM_QUERY_TILES = 2
 _LOWM_TWO_TILE_MIN_ROWS = 16
 
 
-def _index_q_first() -> int:
-    """Full/Reindex decode projects the index query before Q-B (TRTLLM_V41_IDX_Q_FIRST=1); with 2,
-    the small-M index query and Q-B normalize the Q-A latent themselves (no separate norm)."""
-    mode = os.environ.get("TRTLLM_V41_IDX_Q_FIRST", "0")
-    return int(mode) if mode in ("1", "2") else 0
-
-
 def _decoder_fp8_query() -> bool:
     """Decoder-pass graphs project Q with its RoPE and unit-scale E4M3 copy in one GEMM, which
     context FMHA tiles attend (TRTLLM_V41_DECODER_FP8_QUERY=1)."""
@@ -932,7 +925,6 @@ class DeepseekV41Attention(nn.Module):
             norm_ok
             and index_q is not None
             and late_stream is not None
-            and _index_q_first() == 2
             and self._packs_index_q(latent.shape[0], index_q[0])
         )
         norm_in_q_b = norm_ok and (
@@ -2187,7 +2179,9 @@ class DeepseekV41Attention(nn.Module):
                 else self._fp8_query_request(hidden_states, positions, attn_metadata)
             )
             index_first = (
-                [positions] if late_query and _index_q_first() and fp8_query is None else None
+                [positions]
+                if late_query and not self.mapping.enable_attention_dp and fp8_query is None
+                else None
             )
             qr, q, swa = self._project_query_and_swa(
                 hidden_states,
