@@ -906,7 +906,7 @@ def test_multi_rank_candidate_publication_and_reindex(count, chunk_size, mixed, 
 @torch.inference_mode()
 def test_wide_prefill_candidates_select_in_bf16(monkeypatch):
     """A candidate consumer's prefill over 8192 candidate columns selects scores equal to the
-    FP32 copy's from DeepGEMM's BF16 logits with TLLM_CSA2_BF16_PREFILL_TOPK=1, on engines the
+    FP32 copy's from DeepGEMM's BF16 logits where BF16 prefill Top-K applies, on engines the
     serving warm-up compiled."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
     from tensorrt_llm._torch.kernels.blackwell.top_k import (
@@ -976,12 +976,12 @@ def test_wide_prefill_candidates_select_in_bf16(monkeypatch):
         return launcher(*args, **kwargs)
 
     runs = []
-    for bf16 in ("0", "1"):
+    for bf16 in (False, True):
         logits.clear()
         columns.clear()
         with monkeypatch.context() as context:
-            context.setenv("TLLM_CSA2_BF16_PREFILL_TOPK", bf16)
-            if bf16 == "1":
+            context.setattr(csa2_indexer, "_bf16_prefill_topk", lambda bf16=bf16: bf16)
+            if bf16:
                 # The serving warm-up compiles the BF16 engines, so the forward compiles none.
                 csa2_indexer.prewarm_prefill_topk([consumer.top_k], max_cols=8192)
                 context.setattr(host, "_prefill_launcher", counted_launcher)

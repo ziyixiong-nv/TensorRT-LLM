@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Callable, Optional
 
 import numpy as np
@@ -1205,7 +1204,7 @@ class CSA2Indexer(Indexer):
 
     def _selects_bf16_prefill(self, logits: torch.Tensor) -> bool:
         """Whether the self-sampling prefill TopK reads these BF16 logits at their padded stride
-        (``TLLM_CSA2_BF16_PREFILL_TOPK=1``); only the order among tied scores differs from FP32."""
+        (``_bf16_prefill_topk``); only the order among tied scores differs from FP32."""
         if not _bf16_prefill_topk():
             return False
         top_k = self.top_k
@@ -1972,8 +1971,8 @@ class CSA2Indexer(Indexer):
 
 
 def _bf16_prefill_topk() -> bool:
-    """Whether wide prefill candidate logits reach the TopK in BF16 (TLLM_CSA2_BF16_PREFILL_TOPK)."""
-    return os.environ.get("TLLM_CSA2_BF16_PREFILL_TOPK", "0") == "1"
+    """Whether wide prefill candidate logits reach the TopK in BF16: on SM107, where it is faster."""
+    return get_sm_version() == 107
 
 
 def _reads_bf16_prefill(top_k: TopK) -> bool:
@@ -1990,7 +1989,7 @@ def prewarm_prefill_topk(top_ks, max_cols: int = 32768) -> list[int]:
 
     ``run_prefill`` compiles one engine per (row tier, Top-K width, width bucket, dtype) on first
     use, so a context pass narrower than every warm-up row would compile inside the forward while
-    its attention-DP peers wait in the MoE all-to-all. With ``TLLM_CSA2_BF16_PREFILL_TOPK`` the
+    its attention-DP peers wait in the MoE all-to-all. Where ``_bf16_prefill_topk`` holds, the
     BF16 engines compile too. Returns the Top-K widths compiled.
     """
     top_ks = list(top_ks)

@@ -66,7 +66,6 @@ no package modules at import time.
 import dataclasses
 import functools
 import math
-import os
 from typing import Any
 
 import torch
@@ -2434,12 +2433,6 @@ def _pdl() -> bool:
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     return get_env_enable_pdl()
-
-
-def _shared_decode_stride() -> bool:
-    """Whether a shared bank decode that keeps its main rows strides a few CTAs over them
-    (``TLLM_CSA2_SHARED_DECODE_STRIDE=1``) instead of launching one CTA per main block."""
-    return os.environ.get("TLLM_CSA2_SHARED_DECODE_STRIDE", "0") == "1"
 
 
 def _as_int64(tensor: torch.Tensor) -> torch.Tensor:
@@ -8746,9 +8739,9 @@ def stage_shared_rows(
     rows_per_cta = ns.SharedDecodeKernel.ROWS
     swa_blocks = -(-(1 + plan.swa_rows) // rows_per_cta)
     main_ctas = -(-int(bank.shape[0]) // rows_per_cta) - swa_blocks
-    if not compact and _shared_decode_stride():
-        # The group's later layers keep the main rows unless the scale moved: a few CTAs stride
-        # over the main blocks then, instead of one mostly empty CTA per block.
+    if not compact and torch.cuda.get_device_capability(device) == (10, 7):
+        # The group's later layers keep the main rows unless the scale moved: on SM107 a few CTAs
+        # stride over the main blocks then, instead of one mostly empty CTA per block.
         main_ctas = min(
             main_ctas, 2 * torch.cuda.get_device_properties(device).multi_processor_count
         )

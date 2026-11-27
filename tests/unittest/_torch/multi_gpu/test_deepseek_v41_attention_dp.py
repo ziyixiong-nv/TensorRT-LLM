@@ -1443,24 +1443,18 @@ def _decoder_pass_model(
 
 @torch.inference_mode()
 def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
-    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_projection
     from tensorrt_llm._torch.models import modeling_deepseekv4
     from tensorrt_llm._torch.modules import multi_stream_utils
     from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 
-    any_size, strided, bounded = [], [], []
-    shared_decode_stride = csa2_kernel._shared_decode_stride
+    any_size, bounded = [], []
     inverse_rope_mxfp8 = csa2_projection.inverse_rope_mxfp8
 
     def forks_any_size():
         any_size.append(multi_stream_utils.forks_any_size())
         return any_size[-1]
-
-    def strides():
-        strided.append(shared_decode_stride())
-        return strided[-1]
 
     def quantize_o_a_input(*args, **kwargs):
         bounded.append((args[4] if len(args) > 4 else kwargs.get("live")) is not None)
@@ -1469,7 +1463,6 @@ def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
     with (
         _decoder_pass_model(env=env) as (model, config, sparse, mapping, cases, full),
         patch.object(modeling_deepseekv4, "forks_any_size", forks_any_size),
-        patch.object(csa2_kernel, "_shared_decode_stride", strides),
         patch.object(csa2_projection, "inverse_rope_mxfp8", quantize_o_a_input),
     ):
         graph = model.model._decoder_pass_graph
@@ -1563,10 +1556,6 @@ def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
         # Dense buckets replay the five windows without padding rows.
         if dense and replayed[0] != 5 * window:
             error = f"rank {rank}: five windows replayed at {replayed[0]} of {graph.buckets}"
-        # Shared-bank decodes that keep their main rows stride over them exactly when asked to.
-        stride = (env or {}).get("TLLM_CSA2_SHARED_DECODE_STRIDE") == "1"
-        if not strided or any(strided) != stride:
-            error = f"rank {rank}: strided shared decodes {strided.count(True)} of {len(strided)}"
         # The captured O-A inputs read only the live rows exactly when asked to, and rows past the
         # live count quantize as the zero rows the eager breaks would have written.
         masked = (env or {}).get("TRTLLM_V41_DECODER_MASKED_O_A") == "1"
@@ -1608,7 +1597,6 @@ def _run_decoder_pass_graph(env: dict[str, str] | None = None) -> None:
         pytest.param({}, id="default"),
         pytest.param({"TRTLLM_V41_DECODER_SHARED_FORK": "1"}, id="shared_fork"),
         pytest.param({"TRTLLM_V41_DECODER_DENSE_WINDOWS": "20"}, id="dense_buckets"),
-        pytest.param({"TLLM_CSA2_SHARED_DECODE_STRIDE": "1"}, id="strided_decode"),
         pytest.param({"TRTLLM_V41_DECODER_MASKED_O_A": "1"}, id="masked_o_a"),
     ],
 )
@@ -1994,7 +1982,7 @@ def _run_index_share() -> None:
 
     try:
         with pytest.MonkeyPatch.context() as patches:
-            patches.setenv("TLLM_CSA2_INDEXER_SHARE_MIN_GAIN_MS", "-1")
+            patches.setattr(index_share, "_MIN_GAIN_MS", -1.0)
             patches.setattr(CSA2Indexer, "select_prepared_scores", recording)
             # Heavy rank 0 with a cut inside its first request and two-request groups; heavy
             # rank 1; equal ranks (an empty plan).

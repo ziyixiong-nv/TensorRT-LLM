@@ -23,7 +23,6 @@ ties may pick either key, as between any two groupings of the rows.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -33,13 +32,11 @@ import triton.language as tl
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from .metadata import CSA2IndexerGroup
 from .params import CSA2Layout, CSA2Mode
 
-ENV = "TLLM_CSA2_INDEXER_SHARE"
 # Last context requests per rank that the profile describes; only they can be delegated.
 _TAIL = 64
 # Profile: marker (tp rank + 1, 0 = no sharing this pass), pass count, compress ratio, max
@@ -51,49 +48,44 @@ PROFILE_LEN = _HEAD + 3 * _TAIL
 _MS_PER_GPAIR = 2.0
 _NVLINK_BYTES_PER_MS = 0.95e9  # 950 GB/s
 _HANDSHAKE_MS = 0.016
+# A smaller predicted gain does not pay for the handshake and the copies.
+_MIN_GAIN_MS = 0.15
 _MAX_GROUPS = 128
+# Delegated prefix keys a pass can receive; a plan that needs more delegates fewer rows.
+_MAX_KEYS = 1 << 19  # 512K
 _ALIGN = 256
 _PAYLOAD, _SELECTIONS, _WARMUP = 0, 1, 2
 _HEADER_WORDS = 6
 
 
-def share_requested() -> bool:
-    return os.environ.get(ENV, "0") == "1"
-
-
 def create_index_share(model_config) -> None:
-    """Allocate the sharing buffers when requested on a two-rank attention-DP server.
+    """Allocate the sharing buffers on a two-rank attention-DP CSA2 server of SM107 GPUs on MNNVL.
 
     Collective: every rank calls it after weight loading, before KV sizing counts the memory.
     """
-    if not share_requested():
-        return
     mapping = model_config.mapping
+    if not (
+        mapping.enable_attention_dp
+        and mapping.tp_size == 2
+        and mapping.pp_size == 1
+        and mapping.cp_size == 1
+        and get_sm_version() == 107
+    ):
+        return
     sparse = model_config.sparse_attention_config
     layout = (
         None
         if sparse is None
         else sparse.to_sparse_params(pretrained_config=model_config.pretrained_config).layout
     )
-    eligible = (
-        mapping.enable_attention_dp
-        and mapping.tp_size == 2
-        and mapping.pp_size == 1
-        and mapping.cp_size == 1
-        and layout is not None
-        and layout.index_head_dim == 128
-        and bool(share_owners(layout))
-        and get_sm_version() >= 100
-    )
-    if not eligible or not MnnvlMemory.supports_mnnvl():
-        logger.warning(f"{ENV}=1 needs two attention-DP ranks of a CSA2 model on MNNVL; ignored")
+    if (
+        layout is None
+        or layout.index_head_dim != 128
+        or not share_owners(layout)
+        or not MnnvlMemory.supports_mnnvl()
+    ):
         return
     IndexShareBuffers.create(mapping, layout, model_config.max_num_tokens or 8192)
-
-
-def _min_gain_ms() -> float:
-    # A smaller predicted gain does not pay for the handshake and the copies.
-    return float(os.environ.get("TLLM_CSA2_INDEXER_SHARE_MIN_GAIN_MS", "0.15"))
 
 
 def share_owners(layout: CSA2Layout) -> tuple[int, ...]:
@@ -387,7 +379,7 @@ def plan_index_share(columns) -> IndexSharePlan | None:
     copies = rows * (top_k * 4 + buffers.row_bytes) + keys * (buffers.key_row + 5)
     gain = min(moved, gap - moved) * _MS_PER_GPAIR / 1e9
     gain -= _HANDSHAKE_MS + copies / _NVLINK_BYTES_PER_MS
-    if gain < _min_gain_ms():
+    if gain < _MIN_GAIN_MS:
         return None
     spans.reverse()
     descriptors, described = _describe(_pack(spans, ratio, cap, chunk_size, budget))
@@ -633,7 +625,7 @@ class IndexShareBuffers:
         self.top_k = layout.index_topk
         self.heads = layout.index_heads
         self.rows = min(max_num_tokens // 2, 32768)
-        self.keys = int(os.environ.get("TLLM_CSA2_INDEXER_SHARE_KEYS", 1 << 19))
+        self.keys = _MAX_KEYS
         self.passes = 0
         # FP4 rows: half a byte per dimension.
         self.key_row = layout.index_head_dim // 2
