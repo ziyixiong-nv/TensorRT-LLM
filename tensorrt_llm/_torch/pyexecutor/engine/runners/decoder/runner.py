@@ -1424,13 +1424,15 @@ class DecoderRunner(ScheduledModelRunner):
         self, graph_requests: ScheduledRequests, *, enable_spec_decode: bool
     ) -> int | None:
         """The ``sampling_mode`` this rank's forward sends on the padding exchange, or None."""
-        if not (
+        spec_metadata = self._metadata.spec_metadata
+        # Before the first forward builds the spec metadata, the forward scans the batch itself.
+        if spec_metadata is None or not (
             enable_spec_decode
             and self._mapping.enable_attention_dp
             and self._config.samples_from_vocab_shards
         ):
             return None
-        return one_model_sampling_mode(graph_requests.all_requests())
+        return one_model_sampling_mode(graph_requests.all_requests(), spec_metadata)
 
     @staticmethod
     def _restore_attention_dp_semantic_outputs(
