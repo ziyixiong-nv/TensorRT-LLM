@@ -873,8 +873,8 @@ class PyExecutor:
     _packed_sync_enabled = False
     _stage_timing = False
     _admit_every = 1
-    _admit_hold_pop = False
     _admit_pass = 0
+    _gen_row_layout: Optional[_GenerationRowLayout] = None
     # Set on a rank that reports completions while requests its first-token
     # check finished, which run no batch, wait for an iteration-stats record.
     _has_close_outs_pending_iter_stats = False
@@ -1996,15 +1996,11 @@ class PyExecutor:
                 "TLLM_ADP_ADMIT_EVERY needs an attention-DP disaggregated "
                 "generation worker without pipeline parallelism; ignored")
             self._admit_every = 1
-        self._admit_hold_pop = os.environ.get("TLLM_ADP_ADMIT_HOLD_POP",
-                                              "0") == "1"
         self._admit_pass = 0
         if self._admit_every > 1:
-            logger.info(
-                f"Attention-DP admission cadence: joins every "
-                f"{self._admit_every} passes, KV admissions on the pass "
-                f"before{', new requests popped then too' if self._admit_hold_pop else ''}"
-            )
+            logger.info(f"Attention-DP admission cadence: joins every "
+                        f"{self._admit_every} passes, KV admissions on the "
+                        f"pass before")
         self._stage_acc: Dict[str, float] = {}
         self._stage_n = 0
         self._stage_busy = 0
@@ -10364,9 +10360,6 @@ class PyExecutor:
         Returns the requests and, with attention DP, the ranks the router
         planned for them (request id -> rank; empty when none are planned).
         """
-        # Every rank skips the same pops: the pass counter advances once per iteration on every rank.
-        if self._admit_hold_pop and not self._admission_phase()[1]:
-            return [], {}
         admission_capacity = self._get_request_admission_capacity()
 
         max_new_requests = admission_capacity - total_num_active_requests

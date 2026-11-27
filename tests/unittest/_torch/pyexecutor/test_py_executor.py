@@ -2779,7 +2779,6 @@ def test_schedule_prepares_snapshot_points_before_scheduling(manager_kind: str) 
         pass
 
     executor = object.__new__(PyExecutor)
-    executor._admit_every, executor._admit_hold_pop, executor._admit_pass = 1, False, 0
     request = Mock()
     executor.active_requests = [request]
     executor.inflight_req_ids = set()
@@ -3679,15 +3678,11 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         track_unique_tokens=False,
         _is_kv_manager_v2=False,
         _num_embeddings=123,
-        _admit_every=1,
-        _admit_hold_pop=False,
-        _admit_pass=0,
     )
     for name in (
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
         "_cancel_queued_context_requests",
-        "_admission_phase",
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
     live = []
@@ -4753,7 +4748,6 @@ class TestOneModelMTPDraftTokenScheduling:
         immediately instead of padding a batch this test does not exercise.
         """
         ex = object.__new__(PyExecutor)
-        ex._admit_every, ex._admit_hold_pop, ex._admit_pass = 1, False, 0
         ex.drafter = None
         ex.max_total_draft_tokens = cls.MAX_TOTAL_DRAFT_TOKENS
         spec_config = MTPDecodingConfig(

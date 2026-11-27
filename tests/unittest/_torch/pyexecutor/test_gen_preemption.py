@@ -448,7 +448,6 @@ def executor_for_preemption(p, reqs, scheduler):
         _cap_context_by_total_kv_len=lambda requests: requests,
         _maybe_record_hang_diagnostic_phase=Mock(),
         _admit_every=1,
-        _admit_hold_pop=False,
         _admit_pass=0,
     )
     executor._admission_phase = MethodType(PyExecutor._admission_phase, executor)

@@ -90,7 +90,6 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
         monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
 
     executor = object.__new__(PyExecutor)
-    executor._gen_row_layout = None
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()

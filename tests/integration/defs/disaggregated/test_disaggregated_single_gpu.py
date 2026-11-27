@@ -623,8 +623,7 @@ def test_disaggregated_inflight_kv_loads_greedy_parity(generation_overlap):
     "TLLM_STABLE_GEN_ROWS": "1"
 }, {
     "TLLM_STABLE_GEN_ROWS": "1",
-    "TLLM_ADP_ADMIT_EVERY": "4",
-    "TLLM_ADP_ADMIT_HOLD_POP": "1"
+    "TLLM_ADP_ADMIT_EVERY": "4"
 }],
                          ids=["default", "sticky_rows", "cadence"])
 def test_disaggregated_adp_join_scheduling_greedy_parity(knobs):

@@ -148,8 +148,6 @@ def _configure_recovery_controls(executor: "PyExecutor") -> None:
     executor.previous_batch = None
     executor.track_unique_tokens = True
     executor._adp_dummy_is_gen = True
-    executor._admit_every, executor._admit_hold_pop, executor._admit_pass = 1, False, 0
-    executor._gen_row_layout = None
     executor.executor_request_queue = ExecutorRequestQueue(
         dist=executor.dist,
         max_batch_size=2,
