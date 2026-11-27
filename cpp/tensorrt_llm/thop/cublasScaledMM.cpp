@@ -439,6 +439,55 @@ bool setAlgoConfigId(cublasLtMatmulAlgo_t& algo, cublasLtMatmulAlgoConfigAttribu
     return cublasLtMatmulAlgoConfigSetAttribute(&algo, attr, &value, sizeof(value)) == CUBLAS_STATUS_SUCCESS;
 }
 
+template <typename T>
+std::optional<T> getAlgoCap(cublasLtMatmulAlgo_t const& algo, cublasLtMatmulAlgoCapAttributes_t attr)
+{
+    T value{};
+    size_t written = 0;
+    return cublasLtMatmulAlgoCapGetAttribute(&algo, attr, &value, sizeof(value), &written) == CUBLAS_STATUS_SUCCESS
+        ? std::optional<T>(value)
+        : std::nullopt;
+}
+
+// Whether id is 0 (undefined) or one of the algo's uint32 ids of an array capability.
+bool algoCapListHas(cublasLtMatmulAlgo_t const& algo, cublasLtMatmulAlgoCapAttributes_t attr, int64_t id)
+{
+    if (id == 0)
+    {
+        return true;
+    }
+    size_t bytes = 0;
+    if (id < 0 || id > 0xFFFFFFFFLL
+        || cublasLtMatmulAlgoCapGetAttribute(&algo, attr, nullptr, 0, &bytes) != CUBLAS_STATUS_SUCCESS)
+    {
+        return false;
+    }
+    std::vector<uint32_t> ids(bytes / sizeof(uint32_t));
+    if (ids.empty())
+    {
+        return false;
+    }
+    return cublasLtMatmulAlgoCapGetAttribute(&algo, attr, ids.data(), ids.size() * sizeof(uint32_t), &bytes)
+        == CUBLAS_STATUS_SUCCESS
+        && std::find(ids.begin(), ids.end(), static_cast<uint32_t>(id)) != ids.end();
+}
+
+// Whether config ids (tile, stages, split-K, reduction, swizzle, custom option, cluster, inner shape) are within the
+// capabilities of the initialized algo: cublasLtMatmulAlgoCheck does not range-check every id.
+bool algoCapsAllow(cublasLtMatmulAlgo_t const& algo, int64_t const* ids, int64_t innerShape)
+{
+    auto const splitK = getAlgoCap<int32_t>(algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT);
+    auto const reductions = getAlgoCap<uint32_t>(algo, CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK);
+    auto const swizzling = getAlgoCap<uint32_t>(algo, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT);
+    auto const customMax = getAlgoCap<int32_t>(algo, CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX);
+    return splitK && reductions && swizzling && customMax && algoCapListHas(algo, CUBLASLT_ALGO_CAP_TILE_IDS, ids[0])
+        && algoCapListHas(algo, CUBLASLT_ALGO_CAP_STAGES_IDS, ids[1]) && ids[2] >= 0 && (ids[2] <= 1 || *splitK != 0)
+        && ids[2] <= 0x7FFFFFFFLL && ids[3] >= 0 && ids[3] <= 0xFFFFFFFFLL
+        && (static_cast<uint64_t>(ids[3]) & ~static_cast<uint64_t>(*reductions)) == 0 && ids[4] >= 0
+        && ids[4] <= static_cast<int64_t>(*swizzling) && ids[5] >= 0 && ids[5] <= *customMax && ids[6] >= 0
+        && ids[6] < CUBLASLT_CLUSTER_SHAPE_END && innerShape >= 0 && innerShape < CUBLASLT_MATMUL_INNER_SHAPE_END;
+}
+
 // This thread's cuBLASLt handle on the current device, kept alive for the thread's lifetime.
 cublasLtHandle_t threadCublasLtHandle()
 {
@@ -574,6 +623,10 @@ private:
             return false;
         }
         int64_t const innerShape = count > 8 ? ids[8] : static_cast<int64_t>(CUBLASLT_MATMUL_INNER_SHAPE_UNDEFINED);
+        if (!algoCapsAllow(mAlgo, ids + 1, innerShape))
+        {
+            return false;
+        }
         bool const set = setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_TILE_ID, ids[1])
             && setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_STAGES_ID, ids[2])
             && setAlgoConfigId<int32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, ids[3])
