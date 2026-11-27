@@ -1169,7 +1169,11 @@ def test_packed_staging_launch_writes_what_the_argument_launch_writes(mode, padd
             rows=step_rows,
             joined=joined,
             mp_glue=mp_glue,
-            packed=(writer, headed[:header].view(torch.int64).numpy(), headed) if packed else None,
+            packed=(
+                (writer, headed[:header].view(torch.int64).numpy(), headed, None)
+                if packed
+                else None
+            ),
         )
         torch.cuda.synchronize()
         if plan is not None:

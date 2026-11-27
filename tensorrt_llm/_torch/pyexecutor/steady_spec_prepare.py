@@ -49,6 +49,7 @@ from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
+from ..modules.multi_stream_utils import private_stream
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec, StepOutputRows
 from .llm_request import get_draft_token_length
 
@@ -63,6 +64,10 @@ __all__ = ["SteadyMtpPrepare", "SteadyMtpRecord", "stage_steady_inputs", "steady
 
 # Depth of the host slab ring.
 _RING = 3
+
+# TRTLLM_STEADY_SLAB_UPLOAD=1 (default off): a written slab is copied to a device slab of its ring slot on a side
+# stream, and the packed launch reads the copy instead of host memory (every program reads the whole header).
+_SLAB_UPLOAD_ENV = "TRTLLM_STEADY_SLAB_UPLOAD"
 
 # Staging launches between the launch-count log lines: at the first, the 1000th and every 100000th.
 _STAGING_LOG_EVERY = 1000
@@ -1168,7 +1173,7 @@ def stage_steady_inputs(
     rows: "StepOutputRows | None" = None,
     joined: int | None = None,
     mp_glue: "tuple[int, int, int, int, int] | None" = None,
-    packed: "tuple[_DecodeStageHeader, np.ndarray, torch.Tensor] | None" = None,
+    packed: "tuple[_DecodeStageHeader, np.ndarray, torch.Tensor, tuple | None] | None" = None,
 ) -> bool:
     """One launch of the steady staging kernel; True when it was the packed launch.
 
@@ -1217,7 +1222,8 @@ def stage_steady_inputs(
             seed cells per joining request, padding history row, padding rows) of the slab, for one program per
             request and one for the padding rows doing the Engram refresh beside the staging program.
         packed: With ``loads_first``: (header writer, the int64 words in front of ``slab``, the pinned
-            tensor of those words and the slab): the launch reads every argument from the words.
+            tensor of those words and the slab, and its device upload (device tensor, side stream, int32
+            words) or None): the launch reads every argument from the words, in the upload when given.
     """
     d = t - 1
     num_rows = b if num_rows is None else num_rows
@@ -1389,8 +1395,18 @@ def stage_steady_inputs(
         num_warps=8 if block >= 32 else 4,
     )
     if packed is not None:
-        writer, words, header_and_slab = packed
+        writer, words, header_and_slab, upload = packed
         if writer.write(words, args, (gather_ids, slab)):
+            if upload is not None:
+                # Ordered after the host's writes only: the ring's slab events keep the device slab's
+                # previous reader ahead of the copy.
+                destination, stream, count = upload
+                with torch.cuda.stream(stream):
+                    destination[:count].copy_(header_and_slab[:count], non_blocking=True)
+                    uploaded = torch.cuda.Event()
+                    uploaded.record(stream)
+                torch.cuda.current_stream().wait_event(uploaded)
+                header_and_slab = destination
             _steady_decode_stage_packed_kernel[grid](header_and_slab, **constants)
             return True
     _steady_decode_stage_kernel[grid](slab, *args, **constants)
@@ -1552,6 +1568,16 @@ class SteadyMtpPrepare:
         self.host_headers = [
             slab[:header].view(torch.int64).numpy() for slab in self.host_headed_slabs
         ]
+        # TRTLLM_STEADY_SLAB_UPLOAD (read once per instance): one device slab per ring slot.
+        self.upload_slabs = None
+        if self.packed_args and os.environ.get(_SLAB_UPLOAD_ENV, "0") == "1":
+            self.upload_slabs = [
+                torch.zeros(header + self.slab_capacity, dtype=torch.int32, device="cuda")
+                for _ in range(_RING)
+            ]
+            logger.info(
+                f"[steady glue] {_SLAB_UPLOAD_ENV}=1: the staging launch reads a device copy of its slab"
+            )
         self.stage_header = _DecodeStageHeader()
         # Packed and argument launches of the staging kernel.
         self.staging_launches = [0, 0]
@@ -1656,7 +1682,9 @@ class SteadyMtpPrepare:
         launches = [None]
         if self.packed_args:
             # Slot 0's words, read before the next warm-up launch rewrites them.
-            launches.append((self.stage_header, self.host_headers[0], self.host_headed_slabs[0]))
+            launches.append(
+                (self.stage_header, self.host_headers[0], self.host_headed_slabs[0], None)
+            )
         for packed in launches:
             for from_host, by_row, joined in (
                 (False, None, None),
@@ -2188,6 +2216,14 @@ class SteadyMtpPrepare:
             rng_kwargs = dict(
                 rng_slab=self.host_rng_slabs[k], rng_buffers=rng_buffers, rng_span=self.rng_span
             )
+        upload = None
+        if self.upload_slabs is not None:
+            device_slab = self.upload_slabs[k]
+            upload = (
+                device_slab,
+                private_stream(device_slab.device.index, "steady_slab_upload"),
+                2 * _DECODE_HEADER + used,
+            )
 
         stores_ready = getattr(new_tensors_device, "stores_ready", None)
         rows = None
@@ -2226,7 +2262,7 @@ class SteadyMtpPrepare:
             joined=joined,
             mp_glue=mp_args,
             packed=(
-                (self.stage_header, self.host_headers[k], self.host_headed_slabs[k])
+                (self.stage_header, self.host_headers[k], self.host_headed_slabs[k], upload)
                 if self.packed_args
                 else None
             ),
