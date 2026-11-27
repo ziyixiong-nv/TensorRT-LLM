@@ -307,6 +307,11 @@ def record_step_done() -> None:
     _STEP_DONE_RECORDED.add(torch.cuda.current_device())
 
 
+def forget_step_done() -> None:
+    """Drop this device's recorded step-done mark, so a newly built model never waits on an earlier one's."""
+    _STEP_DONE_RECORDED.discard(torch.cuda.current_device())
+
+
 def side_stream_after_step() -> Optional[torch.cuda.ExternalStream]:
     """A private side stream already waiting for the last recorded step-done event; None while capturing or
     before any step recorded the event."""

@@ -21,7 +21,7 @@ from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.host_staging import PinnedUpload, copy_host_to_device
-from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
+from tensorrt_llm._torch.modules.multi_stream_utils import forget_step_done, private_stream
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     GPU_LEVEL,
@@ -362,6 +362,8 @@ class CSA2CacheManager(KVCacheManagerV2):
         **kwargs,
     ):
         _validate_context_swa_layer_limit(context_swa_layer_limit, num_layers)
+        # A step-done mark left by an earlier model in this process must not order this model's page tables.
+        forget_step_done()
         # Set only after the model has actually removed its decoder weights.
         # Keep logical model-layer IDs; only the physical SWA groups are pruned.
         self.context_swa_layer_limit = context_swa_layer_limit

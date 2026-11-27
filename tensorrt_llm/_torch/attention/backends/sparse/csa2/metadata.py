@@ -1723,7 +1723,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # side stream that waits only for that forward, beside the staging, each joined back where it ran. A
         # prepare with context rows (decoder replay runs one mid-forward) stays on the current stream.
         csa2_manager = isinstance(manager, CSA2CacheManager)
-        if csa2_manager and self.num_contexts == 0:
+        if csa2_manager and self.num_contexts == 0 and self.overlaps_step_glue:
             manager._step_glue_stream = side_stream_after_step()
         try:
             with scope as publication:
@@ -1777,7 +1777,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # After a forward that recorded the step-done event (overlaps_step_glue), this step's page-table
         # conversion (copy_batch_block_offsets) and the steady refresh's copy run in that order on one side stream
         # that waits only for that forward, beside the staging; each joins the executor stream back where it ran.
-        manager._step_glue_stream = side_stream_after_step()
+        manager._step_glue_stream = side_stream_after_step() if self.overlaps_step_glue else None
         try:
             with manager._swa_publication_scope() as publication:
                 super().prepare_steady_decode_step(kv_lens, prompt_lens)
