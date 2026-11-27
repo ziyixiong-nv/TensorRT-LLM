@@ -2420,14 +2420,13 @@ class KVCacheManagerV2(BaseResourceManager):
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
     # A cache prepare_context_cache just created, while it resumes the cache the first time.
     _fresh_cache: Optional[_KVCache] = None
-    # Opt-in host shortcuts, set in __init__ (TLLM_KV_LEAN_STEP, TLLM_KV_CACHED_INDEX_VIEWS,
-    # TLLM_KV_NATIVE_STEP).
+    # Decode-step host shortcuts, set in __init__; the defaults keep instances built without
+    # __init__ on the full path.
     _lean_step = False
     _lean_draft_slots = False
     _lean_commit_check = False
     _native_step = False
     _lean_max_window: Optional[int] = None
-    _cached_index_views = False
     _index_view_cache: Optional[Tuple[torch.Tensor, Dict[int, Tuple[memoryview, ...]]]] = None
     # True on a subclass whose _can_commit_generation_blocks only narrows the base's through super().
     _narrows_generation_commit = False
@@ -3627,11 +3626,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # Per request, the slots kept above the rewound capacity; the next update gives them back.
         self._kept_growth_slack: dict[int, int] = {}
         cls = type(self)
-        # Opt-in lean decode step: with beam width 1, no helix and no fresh-page fill, the per-request
+        # Lean decode step: with beam width 1, no helix and no fresh-page fill, the per-request
         # generation checks are no-ops, so allocation and update skip them.
         self._lean_step = (
-            os.environ.get("TLLM_KV_LEAN_STEP", "0") == "1"
-            and kv_cache_type != CacheTypeCpp.CROSS
+            kv_cache_type != CacheTypeCpp.CROSS
             and self.max_beam_width == 1
             and not self._has_cp_helix
             and self._fresh_page_fill is None
@@ -3657,18 +3655,15 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             and cls.try_commit_generation_blocks is KVCacheManagerV2.try_commit_generation_blocks
         )
-        # Opt-in on top of the lean step: a run of generation requests is grown, and a step's caches
+        # On top of the lean step: a run of generation requests is grown, and a step's caches
         # updated, in one native call each (try_allocate_generation_run, _update_generation_native).
         self._native_step = (
             self._lean_step
-            and os.environ.get("TLLM_KV_NATIVE_STEP", "0") == "1"
             and hasattr(self.impl, "grow_generation")
             and cls.try_allocate_generation is KVCacheManagerV2.try_allocate_generation
             and cls._grow_generation_lean is KVCacheManagerV2._grow_generation_lean
             and cls._update_generation_lean is KVCacheManagerV2._update_generation_lean
         )
-        # Opt-in: keep each index slot's page-index row views instead of rebuilding them on every bind.
-        self._cached_index_views = os.environ.get("TLLM_KV_CACHED_INDEX_VIEWS", "0") == "1"
         # Defensive cap for get_num_available_tokens: when host cache is
         # enabled, clamp_max_seq_len_for_mem may return a value that spans
         # both GPU and host tiers.  Storing the explicit max_tokens (if set)
@@ -7160,16 +7155,8 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         index = self.index_mapper.get_index(request_id)
         for beam_idx in range(int(kv_cache.beam_width)):
-            views = None
-            for pool_idx in range(self.num_pools):
-                row = index * self.max_beam_width + beam_idx
-                if self._cached_index_views is True:
-                    if views is None:
-                        views = self._page_index_views(row)
-                    view = views[pool_idx]
-                else:
-                    buffer: torch.Tensor = self.host_kv_cache_block_offsets[pool_idx, row, 0]
-                    view = memoryview(buffer.numpy())
+            views = self._page_index_views(index * self.max_beam_width + beam_idx)
+            for pool_idx, view in enumerate(views):
                 kv_cache.set_base_page_index_buf(BeamIndex(beam_idx), pool_idx, view)
 
     def _page_index_views(self, row: int) -> Tuple[memoryview, ...]:

@@ -1080,17 +1080,14 @@ def _hog_free_pages(manager):
 @pytest.mark.parametrize("attention_dp", [False, True], ids=["tep", "adp"])
 @torch.inference_mode()
 def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
-    """With TLLM_KV_LEAN_STEP=1 and TLLM_KV_CACHED_INDEX_VIEWS=1, and then also TLLM_KV_NATIVE_STEP=1
+    """With the lean decode step and cached page-index views, and then also native runs and updates
     under the lean scheduler loop, the scheduler admits the same requests, and caches, page-index
     rows, free pages and forward inputs match the full path over overlap decode steps with rejected
     drafts, joins, finishes, suspensions, unqueued steps and growths that fail mid-run."""
     rng = random.Random(0)
-    knobs = ("TLLM_KV_LEAN_STEP", "TLLM_KV_CACHED_INDEX_VIEWS", "TLLM_KV_NATIVE_STEP")
     arms = []
-    for on in (0, 2, 3):
-        for index, name in enumerate(knobs):
-            monkeypatch.setenv(name, "1" if index < on else "0")
-        monkeypatch.setenv("TLLM_LEAN_REQUEST_LOOPS", "1" if on == 3 else "0")
+    for name in ("full", "lean", "native"):
+        monkeypatch.setenv("TLLM_LEAN_REQUEST_LOOPS", "1" if name == "native" else "0")
         # Resumes are not refused while the hogs fill the pool, and the ladder only suspends.
         manager = _manager(attention_dp, True, False, max_util_for_resume=1.0)
         scheduler = KVCacheV2Scheduler(
@@ -1112,8 +1109,18 @@ def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
             )
         )
     full, lean, native = arms
-    assert lean.manager._lean_step and not full.manager._lean_step and not lean.manager._native_step
-    assert native.manager._native_step and native.scheduler._lean_generation
+    assert all(arm.manager._lean_step and arm.manager._native_step for arm in arms)
+    assert native.scheduler._lean_generation
+    # The full arm takes the per-request paths and builds page-index views on every bind; the lean
+    # arm updates one request at a time.
+    full.manager._lean_step = full.manager._native_step = lean.manager._native_step = False
+    page_index_views = full.manager._page_index_views
+
+    def uncached_views(row):
+        full.manager._index_view_cache = None
+        return page_index_views(row)
+
+    full.manager._page_index_views = uncached_views
     runs = []
     grow_run = native.manager.try_allocate_generation_run
 
@@ -1123,6 +1130,14 @@ def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
         return grown, failed
 
     native.manager.try_allocate_generation_run = record_run
+    updates = []
+    update_native = native.manager._update_generation_native
+
+    def record_update(requests, finished):
+        updates.append(len(requests))
+        update_native(requests, finished)
+
+    native.manager._update_generation_native = record_update
     # Accepted drafts of the last forwarded batch; they land after the next step is prepared.
     pending = {}
     next_id = 1
@@ -1207,6 +1222,8 @@ def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
         assert any(grown >= 2 for _, grown, _ in runs)
         assert any(failed and grown > 0 for _, grown, failed in runs)
         assert any(not failed and grown < size for size, grown, failed in runs)
+        # Native updates resized several caches at once.
+        assert any(rows >= 2 for rows in updates)
     finally:
         for arm in arms:
             for cache in arm.hogs:
