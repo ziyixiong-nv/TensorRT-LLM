@@ -28,7 +28,6 @@ BUDGET = 1024
 BACKLOG = [[(0, 300), (1, 760), (2, 40_000)], [(10, 150), (11, 500), (12, 40_000)]]
 # A captured hidden row holds its request id * CODE + its prompt position.
 CODE = 1_000_000
-SPEC_KNOB = "TLLM_CTX_DECODER_BATCH_SPEC"
 
 
 class _Dist:
@@ -61,7 +60,13 @@ def _ranks(spec_config):
     """Two context ranks on real V2 schedulers, each with the batcher its executor installs."""
     dist = _Dist()
     model = SimpleNamespace(decoder_replay_window=WINDOW, decoder_replay_split=20)
-    engine = Mock(spec=ModelEngine, spec_config=spec_config, model=SimpleNamespace(model=model))
+    # A DSpark draft over PRIVATE pages, which the final window rebuilds.
+    draft = SimpleNamespace(supports_final_window_context_replay=lambda _: True)
+    engine = Mock(
+        spec=ModelEngine,
+        spec_config=spec_config,
+        model=SimpleNamespace(model=model, draft_model=draft),
+    )
     engine.replays_final_windows_only.return_value = True
     ranks = []
     for _ in range(2):
@@ -221,17 +226,14 @@ def _serve(dist, ranks, dspark):
 
 
 @pytest.mark.parametrize("dspark", [False, True], ids=["target", "dspark"])
-def test_hold_pass_defers_final_windows_by_one_pass(dspark, monkeypatch):
+def test_hold_pass_defers_final_windows_by_one_pass(dspark):
     """Under a backlog both ranks hold every final window and fill their budgets, the next pass runs
     them, and each prompt's decoder rows and DSpark seed match a run without holds."""
-    monkeypatch.delenv(SPEC_KNOB, raising=False)
     spec_config = object() if dspark else None
     dist, plain = _ranks(spec_config)
-    assert [batcher is None for _, batcher in plain] == [dspark, dspark]
+    assert all(batcher is not None for _, batcher in plain)
     unheld = _serve(dist, [(scheduler, None) for scheduler, _ in plain], dspark)
-    monkeypatch.setenv(SPEC_KNOB, "1")
     dist, ranks = _ranks(spec_config)
-    assert all(batcher is not None for _, batcher in ranks)
     (first, second), captured, windows = _serve(dist, ranks, dspark)
 
     assert [sum(rows for *_, rows in chunks) for chunks in first] == [0, 0]
