@@ -48,9 +48,7 @@ void checkDeviceScalars(at::Tensor const& tensor, int64_t count, at::Device devi
 //! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the output,
 //! quantized from FP32: E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4,
 //! M rounded up to 4] (unit token stride, or unit block stride for token-major storage), rotated back at positions
-//! (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position). A uint8 output_scale instead makes
-//! output the grouped MXFP8 o_a projection's input, what inverse_rope_mxfp8 makes of the BF16 output: UE8M0 scales
-//! per 32 channels, contiguous [groups * M rounded up to 128 * heads_per_group * 16] in the CUTLASS 128x4 layout.
+//! (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
@@ -61,8 +59,6 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
             && q.size(1) == csa2::kNumHeads && q.size(2) == csa2::kHeadDim && q.stride(2) == 1,
         "csa2_sparse_context: q must be CUDA BF16 or float8_e4m3fn [num_tokens, 64, 512] with unit channel stride");
     bool const fp8Out = outputScale.has_value();
-    bool const mxOut = fp8Out && outputScale->scalar_type() == at::kByte;
-    int64_t const mxScaleRows = (q.size(0) + 127) / 128 * 128;
     if (fp8Out)
     {
         TORCH_CHECK(output.is_cuda() && output.device() == q.device() && output.scalar_type() == at::kFloat8_e4m3fn
@@ -70,23 +66,13 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
                 && output.size(0) * output.size(2) == csa2::kNumHeads * csa2::kHeadDim && output.stride(2) == 1,
             "csa2_sparse_context: an FP8 output must be CUDA float8_e4m3fn [groups, num_tokens, heads_per_group * "
             "512] with unit channel stride");
-        if (mxOut)
-        {
-            TORCH_CHECK(outputScale->is_cuda() && outputScale->device() == q.device() && outputScale->is_contiguous()
-                    && outputScale->numel() == output.size(0) * mxScaleRows * (output.size(2) / 32),
-                "csa2_sparse_context: an MXFP8 output_scale must be contiguous CUDA uint8 [groups * num_tokens "
-                "rounded up to 128 * heads_per_group * 16]");
-        }
-        else
-        {
-            TORCH_CHECK(outputScale->is_cuda() && outputScale->device() == q.device()
-                    && outputScale->scalar_type() == at::kFloat && outputScale->dim() == 3
-                    && outputScale->size(0) == output.size(0) && outputScale->size(1) == output.size(2) / 128
-                    && outputScale->size(2) == (q.size(0) + 3) / 4 * 4
-                    && (outputScale->stride(2) == 1 || outputScale->stride(1) == 1),
-                "csa2_sparse_context: output_scale must be CUDA float32 [groups, heads_per_group * 4, num_tokens "
-                "rounded up to 4] with unit token or block stride, or uint8 for an MXFP8 output");
-        }
+        TORCH_CHECK(outputScale->is_cuda() && outputScale->device() == q.device()
+                && outputScale->scalar_type() == at::kFloat && outputScale->dim() == 3
+                && outputScale->size(0) == output.size(0) && outputScale->size(1) == output.size(2) / 128
+                && outputScale->size(2) == (q.size(0) + 3) / 4 * 4
+                && (outputScale->stride(2) == 1 || outputScale->stride(1) == 1),
+            "csa2_sparse_context: output_scale must be CUDA float32 [groups, heads_per_group * 4, num_tokens rounded "
+            "up to 4] with unit token or block stride");
         TORCH_CHECK(positions.has_value() && positions->is_cuda() && positions->device() == q.device()
                 && (positions->scalar_type() == at::kInt || positions->scalar_type() == at::kLong)
                 && positions->dim() == 1 && positions->size(0) >= q.size(0) && positions->is_contiguous(),
@@ -165,19 +151,11 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
         params.fp8GroupStride = output.stride(0);
         params.fp8TokenStride = output.stride(1);
         params.headsPerGroup = static_cast<int>(output.size(2) / csa2::kHeadDim);
-        if (mxOut)
-        {
-            params.mxScale = outputScale->data_ptr<uint8_t>();
-            params.fp8ScaleRows = static_cast<int>(mxScaleRows);
-        }
-        else
-        {
-            params.fp8Scale = outputScale->data_ptr<float>();
-            params.fp8ScaleGroupStride = outputScale->stride(0);
-            params.fp8ScaleBlockStride = outputScale->stride(1);
-            params.fp8ScaleTokenStride = outputScale->stride(2);
-            params.fp8ScaleRows = static_cast<int>(outputScale->size(2));
-        }
+        params.fp8Scale = outputScale->data_ptr<float>();
+        params.fp8ScaleGroupStride = outputScale->stride(0);
+        params.fp8ScaleBlockStride = outputScale->stride(1);
+        params.fp8ScaleTokenStride = outputScale->stride(2);
+        params.fp8ScaleRows = static_cast<int>(outputScale->size(2));
         params.positions = positions->data_ptr();
         params.positions64 = positions->scalar_type() == at::kLong;
         params.ropeCosSin = ropeCosSin->data_ptr<float>();

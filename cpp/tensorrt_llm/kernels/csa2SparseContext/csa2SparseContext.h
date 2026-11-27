@@ -81,15 +81,10 @@ struct Csa2SparseContextParams
     //! FP32 [groups, headsPerGroup * 4, fp8ScaleRows] with unit token stride, or unit block stride (token-major
     //! storage, written a token at a time).
     float* fp8Scale{nullptr};
-    int64_t fp8ScaleGroupStride{0}; //!< In elements.
-    int64_t fp8ScaleBlockStride{0}; //!< In elements.
-    int64_t fp8ScaleTokenStride{1}; //!< In elements.
-    int fp8ScaleRows{0}; //!< numTokens rounded up to 4 (128 for mxScale); the rows past numTokens are zeroed.
-    //! Instead of fp8Scale, when set: the input of the grouped MXFP8 o_a projection, i.e. what
-    //! projection.inverse_rope_mxfp8 makes of out (rotated from out's BF16 values, rounded to BF16 again): E4M3 in
-    //! fp8Out's layout and a UE8M0 scale per 32 channels, uint8 [groups][fp8ScaleRows][headsPerGroup * 16] in the
-    //! CUTLASS 128x4 layout per group, 4-B aligned.
-    uint8_t* mxScale{nullptr};
+    int64_t fp8ScaleGroupStride{0};   //!< In elements.
+    int64_t fp8ScaleBlockStride{0};   //!< In elements.
+    int64_t fp8ScaleTokenStride{1};   //!< In elements.
+    int fp8ScaleRows{0};              //!< numTokens rounded up to 4; the rows past numTokens are zeroed.
     int headsPerGroup{0};
     void const* positions{nullptr};   //!< int32 or int64 [numTokens] RoPE positions.
     bool positions64{false};

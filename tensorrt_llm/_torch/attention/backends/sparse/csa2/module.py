@@ -73,12 +73,6 @@ def _decoder_fp8_query() -> bool:
     return os.environ.get("TRTLLM_V41_DECODER_FP8_QUERY", "0") == "1"
 
 
-def _context_mxfp8_o_a() -> bool:
-    """The fused context kernel writes the grouped MXFP8 O-A's input (UE8M0 scales per 32
-    channels) instead of the block-128 one (TRTLLM_V41_CONTEXT_MXFP8_O_A=1)."""
-    return os.environ.get("TRTLLM_V41_CONTEXT_MXFP8_O_A", "0") == "1"
-
-
 def _lowm_tiles(n: int, rows: int) -> int:
     if rows >= _LOWM_TWO_TILE_MIN_ROWS and n % (8 * _LOWM_QUERY_TILES) == 0:
         return _LOWM_QUERY_TILES
@@ -94,42 +88,35 @@ _O_A_INPUT_WORKSPACES: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] 
 
 
 def _o_a_input_buffers(
-    device: torch.device, groups: int, rows: int, width: int, mxfp8: bool = False
+    device: torch.device, groups: int, rows: int, width: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """E4M3 ``[groups, rows, width]`` and FP32 ``[groups, width / 128, pad4(rows)]`` O-A input
-    buffers, or with ``mxfp8`` UE8M0 scales ``[groups * pad128(rows) * width / 32]`` in the CUTLASS
-    128x4 layout per group; per call while the stream captures (the graph pool owns them). On
-    SM107, from the rows that take the 256x256-tile block-128 O-A, the FP32 scales are stored
-    token-major (unit block stride): the context kernel, whose four-slot ring leaves 8 KB of L1,
-    writes a token's scales as whole 128-B runs, and that O-A reads each row's scales in 16-B loads."""
+    buffers; per call while the stream captures (the graph pool owns them). On SM107, from the
+    rows that take the 256x256-tile block-128 O-A, the FP32 scales are stored token-major (unit
+    block stride): the context kernel, whose four-slot ring leaves 8 KB of L1, writes a token's
+    scales as whole 128-B runs, and that O-A reads each row's scales in 16-B loads."""
     from .projection import _N256_MIN_ROWS
 
-    token_major = not mxfp8 and get_sm_version() == 107 and rows >= _N256_MIN_ROWS
+    token_major = get_sm_version() == 107 and rows >= _N256_MIN_ROWS
     data_shape = (groups, rows, width)
-    if mxfp8:
-        scale_storage, scale_dtype = (groups * pad_up(rows, 128) * (width // 32),), torch.uint8
-    else:
-        rows4 = (rows + 3) // 4 * 4
-        scale_storage = (
-            (groups, rows4, width // 128) if token_major else (groups, width // 128, rows4)
-        )
-        scale_dtype = torch.float32
+    rows4 = (rows + 3) // 4 * 4
+    scale_shape = (groups, rows4, width // 128) if token_major else (groups, width // 128, rows4)
     if torch.cuda.is_current_stream_capturing():
-        scale = torch.empty(scale_storage, dtype=scale_dtype, device=device)
+        scale = torch.empty(scale_shape, dtype=torch.float32, device=device)
         return (
             torch.empty(data_shape, dtype=torch.float8_e4m3fn, device=device),
             scale.transpose(1, 2) if token_major else scale,
         )
     data_size = groups * rows * width
-    scale_bytes = math.prod(scale_storage) * scale_dtype.itemsize
+    scale_size = math.prod(scale_shape)
     key = (device.index, torch.cuda.current_stream(device).cuda_stream)
     data, scale = _O_A_INPUT_WORKSPACES.get(key, (None, None))
-    if data is None or data.numel() < data_size or scale.numel() < scale_bytes:
+    if data is None or data.numel() < data_size or scale.numel() < scale_size:
         _O_A_INPUT_WORKSPACES.pop(key, None)
         data = torch.empty(data_size, dtype=torch.float8_e4m3fn, device=device)
-        scale = torch.empty(scale_bytes, dtype=torch.uint8, device=device)
+        scale = torch.empty(scale_size, dtype=torch.float32, device=device)
         _O_A_INPUT_WORKSPACES[key] = (data, scale)
-    scale = scale[:scale_bytes].view(scale_dtype).view(scale_storage)
+    scale = scale[:scale_size].view(scale_shape)
     return data[:data_size].view(data_shape), scale.transpose(1, 2) if token_major else scale
 
 
@@ -1650,14 +1637,13 @@ class DeepseekV41Attention(nn.Module):
         prequantized=None,
         token_major=False,
         live=None,
-        out=None,
         ready=None,
     ):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
         ``prequantized`` is the MXFP8 O-A input already made of ``output`` (which is then not read;
         ``token_major``: its values as ``[M, groups, D]``); ``live`` and ``ready`` as
-        ``grouped_output_mxfp8``. O-B writes into ``out`` on the CuTe DSL route.
+        ``grouped_output_mxfp8``.
         """
         rows = output.shape[0]
         positions = positions.reshape(-1)
@@ -1691,7 +1677,6 @@ class DeepseekV41Attention(nn.Module):
             *o_lora,
             cute_min_rows=_DENSE_O_B_MIN_ROWS,
             allowed_backends=projection_backends(rows, linear.mxfp8_allowed_backends),
-            out=out,
         )
 
     def _project_prequantized_output(self, data, scale, out=None):
@@ -2277,9 +2262,8 @@ class DeepseekV41Attention(nn.Module):
 
             if _is_cute_dsl_fp8_bmm_available():
                 width = self.num_heads_tp // self.n_local_groups * self.qk_head_dim
-                mxfp8 = _context_mxfp8_o_a() and self._mxfp8_o_a_fits(q, positions)
                 output_fp8 = (
-                    *_o_a_input_buffers(q.device, self.n_local_groups, q.shape[0], width, mxfp8),
+                    *_o_a_input_buffers(q.device, self.n_local_groups, q.shape[0], width),
                     positions.reshape(-1),
                     self.inverse_rotary_emb.rotary_cos_sin,
                 )
@@ -2442,14 +2426,6 @@ class DeepseekV41Attention(nn.Module):
 
                 drop_ready_rows(state.mega_ready)
                 raise
-        elif state.output_fp8_written and output_fp8[1].dtype == torch.uint8:
-            projected = self._project_output_mxfp8(
-                output, positions, prequantized=output_fp8[:2], out=out
-            )
-            if projected is None:
-                raise RuntimeError(
-                    "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"
-                )
         elif state.output_fp8_written:
             projected = self._project_output(
                 output, positions, prequantized=output_fp8[:2], out=out

@@ -314,68 +314,6 @@ def test_csa2_sparse_context_fp8_output_e4m3_q_matches_bf16_q(tokens):
     assert torch.equal(scale8.view(torch.int32), scale.view(torch.int32))
 
 
-def _mxfp8_dequant(data, scale, tokens):
-    """The grouped MXFP8 o_a projection input [groups, tokens, channels] times its UE8M0 scales, which are in the
-    CUTLASS 128x4 layout per group."""
-    groups, rows, width = data.shape
-    blocks = width // 32
-    exponents = (
-        scale.view(groups, -1, blocks // 4, 32, 4, 4)
-        .permute(0, 1, 4, 3, 2, 5)
-        .reshape(groups, -1, blocks)
-    )
-    factors = torch.exp2(exponents[:, :tokens].float() - 127).repeat_interleave(32, dim=2)
-    return data[:, :tokens].float() * factors, exponents[:, tokens:]
-
-
-@pytest.mark.parametrize("multi_block", [False, True])
-@pytest.mark.parametrize("tokens", [1, 2501])
-@torch.inference_mode()
-def test_csa2_sparse_context_mxfp8_output_matches_inverse_rope_mxfp8(tokens, multi_block):
-    """With UE8M0 output scales the kernel writes the grouped MXFP8 o_a projection's input: bit for bit what
-    inverse_rope_mxfp8 makes of its BF16 output when both launches run one softmax (single-block queries), and
-    otherwise (SM107's four-slot ring rescales O lazily) as close to an FP64 reference as that path, with zero scales
-    for the padding rows."""
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
-
-    case = _case(tokens, 41 + tokens)
-    if not multi_block:
-        case["idx"] = case["idx"][:, :WINDOW].contiguous()
-        case["lens"] = case["lens"].clamp_max(WINDOW)
-    positions = torch.randint(0, 4096, (tokens,), device="cuda", dtype=torch.int32)
-    cos_sin = torch.randn(4096, 64, device="cuda")
-    data, scale = inverse_rope_mxfp8(_run(case).view(tokens, -1), positions, cos_sin, 8)
-    fused_data = torch.empty_like(data)
-    fused_scale = torch.full_like(scale, 0xFF)
-    torch.ops.trtllm.csa2_sparse_context(
-        case["bank"],
-        case["q"],
-        case["q_scale"],
-        case["idx"],
-        case["lens"],
-        case["bmm1"],
-        case["bmm2"],
-        case["sinks"],
-        fused_data,
-        fused_scale,
-        positions,
-        cos_sin,
-    )
-    _wait("MXFP8 output")
-    if not multi_block or torch.cuda.get_device_capability() != (10, 7):
-        # One softmax in both launches: three ring slots (four only for multi-block queries on SM107).
-        assert torch.equal(fused_data.view(torch.uint8), data.view(torch.uint8))
-        assert torch.equal(fused_scale, scale)
-        return
-    exact = _exact_o_a(case, positions, cos_sin)
-    fused, fused_padding = _mxfp8_dequant(fused_data, fused_scale, tokens)
-    path, _ = _mxfp8_dequant(data, scale, tokens)
-    assert not fused_padding.any()
-    fused_error = (fused - exact).abs().mean()
-    path_error = (path - exact).abs().mean()
-    assert fused_error <= 1.1 * path_error, (float(fused_error), float(path_error))
-
-
 def _hang_case(name, tokens):
     """Inputs where no head's maximum changes for two blocks."""
     full = torch.full((tokens,), WIDTH, device="cuda", dtype=torch.int32)

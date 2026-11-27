@@ -107,19 +107,10 @@ void checkParams(Csa2SparseContextParams const& p)
         TLLM_CHECK_WITH_INFO(isAligned(p.fp8Out, 32) && p.fp8GroupStride % 32 == 0 && p.fp8TokenStride % 32 == 0
                 && p.headsPerGroup > 0 && kNumHeads % p.headsPerGroup == 0,
             "CSA2 sparse context FP8 output must be 32-B aligned with 32-B multiple strides and whole head groups");
-        if (p.mxScale != nullptr)
-        {
-            TLLM_CHECK_WITH_INFO(
-                p.fp8Scale == nullptr && isAligned(p.mxScale, 4) && p.fp8ScaleRows == (p.numTokens + 127) / 128 * 128,
-                "CSA2 sparse context MXFP8 output needs 4-B aligned scales for the token count rounded up to 128");
-        }
-        else
-        {
-            TLLM_CHECK_WITH_INFO(p.fp8ScaleTokenStride == 1 || p.fp8ScaleBlockStride == 1,
-                "CSA2 sparse context FP8 output scales need a unit token or block stride");
-            TLLM_CHECK_WITH_INFO(p.fp8Scale != nullptr && p.fp8ScaleRows == (p.numTokens + 3) / 4 * 4,
-                "CSA2 sparse context FP8 output needs scales for the token count rounded up to 4");
-        }
+        TLLM_CHECK_WITH_INFO(p.fp8ScaleTokenStride == 1 || p.fp8ScaleBlockStride == 1,
+            "CSA2 sparse context FP8 output scales need a unit token or block stride");
+        TLLM_CHECK_WITH_INFO(p.fp8Scale != nullptr && p.fp8ScaleRows == (p.numTokens + 3) / 4 * 4,
+            "CSA2 sparse context FP8 output needs scales for the token count rounded up to 4");
         TLLM_CHECK_WITH_INFO(p.positions != nullptr && p.ropeCosSin != nullptr && isAligned(p.ropeCosSin, 16),
             "CSA2 sparse context FP8 output needs positions and RoPE cos/sin");
     }
@@ -134,7 +125,7 @@ void checkParams(Csa2SparseContextParams const& p)
 // The kernel needs more than the default 48 KB of dynamic shared memory; the attributes are set once per device. The
 // four-slot ring also needs the oversized shared memory mode, set through the driver API (some CUDA runtimes reject the
 // attribute); returns false when the device or driver refuses it.
-template <bool kBf16Q, bool kFp8Out, int kSlots, bool kMxOut = false>
+template <bool kBf16Q, bool kFp8Out, int kSlots>
 bool ensureSharedMemoryAttribute()
 {
     // 0: not set yet, 1: set, 2: refused.
@@ -151,7 +142,7 @@ bool ensureSharedMemoryAttribute()
     bool ok = true;
     if constexpr (kSlots == 3)
     {
-        TLLM_CUDA_CHECK(cudaFuncSetAttribute(csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots, kMxOut>,
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(detail::kSmemBytes<kSlots>)));
     }
     else
@@ -166,9 +157,9 @@ bool ensureSharedMemoryAttribute()
         CUdevice cuDevice = 0;
         int oversized = 0;
         CUfunction function = nullptr;
-        TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots, kMxOut>));
+        TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>));
         TLLM_CUDA_CHECK(cudaGetFuncBySymbol(
-            &function, reinterpret_cast<void const*>(csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots, kMxOut>)));
+            &function, reinterpret_cast<void const*>(csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>)));
         ok = driver->cuCtxGetDevice(&cuDevice) == CUDA_SUCCESS
             && driver->cuDeviceGetAttribute(&oversized, kOversizedPerBlock, cuDevice) == CUDA_SUCCESS
             && attributes.sharedSizeBytes + detail::kSmemBytes<kSlots> <= static_cast<size_t>(oversized)
@@ -188,7 +179,7 @@ bool ensureSharedMemoryAttribute()
     return ok;
 }
 
-template <bool kBf16Q, bool kFp8Out, int kSlots, bool kMxOut = false>
+template <bool kBf16Q, bool kFp8Out, int kSlots>
 void launch(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream)
 {
     CUtensorMap const tmapBank = makeBankMap(p.bank, p.bankRows, 1);
@@ -223,31 +214,30 @@ void launch(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStre
     kp.fp8ScaleBlockStride = p.fp8ScaleBlockStride;
     kp.fp8ScaleTokenStride = p.fp8ScaleTokenStride;
     kp.fp8ScaleRows = p.fp8ScaleRows;
-    kp.mxScale = p.mxScale;
     kp.headsPerGroup = p.headsPerGroup;
     kp.positions = p.positions;
     kp.positions64 = p.positions64;
     kp.ropeCosSin = p.ropeCosSin;
     int const grid = std::min(p.numTokens, common::getMultiProcessorCount());
-    csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots, kMxOut>
+    csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>
         <<<grid, detail::kNumThreads<kBf16Q, kSlots>, detail::kSmemBytes<kSlots>, stream>>>(
             tmapBank, tmapQ, tmapTile, tmapOut, kp);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
-template <bool kBf16Q, bool kMxOut>
+template <bool kBf16Q>
 void launchFp8Output(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream)
 {
     // Queries of several KV blocks wait on their row gathers; SM107's oversized shared memory holds a fourth ring slot
     // for them. Single-block (sliding-window only) launches keep three slots.
     if (p.maxKeys > detail::kBlockKeys && p.headsPerGroup == 8 && common::getSMVersion() == 107
-        && ensureSharedMemoryAttribute<kBf16Q, true, 4, kMxOut>())
+        && ensureSharedMemoryAttribute<kBf16Q, true, 4>())
     {
-        launch<kBf16Q, true, 4, kMxOut>(p, tmapQ, stream);
+        launch<kBf16Q, true, 4>(p, tmapQ, stream);
         return;
     }
-    ensureSharedMemoryAttribute<kBf16Q, true, 3, kMxOut>();
-    launch<kBf16Q, true, 3, kMxOut>(p, tmapQ, stream);
+    ensureSharedMemoryAttribute<kBf16Q, true, 3>();
+    launch<kBf16Q, true, 3>(p, tmapQ, stream);
 }
 
 template <bool kBf16Q>
@@ -255,14 +245,7 @@ void launchOutput(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cu
 {
     if (p.fp8Out != nullptr)
     {
-        if (p.mxScale != nullptr)
-        {
-            launchFp8Output<kBf16Q, true>(p, tmapQ, stream);
-        }
-        else
-        {
-            launchFp8Output<kBf16Q, false>(p, tmapQ, stream);
-        }
+        launchFp8Output<kBf16Q>(p, tmapQ, stream);
     }
     else
     {

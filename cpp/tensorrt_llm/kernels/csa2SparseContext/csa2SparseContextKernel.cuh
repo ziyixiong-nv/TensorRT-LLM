@@ -173,7 +173,6 @@ struct KernelParams
     int64_t fp8ScaleBlockStride;
     int64_t fp8ScaleTokenStride;
     int fp8ScaleRows;
-    uint8_t* mxScale;
     int headsPerGroup;
     void const* positions;
     bool positions64;
@@ -412,16 +411,6 @@ __device__ __forceinline__ float2 mulF32x2(float2 a, float2 b)
     return c;
 }
 
-//! Elementwise a * b of float pairs with subnormals flushed to zero, as the fast-math scalar multiply.
-__device__ __forceinline__ float2 mulFtzF32x2(float2 a, float2 b)
-{
-    float2 c;
-    asm("mul.ftz.f32x2 %0, %1, %2;"
-        : "=l"(reinterpret_cast<uint64_t&>(c))
-        : "l"(reinterpret_cast<uint64_t const&>(a)), "l"(reinterpret_cast<uint64_t const&>(b)));
-    return c;
-}
-
 //! Elementwise a * b + c of float pairs (round to nearest).
 __device__ __forceinline__ float2 fmaF32x2(float2 a, float2 b, float2 c)
 {
@@ -610,128 +599,6 @@ __device__ __forceinline__ void zeroFp8ScalePadding(KernelParams const& p, int t
     }
 }
 
-//! A float pair rounded to BF16 (to nearest even), widened back.
-__device__ __forceinline__ float2 roundBf16x2(float2 x)
-{
-    __nv_bfloat162 const b = __floats2bfloat162_rn(x.x, x.y);
-    uint32_t const w = *reinterpret_cast<uint32_t const*>(&b);
-    return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xFFFF0000U));
-}
-
-//! UE8M0 exponent e of a 32-channel block with maximum magnitude amax (2^(e - 127) >= amax / 448) and the factor
-//! 2^(127 - e) that scales the block into the E4M3 range (0 for an all-zero block), as projection._mxfp8_blocks.
-__device__ __forceinline__ uint32_t mxfp8Exponent(float amax, float& factor)
-{
-    float const scale = amax * (1.F / 448.F);
-    uint32_t const bits = __float_as_uint(scale);
-    uint32_t exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0);
-    exponent = scale <= 0x1p-127F ? 0 : min(exponent, 254U);
-    factor = amax == 0.F ? 0.F : __uint_as_float((254 - exponent) << 23);
-    return exponent;
-}
-
-//! Writes 128-channel block `block` of `head` (an epilogue thread's 128 FP32 O columns, unnormalized) as the grouped
-//! MXFP8 o_a projection's input, i.e. projection.inverse_rope_mxfp8 of the BF16 output: values round to BF16 after the
-//! oScale product, kRope rotates the head's 64 RoPE channels back in GPT-J pairs from those BF16 values (cosSin) and
-//! rounds them to BF16 again, and each 32 channels quantize with a UE8M0 exponent and the fast-math multiply's
-//! flushing. Returns the 4 exponents (block 0 in the low byte); kStaged as in storeFp8Output.
-template <bool kRope, bool kStaged = false>
-__device__ __forceinline__ uint32_t storeMxfp8Output(KernelParams const& p, float (&o)[128], float oScale, int head,
-    int block, int token, float const* cosSin, uint8_t* stageRow = nullptr, int stageSwizzle = 0)
-{
-    int const group = head / p.headsPerGroup;
-    int const headInGroup = head - group * p.headsPerGroup;
-    uint8_t* const data = p.fp8Out + group * p.fp8GroupStride + token * p.fp8TokenStride + headInGroup * kDim;
-    float2 const scale2 = make_float2(oScale, oScale);
-#pragma unroll
-    for (int i = 0; i < 128; i += 2)
-    {
-        float2 const x = roundBf16x2(mulF32x2(make_float2(o[i], o[i + 1]), scale2));
-        o[i] = x.x;
-        o[i + 1] = x.y;
-    }
-    if constexpr (kRope)
-    {
-#pragma unroll
-        for (int i = 0; i < 32; i += 4)
-        {
-            float4 const c4 = __ldg(reinterpret_cast<float4 const*>(cosSin + i));
-            float4 const s4 = __ldg(reinterpret_cast<float4 const*>(cosSin + 32 + i));
-            float const c[4] = {c4.x, c4.y, c4.z, c4.w};
-            float const sn[4] = {s4.x, s4.y, s4.z, s4.w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k)
-            {
-                float2 const r = roundBf16x2(inverseRopePair(o[64 + 2 * (i + k)], o[65 + 2 * (i + k)], c[k], sn[k]));
-                o[64 + 2 * (i + k)] = r.x;
-                o[65 + 2 * (i + k)] = r.y;
-            }
-        }
-    }
-    uint32_t exponents = 0;
-#pragma unroll
-    for (int w = 0; w < 4; ++w)
-    {
-        float m0 = 0.F;
-        float m1 = 0.F;
-#pragma unroll
-        for (int i = 0; i < 32; i += 2)
-        {
-            m0 = fmaxf(m0, fabsf(o[32 * w + i]));
-            m1 = fmaxf(m1, fabsf(o[32 * w + i + 1]));
-        }
-        float factor;
-        exponents |= mxfp8Exponent(fmaxf(m0, m1), factor) << (8 * w);
-        float2 const factor2 = make_float2(factor, factor);
-        uint32_t q[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j)
-        {
-            float2 const a = mulFtzF32x2(make_float2(o[32 * w + 4 * j], o[32 * w + 4 * j + 1]), factor2);
-            float2 const b = mulFtzF32x2(make_float2(o[32 * w + 4 * j + 2], o[32 * w + 4 * j + 3]), factor2);
-            q[j] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
-        }
-        if constexpr (kStaged)
-        {
-            *reinterpret_cast<uint4*>(stageRow + ((2 * w) ^ stageSwizzle) * 16) = make_uint4(q[0], q[1], q[2], q[3]);
-            *reinterpret_cast<uint4*>(stageRow + ((2 * w + 1) ^ stageSwizzle) * 16)
-                = make_uint4(q[4], q[5], q[6], q[7]);
-        }
-        else
-        {
-            asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(data + block * 128 + 32 * w),
-                         "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
-                         : "memory");
-        }
-    }
-    return exponents;
-}
-
-//! The MXFP8 scale word (4 UE8M0 exponents) of 128-channel block `word` (headInGroup * 4 + block) of `group` for
-//! `row`, in the CUTLASS 128x4 layout of [groups][fp8ScaleRows][headsPerGroup * 16].
-__device__ __forceinline__ uint32_t& mxScaleWordAt(KernelParams const& p, int group, int word, int row)
-{
-    int64_t const rowWords = 4 * p.headsPerGroup;
-    int64_t const offset = (group * static_cast<int64_t>(p.fp8ScaleRows) + row / 128 * 128) * rowWords * 4
-        + (row % 32) * 16 + (row % 128) / 32 * 4 + word * 512;
-    return *reinterpret_cast<uint32_t*>(p.mxScale + offset);
-}
-
-//! Zeroes the MXFP8 scales of the padding rows numTokens .. fp8ScaleRows - 1, as inverse_rope_mxfp8 does; every CTA
-//! takes a share (t in [0, 128)).
-__device__ __forceinline__ void zeroMxScalePadding(KernelParams const& p, int t)
-{
-    // Words of a row per group: 4 * headsPerGroup, a power of two (headsPerGroup divides 64).
-    int const rowWords = 4 * p.headsPerGroup;
-    int const groupShift = __ffs(rowWords) - 1;
-    int const padding = (p.fp8ScaleRows - p.numTokens) * kHeads * 4;
-    for (int i = blockIdx.x * 128 + t; i < padding; i += gridDim.x * 128)
-    {
-        int const word = i % (kHeads * 4);
-        mxScaleWordAt(p, word >> groupShift, word & (rowWords - 1), p.numTokens + i / (kHeads * 4)) = 0;
-    }
-}
-
 //! O rescale of block g (not a query's first) by the softmax thread of TMEM lane t, whose lane of O holds its head:
 //! after PV(g - 1), lane t of both O halves is multiplied by the head's alpha, then PV(g) may take them (oReady; r
 //! counts these blocks). When no head of the warp changed, nothing waits: P(g) was stored after the pEmpty(g - 2) wait,
@@ -798,8 +665,7 @@ __device__ __forceinline__ int blockCount(int keys)
 //! kFp8Out: the epilogue writes the o_a projection's E4M3 input (storeFp8Output) instead of the BF16 output.
 //! kSlots: KV ring slots; 4 needs oversized shared memory and the SM107 descriptor format (FP8 output only, written
 //! through TMA stores so that the epilogue does not depend on the then 8 KB L1).
-//! kMxOut: with kFp8Out, the input of the grouped MXFP8 o_a projection (storeMxfp8Output) instead.
-template <bool kBf16Q, bool kFp8Out, int kSlots = 3, bool kMxOut = false>
+template <bool kBf16Q, bool kFp8Out, int kSlots = 3>
 __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
     csa2SparseContextKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
         __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ CUtensorMap const tmapOut,
@@ -823,7 +689,6 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
         "setmaxnreg.inc only raises and setmaxnreg.dec only lowers the launch count");
     extern __shared__ __align__(1024) uint8_t smemRaw[];
     static_assert(kSlots == 3 || (kSlots == 4 && kFp8Out));
-    static_assert(kFp8Out || !kMxOut);
     constexpr bool kWide = kSlots == 4;
     // BF16 Q is quantized in a 64 KB ring slot, so only E4M3 Q uses the 32 KB Q buffer.
     constexpr bool kQBuffer = kSlots == 4 && !kBf16Q;
@@ -1031,11 +896,7 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
         int64_t position = 0;
         if constexpr (kFp8Out)
         {
-            if constexpr (kMxOut)
-            {
-                zeroMxScalePadding(p, t);
-            }
-            else if (blockIdx.x == 0)
+            if (blockIdx.x == 0)
             {
                 zeroFp8ScalePadding(p, t);
             }
@@ -1049,7 +910,7 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
         // kFp8Out with four slots and scales stored token-major (unit block stride): each token's scales gather in two
         // alternating 1 KB halves of the first epilogue warp's staging tile, which only the BF16 output uses. The
         // three-slot epilogue stores them directly, without the per-token barrier of the gather.
-        bool const scalesByToken = kFp8Out && !kMxOut && kSlots == 4 && p.fp8ScaleBlockStride == 1;
+        bool const scalesByToken = kFp8Out && kSlots == 4 && p.fp8ScaleBlockStride == 1;
         float* const tokenScales = reinterpret_cast<float*>(sm.stage[0]);
         for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x, ++item)
         {
@@ -1097,8 +958,7 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
                     mbarArrive(&sm.oEmpty[half]);
                     int const block = 2 * half + oHalf;
                     bool const rope = half == 1 && oHalf == 1;
-                    [[maybe_unused]] float scale = 0.F;
-                    [[maybe_unused]] uint32_t exponents = 0;
+                    float scale = 0.F;
                     if constexpr (kSlots == 4)
                     {
                         // This warp's tile (32 heads x 128 channels of block 2 * half + oHalf); its previous store, the
@@ -1110,19 +970,9 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
                         }
                         __syncwarp();
                         uint8_t* const row = tile + (head & 31) * 128;
-                        if constexpr (kMxOut)
-                        {
-                            exponents = rope
-                                ? storeMxfp8Output<true, true>(p, o, oScale, head, block, token, cosSin, row, head & 7)
-                                : storeMxfp8Output<false, true>(
-                                    p, o, oScale, head, block, token, cosSin, row, head & 7);
-                        }
-                        else
-                        {
-                            scale = rope
-                                ? storeFp8Output<true, true>(p, o, oScale, head, block, token, cosSin, row, head & 7)
-                                : storeFp8Output<false, true>(p, o, oScale, head, block, token, cosSin, row, head & 7);
-                        }
+                        scale = rope
+                            ? storeFp8Output<true, true>(p, o, oScale, head, block, token, cosSin, row, head & 7)
+                            : storeFp8Output<false, true>(p, o, oScale, head, block, token, cosSin, row, head & 7);
                         fenceProxyAsyncSmem();
                         __syncwarp();
                         if (lane == 0)
@@ -1131,22 +981,12 @@ __global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
                             asm volatile("cp.async.bulk.commit_group;" ::: "memory");
                         }
                     }
-                    else if constexpr (kMxOut)
-                    {
-                        exponents = rope ? storeMxfp8Output<true>(p, o, oScale, head, block, token, cosSin)
-                                         : storeMxfp8Output<false>(p, o, oScale, head, block, token, cosSin);
-                    }
                     else
                     {
                         scale = rope ? storeFp8Output<true>(p, o, oScale, head, block, token, cosSin)
                                      : storeFp8Output<false>(p, o, oScale, head, block, token, cosSin);
                     }
-                    if constexpr (kMxOut)
-                    {
-                        int const group = head / p.headsPerGroup;
-                        mxScaleWordAt(p, group, (head - group * p.headsPerGroup) * 4 + block, token) = exponents;
-                    }
-                    else if (scalesByToken)
+                    if (scalesByToken)
                     {
                         tokenScales[256 * (item & 1) + 4 * head + block] = scale;
                     }

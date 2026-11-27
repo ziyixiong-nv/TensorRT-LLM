@@ -3756,49 +3756,41 @@ def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_contex
 
 @skip_no_fused_context
 @pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
-@pytest.mark.parametrize("mxfp8", [False, True])
 @torch.inference_mode()
-def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_context_cache, mxfp8):
-    """The fused context kernel's O-A input (block-128 or MXFP8) lives in one workspace per device
-    and stream, holding stale bytes of a larger earlier forward; the layer outputs equal those from
-    fresh buffers."""
+def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_context_cache):
+    """The fused context kernel's block-128 O-A input lives in one workspace per device and stream,
+    holding stale bytes of a larger earlier forward; the layer outputs equal those from fresh
+    buffers."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
 
     manager, requests = fused_context_cache
     torch.manual_seed(89)
     layers, _ = _native_context_layers(manager.layout)
-    monkeypatch.setenv("TRTLLM_V41_CONTEXT_MXFP8_O_A", "1" if mxfp8 else "0")
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
     module._O_A_INPUT_WORKSPACES.clear()
-    data, scale = module._o_a_input_buffers(hidden.device, 8, 2 * hidden.shape[0], 4096, mxfp8)
+    data, scale = module._o_a_input_buffers(hidden.device, 8, 2 * hidden.shape[0], 4096)
     data.view(torch.uint8).fill_(0x7F)
-    scale.fill_(0xFF if mxfp8 else float("nan"))
+    scale.fill_(float("nan"))
     replay_selection = _pin_index_selection(monkeypatch)
     buffers, requested = module._o_a_input_buffers, []
     monkeypatch.setattr(
-        module, "_o_a_input_buffers", lambda *args: requested.append(args[4]) or buffers(*args)
+        module, "_o_a_input_buffers", lambda *args: requested.append(args) or buffers(*args)
     )
     shared = _prefill_outputs(layers, manager, requests, hidden)
-    assert requested == [mxfp8] * len(layers)
+    assert len(requested) == len(layers)
     assert len(module._O_A_INPUT_WORKSPACES) == 1
 
-    def fresh(device, groups, rows, width, mxfp8=False):
+    def fresh(device, groups, rows, width):
         data = torch.full((groups, rows, width), 0x7F, dtype=torch.uint8, device=device)
-        if mxfp8:
-            shape, fill, dtype = (
-                (groups * ((rows + 127) // 128 * 128) * width // 32,),
-                0xFF,
-                torch.uint8,
-            )
-        else:
-            shape, fill, dtype = (
-                (groups, width // 128, (rows + 3) // 4 * 4),
-                float("nan"),
-                torch.float32,
-            )
-        return data.view(torch.float8_e4m3fn), torch.full(shape, fill, dtype=dtype, device=device)
+        scale = torch.full(
+            (groups, width // 128, (rows + 3) // 4 * 4),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        )
+        return data.view(torch.float8_e4m3fn), scale
 
     monkeypatch.setattr(module, "_o_a_input_buffers", fresh)
     replay_selection()
