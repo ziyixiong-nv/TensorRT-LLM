@@ -930,7 +930,7 @@ def test_dspark_fp8_input_producers_match_reference_and_reuse_dynamic_m_compile(
     get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
     reason="The fused DSpark output projection requires SM107 Rubin CuTe DSL",
 )
-def test_dspark_fused_fp8_output_projection_matches_separate_and_replays_graph():
+def test_dspark_fused_fp8_output_projection_matches_separate_and_replays_graph(monkeypatch):
     from _torch.helpers import per_block_cast_to_fp8, per_block_cast_to_fp8_e8m0
 
     from tensorrt_llm._torch.autotuner import autotune
@@ -997,6 +997,8 @@ def test_dspark_fused_fp8_output_projection_matches_separate_and_replays_graph()
         o_a_dequant=None,
         use_fused_output_projection=True,
     )
+    # More than two split-K partials reduce-add in a varying order, which varies the rounding.
+    monkeypatch.setattr(CuteDSLMXFP8RubinLinear, "split_k_candidates", (1, 2))
     with autotune(skip_dynamic_tuning_buckets=True):
         actual = _output_projection(o, **args)
     cache_sizes = (
@@ -1009,8 +1011,7 @@ def test_dspark_fused_fp8_output_projection_matches_separate_and_replays_graph()
         len(CuteDSLFp8RubinBmmQuantRunner.kernel_cache),
         len(CuteDSLMXFP8RubinLinear.kernel_cache),
     )
-    # Split-K tactics accumulate with TMA reduce-add, so a replay may round differently.
-    torch.testing.assert_close(replay, actual, rtol=1.6e-2, atol=5e-2 * actual.abs().max().item())
+    torch.testing.assert_close(replay, actual, rtol=0, atol=0)
 
     grouped_o = o.reshape(rows, groups, group_dim)
     grouped_o_fp8, grouped_o_scale = torch.ops.trtllm.fp8_batched_quantize_1x128_permute102(

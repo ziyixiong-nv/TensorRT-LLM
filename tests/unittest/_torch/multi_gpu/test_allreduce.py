@@ -1237,8 +1237,7 @@ def _mhc_allreduce_and_lamport(tp_size: int, mnnvl: bool, rank: int):
 
 
 def _assert_sum_order_close(got, want):
-    """The fused boundary adds post * x last, to comb * residual summed while
-    the slices are in flight: the unfused terms in another FP32 order."""
+    """The fused post update adds post * x last, after comb * residual: another FP32 order."""
     torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=1e-5)
 
 

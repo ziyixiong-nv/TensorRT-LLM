@@ -134,7 +134,7 @@ def _bitwise_tactics(runner, m, shape):
         if t[0] == _TILE and cute_fc2_reproduces(runner.get_gemm2_kernel_options(t[0], t[1]))
     ]
     assert tactics, "no tile-8 tactic whose FC2 cubin the CuTe FC2 reproduces"
-    return list({runner.get_gemm2_kernel_name(*t): t for t in tactics}.values())
+    return tactics
 
 
 def test_fc2_cubin_selection_is_structural():
@@ -529,7 +529,10 @@ def test_cute_fc2_opt_in_matches_the_fc2_cubin(num_tokens, inter, local_offset, 
     monkeypatch.setattr(
         decode_moe, "run_cute_fc2", lambda *a, **kw: calls.append(1) or run_cute_fc2(*a, **kw)
     )
-    for tactic in _bitwise_tactics(cute.get_runner(), num_tokens, shape):
+    kernel_runner = cute.get_runner()
+    tactics = _bitwise_tactics(kernel_runner, num_tokens, shape)
+    # One tactic per FC2 cubin.
+    for tactic in {kernel_runner.get_gemm2_kernel_name(*t): t for t in tactics}.values():
         tactic = list(tactic)
         expected = cubin.forward(inputs, tactic=tactic, **table_kwargs)
         assert not calls

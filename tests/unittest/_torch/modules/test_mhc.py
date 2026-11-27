@@ -435,6 +435,7 @@ def test_mhc_pre_mapping_dg_splitk_matches_reference(
     summation order differs, so the comparison there is tight.
     """
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
+    from tensorrt_llm._utils import get_sm_version
 
     if mhc_cuda._get_dg_fn() is None:
         pytest.skip("DeepGEMM tf32_hc_prenorm_gemm is not available")
@@ -491,8 +492,8 @@ def test_mhc_pre_mapping_dg_splitk_matches_reference(
         layer_input_ref = (li * inv_rms).bfloat16() * kwargs["norm_weight"]
     torch.testing.assert_close(post_mix.view_as(post_ref), post_ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(comb_mix.view_as(comb_ref), comb_ref, rtol=1e-3, atol=5e-3)
-    # The reference rounds once more after normalizing, on top of the TF32 pre-mix difference.
-    tol = 2e-2 if fuse_norm else 1e-2
+    # On SM107 the reference's extra BF16 rounding before the norm weight can add a second ulp.
+    tol = 2e-2 if fuse_norm and get_sm_version() == 107 else 1e-2
     torch.testing.assert_close(layer_input, layer_input_ref, rtol=tol, atol=tol)
 
 
