@@ -68,8 +68,8 @@ _LOWM_TWO_TILE_MIN_ROWS = 16
 
 
 def _decoder_fp8_query() -> bool:
-    """Decoder-pass graphs project Q with its RoPE and unit-scale E4M3 copy in one GEMM, which
-    context FMHA tiles attend (TRTLLM_V41_DECODER_FP8_QUERY=1)."""
+    """Precision opt-in (TRTLLM_V41_DECODER_FP8_QUERY=1, off by default): V4.1 context decoder-pass
+    graphs project Q with its RoPE to the unit-scale E4M3 copy that context FMHA tiles attend."""
     return os.environ.get("TRTLLM_V41_DECODER_FP8_QUERY", "0") == "1"
 
 

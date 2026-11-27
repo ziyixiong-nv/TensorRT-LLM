@@ -338,6 +338,9 @@ if its block enters a later chunk's scratch range; only blocks without normal
 pages use scratch. Full-context logits and additional-output requests run
 every context row and can use scratch in both model halves.
 
+`TRTLLM_V41_DECODER_FP8_QUERY=1` is a precision opt-in, off by default, for context Decoder passes: their graphs
+project Q with its RoPE straight to the unit-scale E4M3 copy (saturating past 448) that context FMHA tiles attend.
+
 Ordinary text requests execute the intersection of each context chunk with
 the final prompt window `[max(0, prompt_end - window), prompt_end)`. Earlier
 chunks publish complete Encoder GLOBAL/index KV without Decoder queries. A
