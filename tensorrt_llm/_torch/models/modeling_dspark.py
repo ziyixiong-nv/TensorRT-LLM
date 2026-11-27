@@ -115,6 +115,7 @@ from ..modules.linear import (
     flashinfer_mxfp8_autotune_active,
     flashinfer_mxfp8_decode_graph_capture_active,
 )
+from ..modules.low_m_gemm import _should_apply_low_m_gemm
 from ..modules.mhc.hyper_connection import HCHead
 from ..modules.mhc.mhc_lowm import MoeUnfinalized, mhc_allreduce_post_collapse_norm
 from ..modules.multi_stream_utils import private_stream
@@ -975,7 +976,7 @@ def dspark_attention_forward_batched(
     if noise is not None:
         q = noise[0][:g]
         q_normed = _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, main_freqs)
-        torch.mm(q_normed, wq_b.t(), out=q[:, 0])
+        _bf16_gemm(q_normed, wq_b, q[:, 0])
         q = q.unflatten(-1, (n_heads, head_dim))
     elif mxfp8 is None:
         q = _q_projection(
@@ -3449,8 +3450,7 @@ class DSv4DSparkDraftModel(nn.Module):
         eps = float(self._attn_params["eps"])
         positions = positions.to(main_hidden.device).long()
         # main_x is stage-invariant (stage 0's projection), matching forward_embed.
-        stage0 = self.mtp_layers[0]
-        main_x = stage0.main_norm(stage0.main_proj(main_hidden))  # [M, hidden]
+        main_x = self.project_captured(main_hidden)  # [M, hidden]
         freqs = self._dspark_freqs_table(main_x.device)[positions]
         slots = positions % win  # [M]
         mx = main_x.unsqueeze(0)  # [1, M, hidden] for the per-position RoPE layout
@@ -3537,7 +3537,23 @@ class DSv4DSparkDraftModel(nn.Module):
     def project_captured(self, main_hidden: torch.Tensor) -> torch.Tensor:
         """``main_norm(main_proj(main_hidden))``: the stage-0 projection of captured rows."""
         stage0 = self.mtp_layers[0]
-        return stage0.main_norm(stage0.main_proj(main_hidden))
+        proj = stage0.main_proj
+        # Only where Linear.forward would run its plain BF16 GEMM.
+        if (
+            get_sm_version() == 107
+            and isinstance(proj, Linear)
+            and proj.bias is None
+            and proj.tp_size == 1
+            and getattr(proj, "lora", None) is None
+            and getattr(proj, "_locality_domain_weight_shards", None) is None
+            and proj.weight.dtype == main_hidden.dtype == torch.bfloat16
+            and main_hidden.is_cuda
+            and not getattr(proj, "use_cute_dsl_bf16_gemm", False)
+            and not getattr(proj, "use_custom_cublas_mm", False)
+            and not _should_apply_low_m_gemm(main_hidden, proj)
+        ):
+            return stage0.main_norm(_bf16_gemm(main_hidden, proj.weight))
+        return stage0.main_norm(proj(main_hidden))
 
     def _project_backfill_kv(self, main_x: torch.Tensor) -> torch.Tensor:
         """Project all draft stages together, retaining the small-M FP8 path."""
@@ -6843,6 +6859,31 @@ def _linear_projection(
     return F.linear(x, weight_or_projection)
 
 
+def _bf16_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """``x @ weight.T`` into ``out`` (new when None; a 2-D ``out`` may be row-strided): BF16 on SM107 takes the
+    tuned cuBLASLt GEMM, everything else torch's."""
+    rows = x.reshape(-1, x.shape[-1])
+    if not (
+        get_sm_version() == 107
+        and rows.is_cuda
+        and weight.is_cuda
+        and rows.numel() > 0
+        and rows.dtype == weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and rows.stride(-1) == weight.stride(-1) == 1
+        and (out is None or (out.is_cuda and out.dim() == 2 and out.stride(-1) == 1))
+        # cuBLASLt's algo lists assume 256-byte aligned operands.
+        and all(t is None or t.data_ptr() % 256 == 0 for t in (rows, weight, out))
+    ):
+        return F.linear(x, weight) if out is None else torch.mm(x, weight.t(), out=out)
+    if out is None:
+        out = x.new_empty((*x.shape[:-1], weight.shape[0]))
+    torch.ops.trtllm.cublaslt_bf16_gemm(rows, weight, out.view(-1, weight.shape[0]))
+    return out
+
+
 def _can_use_fused_fp8_input_projection(
     projection: torch.Tensor | Callable[[torch.Tensor], torch.Tensor],
     in_features: int,
@@ -6943,12 +6984,10 @@ def _q_projection(
         return q.view(*q_latent.shape[:-1], q.shape[-1])
 
     if batched_freqs_cis is not None:
-        return _linear_projection(
-            _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, batched_freqs_cis),
-            wq_b,
-        )
-    q = _rmsnorm(q_latent, q_norm_w, eps)
-    return _linear_projection(q, wq_b)
+        q = _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, batched_freqs_cis)
+    else:
+        q = _rmsnorm(q_latent, q_norm_w, eps)
+    return _linear_projection(q, wq_b) if callable(wq_b) else _bf16_gemm(q, wq_b)
 
 
 def _output_projection(

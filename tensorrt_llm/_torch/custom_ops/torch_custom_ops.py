@@ -1108,6 +1108,56 @@ class CublasLtFP4GemmRunner(TunableRunner):
         return result
 
 
+class CublasLtBf16GemmRunner(TunableRunner):
+    """BF16 ``out = x @ weight.T`` on cuBLASLt. A tactic is an SM count target (0: none) followed by the algo's
+    config ids, so tuner entries keep naming the same kernel when the heuristic reorders its list."""
+
+    runner = None
+    tuning_config = TuningConfig()
+
+    def __init__(self, output_dtype: torch.dtype = torch.bfloat16):
+        if CublasLtBf16GemmRunner.runner is None:
+            CublasLtBf16GemmRunner.runner = torch.classes.trtllm.CublasLtBf16GemmRunner(
+            )
+        self.cublaslt = CublasLtBf16GemmRunner.runner
+        self.output_dtype = output_dtype
+
+    def unique_id(self):
+        return (self.output_dtype, )
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor],
+                          profile: OptimizationProfile,
+                          **kwargs) -> List[tuple]:
+        x, weight, out = inputs
+        return [(0, *ids)
+                for ids in self.cublaslt.get_tactics(x, weight, out).tolist()]
+
+    def forward(self,
+                inputs: List[torch.Tensor],
+                tactic: Union[int, tuple] = -1) -> torch.Tensor:
+        x, weight, out = inputs
+        self.cublaslt.run_gemm(x, weight, out,
+                               [] if tactic == -1 else list(tactic))
+        return out
+
+
+@torch.library.custom_op("trtllm::cublaslt_bf16_gemm", mutates_args=("out", ))
+def cublaslt_bf16_gemm(x: torch.Tensor, weight: torch.Tensor,
+                       out: torch.Tensor) -> None:
+    """``out = x @ weight.T`` for 2-D BF16 rows with unit inner strides (``out`` may be row-strided), on the
+    tuned or pinned cuBLASLt algo."""
+    runner = CublasLtBf16GemmRunner(out.dtype)
+    _, tactic = AutoTuner.get().choose_one("trtllm::cublaslt_bf16_gemm",
+                                           [runner], runner.tuning_config,
+                                           [x, weight, out])
+    runner(inputs=[x, weight, out], tactic=tactic)
+
+
+@cublaslt_bf16_gemm.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
+    return None
+
+
 class CudaCoreNVFP4Runner(TunableRunner):
     """
     CUDA Core-based NVFP4 GEMM runner.
