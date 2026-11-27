@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
-import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -321,17 +320,11 @@ def side_stream_after_step() -> Optional[torch.cuda.ExternalStream]:
     return stream
 
 
-# TRTLLM_DSPARK_STAGE_SIDE=1 (default off): a steady generation step's DSpark draft-table stage (page tables and
-# capacities; no slot change, no ring fill) runs on a private side stream behind the previous step, and the drafter
-# waits for it where it joins the back-fill projection (an event-wait node inside a CUDA graph), before its first
-# table read.
-DSPARK_STAGE_SIDE_ENV = "TRTLLM_DSPARK_STAGE_SIDE"
+# A steady generation step's DSpark draft-table stage (page tables and capacities; no slot change, no ring fill) can
+# run on a private side stream behind the previous step; the drafter waits for it where it joins the back-fill
+# projection (an event-wait node inside a CUDA graph), before its first table read.
 _DSPARK_STAGE_EVENTS: dict = {}
 _DSPARK_STAGE_NOTED: list = []
-
-
-def dspark_stage_side_enabled() -> bool:
-    return os.environ.get(DSPARK_STAGE_SIDE_ENV, "0") == "1"
 
 
 def dspark_stage_event() -> torch.cuda.Event:
@@ -350,8 +343,7 @@ def dspark_stage_event() -> torch.cuda.Event:
 
 
 def dspark_stage_stream() -> Optional[torch.cuda.ExternalStream]:
-    """A private side stream ordered after everything enqueued on the current stream; None (today's path) while
-    capturing. Callers check the switch once per instance."""
+    """A private side stream ordered after everything enqueued on the current stream; None while capturing."""
     if torch.cuda.is_current_stream_capturing():
         return None
     stream = private_stream(torch.cuda.current_device(), "dspark_stage")
@@ -359,8 +351,8 @@ def dspark_stage_stream() -> Optional[torch.cuda.ExternalStream]:
     if not _DSPARK_STAGE_NOTED:
         _DSPARK_STAGE_NOTED.append(True)
         logger.info(
-            "[dspark stage] TRTLLM_DSPARK_STAGE_SIDE=1: the DSpark draft-table stage runs on a side stream; the "
-            "drafter waits for it at the back-fill projection join")
+            "[dspark stage] The DSpark draft-table stage runs on a side stream; the drafter waits for it at the "
+            "back-fill projection join")
     return stream
 
 

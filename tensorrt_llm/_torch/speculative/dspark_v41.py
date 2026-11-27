@@ -8,7 +8,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, ReusePolicy
 
 from ..configs.deepseek_v41 import disagg_context_draft_kv_only_enabled
@@ -16,7 +16,6 @@ from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ..modules.multi_stream_utils import (
     do_multi_stream,
     dspark_stage_event,
-    dspark_stage_side_enabled,
     dspark_stage_stream,
     private_stream,
     wait_dspark_stage,
@@ -71,7 +70,8 @@ class DSparkCopySite(device_copy.CopySiteEnum):
 class DSv41DSparkWorker(DSv4DSparkWorker):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        if disagg_context_draft_kv_only_enabled(self.spec_config):
+        context_only = disagg_context_draft_kv_only_enabled(self.spec_config)
+        if context_only:
             self.return_confidence = False
         self._context_kv_only = False
         self._draft_kv_manager = None
@@ -91,8 +91,9 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._managed_residency = {}
         self._chunking_ids: set[int] = set()
         self._page_stage = None
-        # TRTLLM_DSPARK_STAGE_SIDE, read once per worker; the done event of the projection fork that waited for it.
-        self._stage_side = dspark_stage_side_enabled()
+        # An SM107 decode worker stages a steady step's draft tables on a side stream (_launch_page_stage); the
+        # done event of the projection fork that waited for it.
+        self._stage_side = not context_only and get_sm_version() == 107
         self._stage_fork_done = None
         # A stage that also runs the ring fill: _prepare_page_tables stages the tables, _sync_page_mirror
         # adds the ring entries and launches (host row, table words, count, flags, slots, capacities,
@@ -371,7 +372,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                     ring,
                 )
                 if self._stage_side and self._page_stage is not None:
-                    # TRTLLM_DSPARK_STAGE_SIDE: the staged row's copy does not wait for the previous step.
+                    # The staged row's copy does not wait for the previous step.
                     self._page_stage.upload_early()
         spec_metadata._dspark_worker = self
         self._prepare_page_tables(
@@ -897,9 +898,9 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             words += overlays.get(entry[0], (0, 0))
         end = size + len(words)
         host["staged"].numpy()[size:end] = words
-        # TRTLLM_DSPARK_STAGE_SIDE: a steady generation step (no slot change, no ring fill: the acceptance reads
-        # neither) stages on a side stream that the drafter waits for at its back-fill; any other launch first
-        # waits for the last side-stream stage.
+        # With _stage_side, a steady generation step (no slot change, no ring fill: the acceptance reads neither)
+        # stages on a side stream that the drafter waits for at its back-fill; any other launch first waits for
+        # the last side-stream stage.
         steady = num_contexts == 0 and not entries and not slots_changed
         side = dspark_stage_stream() if self._stage_side and steady else None
         if side is None and self._stage_side:
