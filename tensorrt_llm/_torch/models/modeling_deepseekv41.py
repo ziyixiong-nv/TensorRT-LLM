@@ -80,7 +80,7 @@ from ..modules.mhc.mhc_lowm import (
     mhc_post_collapse_norm,
     mhc_split_enabled,
 )
-from ..modules.mhc.mhc_pulled_post import pulled_post_enabled, warm_pulled_post_mapping
+from ..modules.mhc.mhc_pulled_post import warm_pulled_post_mapping
 from ..modules.multi_stream_utils import do_multi_stream
 from ..moe.fused_moe.communication.pull_combine import PulledMoeOutput
 from ..moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
@@ -1285,7 +1285,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # Whether the next split entry can sum this layer's unreduced MoE rows (set at load).
         self._moe_rows_next = False
         # Whether the post mapping that materializes this layer's deferred output sums its pull
-        # combine's partials (TLLM_MHC_PULLED_POST; set at load).
+        # combine's partials (set at load).
         self._moe_pulled_post = False
         # Split boundaries (mHC.split_hc_lagged): coefficients on their own stream.
         aux_stream_dict = args[2] if len(args) > 2 else kwargs.get("aux_stream_dict")
@@ -4156,6 +4156,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         # A split FFN boundary also writes the separate shared expert's FP8 1x128 input, which it
         # would otherwise quantize itself; TRTLLM_V41_SPLIT_SHARED_FP8=0 turns that off for A/B.
         split_fp8 = os.environ.get("TRTLLM_V41_SPLIT_SHARED_FP8", "1").lower() not in ("0", "false")
+        leaves_pulled = False
         for idx, layer in enumerate(layers):
             layer._moe_nvfp4_input = (
                 nvfp4_moe
@@ -4173,10 +4174,14 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             layer._moe_rows_next = (
                 idx + 1 < len(layers) and idx + 1 != replay_split and layers[idx + 1].engram is None
             )
+            # Only a pull combine with its own zeroed regions leaves token-row partials to a consumer.
+            pulls = getattr(
+                getattr(layer.mlp.experts, "comm", None), "zeroes_combine_payload", False
+            )
             # Before an Engram entry or the replay split, the post mapping that materializes a
             # deferred output may sum its partials (the last layer's close takes only tensors).
             layer._moe_pulled_post = (
-                pulled_post_enabled()
+                pulls
                 and idx + 1 < len(layers)
                 and not layer._moe_rows_next
                 and layer._v41_defer_post_mapping
@@ -4190,9 +4195,10 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 and not layer.fusion_config.POST_MOE_FUSION
                 and mega_mhc_pulls_x()
             )
+            leaves_pulled = leaves_pulled or (pulls and layer.mlp.experts.pull_token_rows)
             # Look up the all-reduce workspace now rather than during CUDA-graph capture.
             layer._mhc_fused_allreduce()
-        if pulled_post_enabled():
+        if leaves_pulled:
             # Compile it now rather than during CUDA-graph capture.
             seconds = warm_pulled_post_mapping(self.config.hidden_size)
             logger.info(f"Pulled mHC post mapping compiled in {seconds:.2f} s")

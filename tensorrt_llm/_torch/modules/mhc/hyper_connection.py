@@ -16,7 +16,6 @@ from torch import nn
 from tensorrt_llm._torch.modules.mhc.mhc_pulled_post import (
     is_pulled_moe_output,
     mhc_pulled_post_mapping,
-    pulled_post_enabled,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream, private_stream
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_container
@@ -102,13 +101,9 @@ class HCState:
         return self.x_prev
 
     def post_mapping_x(self):
-        """``x_prev`` for ``post_mapping``: an EP2 pull combine's partials as they are when the pulled post
-        mapping is on (``TLLM_MHC_PULLED_POST``; it sums them in its launch), else ``reduced_x_prev()``."""
-        if (
-            self.x_prev_allreduce is None
-            and pulled_post_enabled()
-            and is_pulled_moe_output(self.x_prev)
-        ):
+        """``x_prev`` for ``post_mapping``: an EP2 pull combine's partials as they are (``post_mapping``
+        sums them in its launch), else ``reduced_x_prev()``."""
+        if self.x_prev_allreduce is None and is_pulled_moe_output(self.x_prev):
             return self.x_prev
         return self.reduced_x_prev()
 

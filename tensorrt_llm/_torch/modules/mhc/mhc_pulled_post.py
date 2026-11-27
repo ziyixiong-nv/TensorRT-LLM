@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """mHC post mapping that sums an EP2 pull combine's partials (``PulledMoeOutput``) in its own launch."""
 
-import os
 import time
 from types import SimpleNamespace
 
@@ -10,13 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-PULLED_POST_ENV = "TLLM_MHC_PULLED_POST"
 _BLOCK = 1024
-
-
-def pulled_post_enabled() -> bool:
-    """Whether an mHC post mapping may take a pull combine's partials (``TLLM_MHC_PULLED_POST=1``)."""
-    return os.environ.get(PULLED_POST_ENV, "0") == "1"
 
 
 def is_pulled_moe_output(x) -> bool:

@@ -51,7 +51,7 @@ from tensorrt_llm._torch.modules.mhc.mhc_cuda import (
     mhc_fused_hc,
     mhc_post_mapping_cuda,
 )
-from tensorrt_llm._torch.modules.mhc.mhc_pulled_post import PULLED_POST_ENV, mhc_pulled_post_mapping
+from tensorrt_llm._torch.modules.mhc.mhc_pulled_post import mhc_pulled_post_mapping
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.communication.pull_combine import (
     PULL_COMBINE_MIN_TOKENS,
@@ -513,7 +513,6 @@ def _run_shared_moe(
                         reference_routed.check_accuracy(summed, expected)
                         _check_pulled_boundary(pulled, summed)
                         _check_pulled_post_mapping(
-                            env,
                             (moe, next_layer),
                             x,
                             counts,
@@ -577,12 +576,10 @@ def _check_pulled_boundary(pulled: PulledMoeOutput, summed: torch.Tensor) -> Non
         assert torch.equal(fused_output, plain_output)
 
 
-def _check_pulled_post_mapping(
-    env, layers, x, counts, routed_input, reference_routed, expected
-) -> None:
-    """TLLM_MHC_PULLED_POST: the post mapping that materializes a deferred MoE output sums the pull combine's
-    partials in its launch, bit for bit, and leaves their region to the next same-parity dispatch's zeroing: an
-    exit layer of either parity over NaN-filled regions, the token count changing between steps, eager and in a
+def _check_pulled_post_mapping(layers, x, counts, routed_input, reference_routed, expected) -> None:
+    """The post mapping that materializes a deferred MoE output sums the pull combine's partials in its
+    launch, bit for bit, and leaves their region to the next same-parity dispatch's zeroing: an exit layer
+    of either parity over NaN-filled regions, the token count changing between steps, eager and in a
     replayed CUDA graph."""
     comm = layers[0].experts.comm
     rows, hidden = x.shape
@@ -624,11 +621,8 @@ def _check_pulled_post_mapping(
     first = mhc_pulled_post_mapping(pulled, residual, post, comb)
     summed = pulled.finalize()
     assert torch.equal(first, mhc_post_mapping_cuda(residual, summed, post, comb, 4))
-    # The model's path: HCState hands the partials to mHC.post_mapping only with the knob on.
+    # The model's path: HCState hands the partials to mHC.post_mapping.
     hc = mHC(4, hidden, 20).cuda()
-    env.delenv(PULLED_POST_ENV, raising=False)
-    assert HCState(residual, post, comb, pulled).post_mapping_x() is not pulled
-    env.setenv(PULLED_POST_ENV, "1")
     state = HCState(residual, post, comb, pulled)
     assert state.post_mapping_x() is pulled
     assert torch.equal(hc.post_mapping(state.post_mapping_x(), residual, post, comb), first)
@@ -660,7 +654,6 @@ def _check_pulled_post_mapping(
             torch.cuda.synchronize()
             check(captured, rows)
         del graph
-    env.delenv(PULLED_POST_ENV)
 
 
 @skip_pre_blackwell
