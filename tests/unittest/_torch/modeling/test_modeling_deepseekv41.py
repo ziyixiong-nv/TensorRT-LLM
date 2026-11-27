@@ -2339,6 +2339,7 @@ def test_final_window_zero_queries_still_publish_global_and_restore_outputs(peer
     assert metadata.all_rank_num_tokens == [0, peer_tokens]
     restored = model._exit_bounded_replay(plan, metadata, replay_state.residual[:, 0])
     assert restored.shape == (129, 64)
+    assert not restored.count_nonzero()
     assert metadata.csa2_decoder_capture_lens == (0,)
     assert metadata.all_rank_num_tokens == [129, 257]
     assert metadata.seq_lens.tolist() == [129]
@@ -2493,6 +2494,7 @@ def test_model_boundary_preserves_full_cache_and_compacts_query_rows(
     # A later request must not see the cache-only marker from this forward.
     restored = model._exit_bounded_replay(plan, metadata, new_state.residual)
     assert restored.shape == state.residual.shape
+    assert not restored[0].any()
     torch.testing.assert_close(restored[plan.rows], new_state.residual)
     assert metadata.seq_lens.tolist() == lengths
     assert metadata.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 0]

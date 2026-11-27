@@ -843,6 +843,7 @@ def _check_dp_replay_case(
             reference_moe.check_accuracy(actual, expected)
         restored = model._exit_bounded_replay(plan, metadata, actual)
         assert restored.shape == hidden.shape
+        assert not restored[:start].count_nonzero()
         torch.testing.assert_close(restored[start:], actual, rtol=0, atol=0)
         assert metadata.all_rank_num_tokens == counts
         torch.testing.assert_close(metadata.seq_lens, original_seq_lens, rtol=0, atol=0)
@@ -1059,6 +1060,7 @@ def _check_dp_encoder_replay_case(
             output = layer_output(1, replay_state.residual[:, 0], encoder[-kept:])
             restored = model._exit_bounded_replay(plan, metadata, output)
             assert restored.shape == hidden.shape
+            assert not restored[:-kept].count_nonzero()
             torch.testing.assert_close(restored[-kept:], output, rtol=0, atol=0)
             assert metadata.all_rank_num_tokens == counts
             assert metadata.seq_lens.tolist() == [length]

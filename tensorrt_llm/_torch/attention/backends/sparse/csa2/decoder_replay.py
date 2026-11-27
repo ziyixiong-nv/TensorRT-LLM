@@ -393,13 +393,14 @@ def scatter_replayed_rows(
     encoder-space rows -- ``_get_last_token_states`` takes ``cumsum(seq_lens) -
     1``, and the padded-token slice takes ``[:num_tokens]``. Rather than teach
     those the row map, the replayed rows are scattered back into a full-height
-    buffer. The rows the decoder half did not run are left undefined: replay is
-    refused when any consumer needs them (``all_token_states_required``, see
-    ``DeepseekV41Model._plan_bounded_replay``), and every remaining consumer reads
-    replayed rows only.
+    buffer. The rows the decoder half did not run are zero, which is correct only
+    because replay is refused when any consumer needs them (see
+    ``DeepseekV41Model._plan_bounded_replay``); zeros rather than uninitialized
+    memory so that a future consumer that does read them is wrong reproducibly
+    instead of wrong intermittently.
     """
     if not plan.replays_local_tokens:
         return replayed
-    full = replayed.new_empty((plan.num_encoder_tokens,) + tuple(replayed.shape[1:]))
+    full = replayed.new_zeros((plan.num_encoder_tokens,) + tuple(replayed.shape[1:]))
     full.index_copy_(0, plan.rows, replayed)
     return full
