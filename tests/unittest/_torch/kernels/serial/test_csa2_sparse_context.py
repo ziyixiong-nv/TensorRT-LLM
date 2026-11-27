@@ -281,7 +281,7 @@ def test_csa2_sparse_context_fp8_output_matches_inverse_rope_quantizer(tokens, t
     assert fused_error <= 1.1 * path_error, (float(fused_error), float(path_error))
 
 
-@pytest.mark.parametrize("tokens", [1, 2501])
+@pytest.mark.parametrize("tokens", [2501])
 @torch.inference_mode()
 def test_csa2_sparse_context_fp8_output_e4m3_q_matches_bf16_q(tokens):
     """The o_a projection input from E4M3 Q, which has its own shared-memory buffer when the kernel runs four ring

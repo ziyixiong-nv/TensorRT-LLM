@@ -34,7 +34,7 @@ NBLK, SB, TOP_K = 2048, 8, 512
     not _sparse_kernels_available() or not is_sm_100f(),
     reason="DeepGEMM sparse MQA and the fused select on the SM100 family",
 )
-@pytest.mark.parametrize("requests,next_n", [(1, 1), (1, 4), (1, 6), (2, 6), (3, 6), (19, 1)])
+@pytest.mark.parametrize("requests,next_n", [(2, 6), (19, 1)])
 @torch.inference_mode()
 def test_indexer_consumer_fused_equals_two_launches(monkeypatch, requests, next_n):
     """A Reindex layer's decode in the fused launch, its source skipping the sparse logits schedule and

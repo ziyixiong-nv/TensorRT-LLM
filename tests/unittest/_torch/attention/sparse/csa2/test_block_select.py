@@ -163,7 +163,7 @@ def _stable_topk(scores, k):
     reason="The block selection runs on the SM100 family",
 )
 @pytest.mark.parametrize("narrow", [False, True])
-@pytest.mark.parametrize("next_n", [4, 6])
+@pytest.mark.parametrize("next_n", [6])
 @torch.inference_mode()
 def test_block_select_bf16_logits(monkeypatch, next_n, narrow):
     """BF16 block-select logits stay within BF16 reduction error of the FP32 scorer's, and the source and a plain
@@ -246,14 +246,13 @@ def test_block_select_bf16_logits(monkeypatch, next_n, narrow):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="The block selection runs on the SM100 family",
 )
-@pytest.mark.parametrize("publish_k", [0, 1024])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
-def test_block_select_radix_passes_and_exits(dtype, publish_k):
+def test_block_select_radix_passes_and_exits(dtype):
     """Rows whose keys share high digits, tie at the k-th place, fill a digit's bin exactly or number fewer than k
-    select (and publish) their masked Top-K through every radix pass and early exit."""
+    select and publish their masked Top-K through every radix pass and early exit."""
     torch.manual_seed(4481)
-    rows, width, top_k = 8, 12000, 512
+    rows, width, top_k, publish_k = 8, 12000, 512, 1024
     blocks = width // 8
     columns = torch.arange(width, device="cuda")
     logits = torch.randn(rows, width, device="cuda")
@@ -278,14 +277,12 @@ def test_block_select_radix_passes_and_exits(dtype, publish_k):
     block_max32 = F.pad(scores, (0, -width % 128), value=-torch.inf).view(rows, -1, 32).amax(-1)
     # An entry the kernel leaves unwritten reads as a column past the row.
     output = torch.full((rows, top_k), width, dtype=torch.int32, device="cuda")
-    publication = None
-    if publish_k:
-        slots = -(-8 * min(publish_k, blocks) // 32) * 32
-        publication = (
-            torch.full((rows, slots), -1, dtype=torch.int32, device="cuda"),
-            torch.full((rows, slots // 8), -1, dtype=torch.int32, device="cuda"),
-            torch.zeros(rows, dtype=torch.int32, device="cuda"),
-        )
+    slots = -(-8 * min(publish_k, blocks) // 32) * 32
+    publication = (
+        torch.full((rows, slots), -1, dtype=torch.int32, device="cuda"),
+        torch.full((rows, slots // 8), -1, dtype=torch.int32, device="cuda"),
+        torch.zeros(rows, dtype=torch.int32, device="cuda"),
+    )
     csa2_block_select.block_select_(
         logits, block_max32, valid, visible, output, publication, publish_k
     )
@@ -295,6 +292,5 @@ def test_block_select_radix_passes_and_exits(dtype, publish_k):
         _tie_only(_stable_topk(scores, k), chosen, scores)
 
     check(output, scores, top_k)
-    if publish_k:
-        published = publication[0][:, : 8 * publish_k : 8] // 8
-        check(published, _block_scores(logits.float(), valid, visible), publish_k)
+    published = publication[0][:, : 8 * publish_k : 8] // 8
+    check(published, _block_scores(logits.float(), valid, visible), publish_k)

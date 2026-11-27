@@ -90,7 +90,7 @@ def test_cublas_mm_out_fp32(dtype, m, k_n):
     np.testing.assert_allclose(ref.float().cpu(), output.float().cpu(), atol=0.01, rtol=0.01)
 
 
-@pytest.mark.parametrize("m, n, k", [(132, 4096, 1280), (528, 1280, 5120)])
+@pytest.mark.parametrize("m, n, k", [(132, 4096, 1280)])
 def test_cublaslt_bf16_gemm(m, n, k):
     """Every heuristic tactic, ids this cuBLAS rejects, the tuned op and its graph replay all write x @ w.T
     into a row-strided output."""

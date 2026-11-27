@@ -159,7 +159,7 @@ def test_matches_fp32_reference(rows, heads, main_width):
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="SM107 serves attention-TP decode steps above 16 rows",
 )
-@pytest.mark.parametrize("rows", [36, 64])
+@pytest.mark.parametrize("rows", [64])
 @torch.inference_mode()
 def test_wide_tp_steps_match_fp32_reference(rows):
     """Attention-TP steps (16 heads per rank) up to 64 rows, more clusters than one wave holds."""

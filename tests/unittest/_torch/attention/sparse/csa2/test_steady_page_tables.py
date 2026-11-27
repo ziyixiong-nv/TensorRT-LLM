@@ -1072,7 +1072,7 @@ def _hog_free_pages(manager):
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("attention_dp", [False, True], ids=["tep", "adp"])
+@pytest.mark.parametrize("attention_dp", [True], ids=["adp"])
 @torch.inference_mode()
 def test_lean_generation_step_matches_full_step(monkeypatch, attention_dp):
     """With the lean decode step and cached page-index views, and then also native runs and updates

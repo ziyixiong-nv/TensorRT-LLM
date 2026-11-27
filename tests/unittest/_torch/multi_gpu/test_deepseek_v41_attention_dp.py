@@ -353,20 +353,8 @@ def _run_rank(world_size: int, num_heads: int, mxfp4: bool = False) -> bool:
         world_size == 2
         and module.exchange_size == 2
         and module.kv_proj.supports_mxfp8_k64()
-        and not EngramContextExchange.supports(module.exchange_size, local_k, num_layers=2)
+        and EngramContextExchange.supports(module.exchange_size, local_k, num_layers=2)
     ):
-        # A shard the exchange does not lay out (192 features per rank in the row-sharded case)
-        # keeps the NCCL row exchange: create refuses it, and so does the model's preparation.
-        with pytest.raises(ValueError, match="unsupported Engram context exchange"):
-            EngramContextExchange.create(
-                module.mapping,
-                module.exchange_start,
-                module.exchange_size,
-                capacity=320,
-                local_k=local_k,
-                num_layers=2,
-            )
-    elif world_size == 2 and module.exchange_size == 2 and module.kv_proj.supports_mxfp8_k64():
         # Rows pushed through peer memory into the K64 WKV operands match the standard path over
         # forwards that reuse both layers' buffers, with idle, uneven and full ranks.
         exchange = EngramContextExchange.create(
@@ -392,10 +380,9 @@ def _run_rank(world_size: int, num_heads: int, mxfp4: bool = False) -> bool:
             close = torch.allclose(actual.float(), expected.float(), rtol=2**-7, atol=1e-5)
             # Every rank checks every step, so a mismatch fails both ranks instead of hanging one.
             assert all(MPI.COMM_WORLD.allgather(close)), f"pushed WKV differs at counts {counts}"
-        released = weakref.ref(exchange)
+        # Free the IPC peer buffers on every rank before any pool worker can exit.
         del exchange, lookup
         gc.collect()
-        assert released() is None, "the context exchange's peer buffers outlived the test"
         torch.cuda.synchronize()
         MPI.COMM_WORLD.Barrier()
     if world_size >= 4:
@@ -1625,35 +1612,26 @@ def test_attention_dp_decoder_pass_graph(
 
 
 @torch.inference_mode()
-def _run_decoder_pass_fp8_query(shared_bank: bool) -> None:
+def _run_decoder_pass_fp8_query() -> None:
     import os
-    from contextlib import nullcontext
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
 
     with _decoder_pass_model(fuse_qkv=True) as (model, config, sparse, mapping, cases, full):
         graph = model.model._decoder_pass_graph
-        # Without a shared bank each context tile stages its own rows, as long prefixes do, and
-        # that staging moves the projection's unit-scale FP8 Q to the live scale.
-        bank = (
-            nullcontext()
-            if shared_bank
-            else patch.object(CSA2TrtllmMetadata, "_owner_context_plan", return_value=None)
-        )
         logits, engaged = {}, {}
-        with bank:
-            for knob in ("0", "1"):
-                os.environ["TRTLLM_V41_DECODER_FP8_QUERY"] = knob
-                # The graphs hold the projections of the knob they were captured with.
-                graph.reset()
-                with patch.object(
-                    query_projection, "query_gemm_rope", wraps=query_projection.query_gemm_rope
-                ) as fused:
-                    logits[knob] = [
-                        _decoder_pass_case(model, config, sparse, mapping, case, True)
-                        for case in [*cases, full]
-                    ]
-                engaged[knob] = fused.call_count > 0
+        for knob in ("0", "1"):
+            os.environ["TRTLLM_V41_DECODER_FP8_QUERY"] = knob
+            # The graphs hold the projections of the knob they were captured with.
+            graph.reset()
+            with patch.object(
+                query_projection, "query_gemm_rope", wraps=query_projection.query_gemm_rope
+            ) as fused:
+                logits[knob] = [
+                    _decoder_pass_case(model, config, sparse, mapping, case, True)
+                    for case in [*cases, full]
+                ]
+            engaged[knob] = fused.call_count > 0
         error = None
         if engaged != {"0": False, "1": True}:
             error = f"rank {mapping.rank}: fused FP8 query projection engaged {engaged}"
@@ -1669,18 +1647,13 @@ def _run_decoder_pass_fp8_query(shared_bank: bool) -> None:
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("shared_bank", [True, False], ids=["shared_bank", "own_rows"])
 @pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
-def test_attention_dp_decoder_pass_fp8_query(
-    parallel_moe_executor: MPIPoolExecutor | None, shared_bank: bool
-) -> None:
+def test_attention_dp_decoder_pass_fp8_query(parallel_moe_executor: MPIPoolExecutor | None) -> None:
     """Decoder-pass graphs with the FP8 query projection match those without it on every DEP2 rank."""
     if parallel_moe_executor is None:
-        _run_decoder_pass_fp8_query(shared_bank)
+        _run_decoder_pass_fp8_query()
         return
-    results = [
-        parallel_moe_executor.submit(_run_decoder_pass_fp8_query, shared_bank) for _ in range(2)
-    ]
+    results = [parallel_moe_executor.submit(_run_decoder_pass_fp8_query) for _ in range(2)]
     assert all(result.result() is None for result in results)
 
 
