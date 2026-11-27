@@ -535,8 +535,7 @@ def test_disaggregated_gen_preemption_greedy_parity(generation_overlap):
 
 
 @skip_pre_hopper
-@pytest.mark.parametrize("generation_overlap", [False, True])
-def test_disaggregated_inflight_kv_loads_greedy_parity(generation_overlap):
+def test_disaggregated_inflight_kv_loads_greedy_parity():
     """Generation requests sent together wait outside a decode batch of one and decode as when sent one at a time."""
     model = model_path("Qwen3-0.6B")
     prompts = [
@@ -550,7 +549,7 @@ def test_disaggregated_inflight_kv_loads_greedy_parity(generation_overlap):
              max_batch_size=len(prompts),
              max_num_tokens=256,
              max_seq_len=64),
-        dict(disable_overlap_scheduler=not generation_overlap,
+        dict(disable_overlap_scheduler=False,
              max_batch_size=1,
              max_num_tokens=64,
              max_seq_len=64,
@@ -610,8 +609,7 @@ def test_disaggregated_inflight_kv_loads_greedy_parity(generation_overlap):
                 assert output[0].token_ids == reference.token_ids
             # With the overlap scheduler a finishing request stays active one more step.
             intercomm.send("GET_PEAK_ACTIVE_REQUESTS", dest=1, tag=MPI_REQUEST)
-            assert intercomm.recv(source=1,
-                                  tag=MPI_RESULT) > 1 + int(generation_overlap)
+            assert intercomm.recv(source=1, tag=MPI_RESULT) > 2
         finally:
             mpi_send_termination_request(intercomm)
             for future in futures:

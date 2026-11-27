@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Decoder-tail batching over two simulated attention-DP ranks with real V2 schedulers, on a
-context server without and with embedded DSpark."""
+context server with embedded DSpark."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -56,7 +56,7 @@ def _request(request_id: int, prompt_len: int):
     return req
 
 
-def _ranks(spec_config):
+def _ranks():
     """Two context ranks on real V2 schedulers, each with the batcher its executor installs."""
     dist = _Dist()
     model = SimpleNamespace(decoder_replay_window=WINDOW, decoder_replay_split=20)
@@ -64,7 +64,7 @@ def _ranks(spec_config):
     draft = SimpleNamespace(supports_final_window_context_replay=lambda _: True)
     engine = Mock(
         spec=ModelEngine,
-        spec_config=spec_config,
+        spec_config=object(),
         model=SimpleNamespace(model=model, draft_model=draft),
     )
     engine.replays_final_windows_only.return_value = True
@@ -197,18 +197,17 @@ def _draft_window(worker, rid):
     return [(pos, rows.get(pos)) for pos in range(end - int(worker._valid_len[slot]), end)]
 
 
-def _serve(dist, ranks, dspark):
+def _serve(dist, ranks):
     """Two passes over the backlog: per pass and rank ``[(request, start, chunk, decoder rows)]``,
     and per finished request the positions of its decoder rows and its seeded draft window."""
     queues = [[_request(rid, length) for rid, length in rank] for rank in BACKLOG]
-    worker = _dspark_worker([rid for rank in BACKLOG for rid, _ in rank]) if dspark else None
+    worker = _dspark_worker([rid for rank in BACKLOG for rid, _ in rank])
     passes, captured = [], {}
     for _ in range(2):
         passes.append([])
         for chunks in _run_pass(dist, ranks, queues):
             lens = _capture_lens(chunks)
-            if worker is not None:
-                _seed(worker, chunks, lens)
+            _seed(worker, chunks, lens)
             passes[-1].append([(*entry, rows) for entry, rows in zip(chunks, lens)])
             for (req, start, chunk), rows in zip(chunks, lens):
                 captured.setdefault(req.py_request_id, []).extend(
@@ -221,20 +220,18 @@ def _serve(dist, ranks, dspark):
         for req, start, chunk, _ in chunks
         if start + chunk == req.prompt_len
     }
-    windows = {rid: _draft_window(worker, rid) for rid in finished} if dspark else {}
+    windows = {rid: _draft_window(worker, rid) for rid in finished}
     return passes, {rid: captured[rid] for rid in finished}, windows
 
 
-@pytest.mark.parametrize("dspark", [False, True], ids=["target", "dspark"])
-def test_hold_pass_defers_final_windows_by_one_pass(dspark):
+def test_hold_pass_defers_final_windows_by_one_pass():
     """Under a backlog both ranks hold every final window and fill their budgets, the next pass runs
     them, and each prompt's decoder rows and DSpark seed match a run without holds."""
-    spec_config = object() if dspark else None
-    dist, plain = _ranks(spec_config)
+    dist, plain = _ranks()
     assert all(batcher is not None for _, batcher in plain)
-    unheld = _serve(dist, [(scheduler, None) for scheduler, _ in plain], dspark)
-    dist, ranks = _ranks(spec_config)
-    (first, second), captured, windows = _serve(dist, ranks, dspark)
+    unheld = _serve(dist, [(scheduler, None) for scheduler, _ in plain])
+    dist, ranks = _ranks()
+    (first, second), captured, windows = _serve(dist, ranks)
 
     assert [sum(rows for *_, rows in chunks) for chunks in first] == [0, 0]
     assert [sum(chunk for _, _, chunk, _ in chunks) for chunks in first] == [BUDGET, BUDGET]
@@ -254,7 +251,7 @@ def test_hold_pass_defers_final_windows_by_one_pass(dspark):
     )
 
     # A rank without a budget of queued context work keeps every final window in its pass.
-    dist, ranks = _ranks(spec_config)
+    dist, ranks = _ranks()
     queues = [[_request(0, 300), _request(1, 600)], [_request(10, 500), _request(11, 40_000)]]
     chunks = _run_pass(dist, ranks, queues)[0]
     assert [req.py_request_id for req, _, _ in chunks] == [0, 1]

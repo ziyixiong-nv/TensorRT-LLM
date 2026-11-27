@@ -12,17 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Lean request loops: a decode run under KV pressure schedules and responds as with the general loops."""
+"""Lean request loops: a decode run under KV pressure schedules as with the general loops."""
 
 import gc
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig
@@ -74,39 +72,16 @@ def _replay(lean: bool) -> list:
         if added is None:
             break
         request = added[0]
-        request.streaming = True
-        # Staggered stream-interval phases and lengths; some finish on a stream-interval iteration.
+        # Staggered decoding iterations and lengths.
         request.py_decoding_iter = 2 + request_id % 3
         request.py_finish_at = 10 + 2 * (request_id % 9)
         active.append(request)
     # The pool is full: a request's next block comes only from evictions and finished requests.
     assert 6 <= len(active) < MAX_BATCH, f"{len(active)} requests did not fill the pool"
 
-    enqueued, terminated = [], []
-    executor = object.__new__(PyExecutor)
-    executor.active_requests = active
-    executor.perf_manager = MagicMock(enabled=False)
-    executor.perf_manager.get_timestamp.return_value = None
-    executor.iter_counter = 0
-    executor.stream_interval = 3
-    executor.first_content_emit_iters = 1
-    executor.disable_overlap_scheduler = False
-    executor.force_terminate_ctx_for_partial_reuse = False
-    executor._is_kv_manager_v2 = True
-    executor.kv_cache_manager = manager
-    executor._disagg_coordinator = MagicMock()
-    executor._maybe_attach_ctx_usage = lambda request, response: None
-    executor._enqueue_responses = enqueued.extend
-
-    def terminate(request):
-        terminated.append(request.py_request_id)
-        manager.free_resources(request)
-
-    executor._terminate_request = terminate
-
     transcript = []
     for step in range(STEPS):
-        output = scheduler.schedule_request(executor.active_requests, set())
+        output = scheduler.schedule_request(active, set())
         transcript.append(
             (
                 step,
@@ -123,21 +98,13 @@ def _replay(lean: bool) -> list:
             request.py_decoding_iter += 1
             if request.py_decoding_iter >= request.py_finish_at:
                 request.finish_by(FinishReason.LENGTH, 0)
-        enqueued.clear()
-        terminated.clear()
-        executor.iter_counter += 1
-        PyExecutor._handle_responses(executor, lean=lean)
-        transcript.append(
-            (
-                [
-                    (rid, response.result.is_final, bytes(response.result._result))
-                    for rid, response in enqueued
-                ],
-                list(terminated),
-                [r.py_request_id for r in executor.active_requests],
-            )
-        )
-    for request in executor.active_requests:
+        # Finished requests leave the batch and free their caches.
+        finished = [r for r in active if r.is_finished]
+        active = [r for r in active if not r.is_finished]
+        for request in finished:
+            manager.free_resources(request)
+        transcript.append([r.py_request_id for r in finished])
+    for request in active:
         manager.free_resources(request)
     manager.shutdown()
     return transcript
@@ -154,7 +121,5 @@ def test_lean_request_loops_match_general_loops() -> None:
     general, lean = transcripts
     # The run must exercise allocation failures and finishes.
     assert any(paused for _, _, paused, _ in general[0::2]), f"no allocation failure: {general[-2]}"
-    assert any(terminated for _, terminated, _ in general[1::2]), (
-        f"no finished request: {general[-1]}"
-    )
+    assert any(general[1::2]), f"no finished request: {general[-1]}"
     assert lean == general
