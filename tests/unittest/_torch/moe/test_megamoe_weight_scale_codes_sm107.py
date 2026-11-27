@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MegaMoE on SM107 with the routed weights' scale factors as exponent-offset codes
-(TLLM_MEGAMOE_WEIGHT_SCALE_CODES=1): the layer's output equals, byte for byte, that of the kernel reading the E4M3
-scales. On one GPU with a DeepSeek-V4.1 checkpoint's experts at a decode rank's rows (528 over 25 experts, 204 over
-24), eagerly and in a CUDA graph; on four ranks with power-of-two synthetic scales, the shared expert separate and
-fused, the split and the shared AB plans, idle and short ranks, and graph replays."""
+"""MegaMoE on SM107 with the routed weights' scale factors as exponent-offset codes: the layer's output equals,
+byte for byte, that of the kernel reading the E4M3 scales. On one GPU with a DeepSeek-V4.1 checkpoint's experts at
+a decode rank's rows (528 over 25 experts, 204 over 24), eagerly and in a CUDA graph; on four ranks with power-of-two
+synthetic scales, the shared expert separate and fused, the split and the shared AB plans, idle and short ranks, and
+graph replays."""
 
 import contextlib
 import json
@@ -35,7 +35,6 @@ from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_wor
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-_KNOB = "TLLM_MEGAMOE_WEIGHT_SCALE_CODES"
 _HIDDEN_SIZE = 5120
 _INTERMEDIATE_SIZE = 2304
 _TOP_K = 6
@@ -73,7 +72,7 @@ def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 @contextlib.contextmanager
-def _codes(on: bool, launches: list):
+def _codes(backend: MegaMoECuteDsl, on: bool, launches: list):
     """Run with or without the codes; ``launches`` gets, per MegaMoE launch, whether it carried codes."""
     op = cute_dsl_megamoe_custom_op.run_cute_dsl_megamoe_nvfp4_blackwell
 
@@ -82,7 +81,8 @@ def _codes(on: bool, launches: list):
         return op(*args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setenv(_KNOB, "1" if on else "0")
+        if not on:
+            patch.setattr(backend, "_scale_codes", None)
         patch.setattr(cute_dsl_megamoe_custom_op, "run_cute_dsl_megamoe_nvfp4_blackwell", recording)
         yield
 
@@ -112,10 +112,7 @@ def _checkpoint_experts(experts: int) -> dict:
     not os.path.isdir(_CHECKPOINT), reason="Needs the DeepSeek-V4.1 NVFP4 checkpoint"
 )
 @pytest.mark.parametrize("rows,experts", [(528, 25), (204, 24)])
-def test_megamoe_weight_scale_codes_checkpoint_experts(
-    rows: int, experts: int, monkeypatch
-) -> None:
-    monkeypatch.setenv(_KNOB, "1")
+def test_megamoe_weight_scale_codes_checkpoint_experts(rows: int, experts: int) -> None:
     mapping = Mapping(
         world_size=1,
         rank=0,
@@ -159,7 +156,7 @@ def test_megamoe_weight_scale_codes_checkpoint_experts(
 
         def call(on: bool):
             launches = []
-            with _codes(on, launches):
+            with _codes(moe.backend, on, launches):
                 out = moe(x, logits, all_rank_num_tokens=[rows]).clone()
             assert launches and all(code == on for code in launches), launches
             return out
@@ -168,7 +165,7 @@ def test_megamoe_weight_scale_codes_checkpoint_experts(
         assert _same_bits(plain, plain2), "the plain kernel is not deterministic here"
         assert _same_bits(plain, coded), "the coded kernel's output differs"
 
-        with _codes(True, []):
+        with _codes(moe.backend, True, []):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 captured = moe(x, logits, all_rank_num_tokens=[rows])
@@ -204,7 +201,6 @@ def _run(counts_cases: tuple = _COUNTS, graph_replays: int = _REPLAYS) -> None:
 def _run_layer(fuse_shared: bool, counts_cases: tuple, graph_replays: int) -> None:
     rank, world_size = mpi_rank(), mpi_world_size()
     torch.cuda.set_device(rank)
-    os.environ[_KNOB] = "1"
     mapping = Mapping(
         world_size=world_size,
         rank=rank,
@@ -306,7 +302,7 @@ def _run_layer(fuse_shared: bool, counts_cases: tuple, graph_replays: int) -> No
 
         def call(x: torch.Tensor, counts: list, on: bool):
             launches = []
-            with _codes(on, launches):
+            with _codes(moe.experts.backend, on, launches):
                 out = moe(x, all_rank_num_tokens=counts).clone()
             return out, launches
 
@@ -333,7 +329,7 @@ def _run_layer(fuse_shared: bool, counts_cases: tuple, graph_replays: int) -> No
         x = hidden(rows)
         sources = [hidden(rows) for _ in range(graph_replays)]
         expected = [call(source, counts, False)[0] for source in sources]
-        with _codes(True, []):
+        with _codes(moe.experts.backend, True, []):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 captured = moe(x, all_rank_num_tokens=counts)

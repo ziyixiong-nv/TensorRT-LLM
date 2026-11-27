@@ -478,8 +478,8 @@ class MegaMoECuteDslWeightView:
     # (slots,) fp32; FC1-output (= FC2-input) NVFP4 quant norm_const, one
     # reciprocal raw w2.input_scale per local expert slot.
     fc1_norm_const: torch.Tensor
-    # TLLM_MEGAMOE_WEIGHT_SCALE_CODES: the scales as exponent-offset codes (weight_scale_codes.py), and the alphas
-    # with the codes' base exponents folded in.
+    # The scales as exponent-offset codes (weight_scale_codes.py), and the alphas with the codes' base exponents
+    # folded in.
     fc1_scale_codes: Optional[torch.Tensor] = None
     fc2_scale_codes: Optional[torch.Tensor] = None
     fc31_codes_alpha: Optional[torch.Tensor] = None
@@ -793,8 +793,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # MERGE lockstep sweep). Must be set identically on ALL ranks (it
         # gates collective tuning behavior).
         self.tactic_autotune = os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1"
-        # TLLM_MEGAMOE_WEIGHT_SCALE_CODES=1: the routed weights' scales as exponent-offset codes, built after
-        # loading when every slot's scales are representable (weight_scale_codes.py); else this layer keeps them.
+        # The routed weights' scales as exponent-offset codes for the generation-phase kernel, built after loading
+        # when every slot's scales are representable (weight_scale_codes.py); else this layer keeps them.
         self._scale_codes: Optional[Dict[str, torch.Tensor]] = None
 
         # The FP8 shared expert runs inside the fused kernel once fuse_shared_expert succeeds.
@@ -1572,13 +1572,16 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if self.quant_method is None:
             self.create_weights()
         super().cache_derived_state()
+        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            megamoe_weight_scale_codes_supported,
+        )
+
         if (
-            os.environ.get("TLLM_MEGAMOE_WEIGHT_SCALE_CODES", "0") == "1"
-            and get_sm_version() == 107
-            and not self.tactic_autotune
-            # The scale codes and uGPU-localized weights are separate SM107 opt-ins that do not combine.
+            not self.tactic_autotune
+            # uGPU-localized weights keep their scales.
             and self._ugpu_weight_layout == "none"
             and getattr(self, "mega_fc1_weight_sf", None) is not None
+            and any(megamoe_weight_scale_codes_supported(bucket) for bucket in self._maxt_buckets)
         ):
             self._scale_codes = self._encode_scale_codes()
             if self._ep_pg is not None and self.ep_size > 1:
@@ -1591,10 +1594,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 if not all(encoded):
                     self._scale_codes = None
             if self._scale_codes is None:
-                logger.warning(
-                    f"MegaMoE-CuteDSL layer {self.layer_idx}: the routed weight scales of a rank are not all "
-                    "equal pairs of powers of two within 15 octaves, so the layer keeps them instead of "
-                    "exponent-offset codes."
+                logger.info_once(
+                    "MegaMoE-CuteDSL: a layer whose routed weight scales on some rank are not all equal pairs of "
+                    "powers of two within 15 octaves keeps them instead of exponent-offset codes (first: layer "
+                    f"{self.layer_idx}).",
+                    key="megamoe_weight_scales_kept",
                 )
 
     # Slots encoded at a time, which bounds the transient int64 nibble planes.
@@ -2414,7 +2418,6 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if (
             weight_view.fc1_scale_codes is not None
             and _S_active == 0
-            and os.environ.get("TLLM_MEGAMOE_WEIGHT_SCALE_CODES", "0") == "1"
             and launch_max_T in self._genphase_direct_input_buckets
             and megamoe_weight_scale_codes_supported(launch_max_T)
         ):
@@ -2424,8 +2427,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 fc2_scale_codes=weight_view.fc2_scale_codes,
             )
             logger.info_once(
-                "MegaMoE-CuteDSL: TLLM_MEGAMOE_WEIGHT_SCALE_CODES=1, the generation-phase kernel reads the routed "
-                "weights' scale factors as exponent-offset codes",
+                "MegaMoE-CuteDSL: the generation-phase kernel reads the routed weights' scale factors as "
+                "exponent-offset codes",
                 key="megamoe_weight_scale_codes",
             )
         # Quantization, independent staging, output clears, and host setup
