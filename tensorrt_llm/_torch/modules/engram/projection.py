@@ -23,7 +23,6 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ...cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ...kernels.blackwell.engram.packed_projection import engram_packed_projection
 from ..linear import Linear, MXFP8LinearMethod
-from ..mxfp8_cublaslt import maybe_cublaslt_mxfp8_gemm
 
 # SM107 K64 MXFP8 GEMM tactics of the context-batch WKV, in order of preference: the fastest
 # measured on [32K, 6144] x [25600, 6144]^T, then the prefill tile with the static scheduler.
@@ -152,21 +151,7 @@ class EngramFp8Projection(Linear):
         self, act: torch.Tensor, act_scale: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
         """Project E4M3 ``act [rows, in_features]`` with R128c4 UE8M0 ``act_scale`` into the BF16
-        ``out [rows, out_features]`` on SM107's K64 MXFP8 GEMM (``supports_mxfp8_k64``) or the opt-in
-        cuBLASLt route."""
-        if (
-            maybe_cublaslt_mxfp8_gemm(
-                act,
-                act_scale,
-                self.weight,
-                self.weight_scale,
-                torch.bfloat16,
-                out=out,
-                tag="engram",
-            )
-            is not None
-        ):
-            return out
+        ``out [rows, out_features]`` on SM107's K64 MXFP8 GEMM (``supports_mxfp8_k64``)."""
         runner, inputs, tactic = self._k64_tactic(act, act_scale, out)
         runner(inputs, tactic=tactic)
         return out

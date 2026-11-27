@@ -289,25 +289,14 @@ def _mxfp8_prefill_gemm_sm107(
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         out: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
-    """``act @ weight.T`` of a prefill-sized MXFP8 GEMM on SM107's CuTe DSL GEMM or the opt-in cuBLASLt
-    route (into a contiguous ``out`` when given) when the model opted ``module`` in
-    (``use_sm107_mxfp8_prefill_gemm``), else None."""
+    """``act @ weight.T`` of a prefill-sized MXFP8 GEMM on SM107's CuTe DSL GEMM (into a contiguous ``out``
+    when given) when the model opted ``module`` in (``use_sm107_mxfp8_prefill_gemm``), else None."""
     if (not getattr(module, "use_sm107_mxfp8_prefill_gemm", False)
             or not IS_CUTLASS_DSL_RUBIN_AVAILABLE or get_sm_version() != 107
             or is_torch_compiling()
             or act.shape[0] < _MXFP8_PREFILL_MIN_ROWS_SM107
             or module.dtype != torch.bfloat16):
         return None
-    from .mxfp8_cublaslt import maybe_cublaslt_mxfp8_gemm
-    output = maybe_cublaslt_mxfp8_gemm(act,
-                                       act_scale,
-                                       weight,
-                                       weight_scale,
-                                       module.dtype,
-                                       out=out,
-                                       tag="prefill")
-    if output is not None:
-        return output
     from ..custom_ops.cute_dsl_custom_ops import \
         cute_dsl_mxfp8_prefill_gemm_rubin
     return cute_dsl_mxfp8_prefill_gemm_rubin(act, weight, act_scale,
