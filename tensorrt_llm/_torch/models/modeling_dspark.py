@@ -2606,8 +2606,10 @@ class DSv4DSparkDraftModel(nn.Module):
             ]
         )
         for stage in self.mtp_layers:
-            experts = stage.mlp.experts
-            getattr(experts, "backend", experts).unfinalized_output_opt_in = True
+            # A context-only drafter's stages have no MoE.
+            mlp = getattr(stage, "mlp", None)
+            if mlp is not None:
+                getattr(mlp.experts, "backend", mlp.experts).unfinalized_output_opt_in = True
         # Shared with target; wired by the spec wrapper after construction.
         self.embed_tokens: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
