@@ -552,8 +552,9 @@ def test_fp8_block_scale_mlp_gate_up_swiglu_epilogue_matches_unfused(rows, monke
 @torch.inference_mode()
 def test_fp8_block_scale_mlp_k64_prefill_matches_deep_gemm(rows, monkeypatch):
     """SM107 K64 shared expert on prefill FP8 rows: the SwiGLU epilogue matches the tile's BF16 GEMM + silu kernel bit
-    for bit, a CUDA graph replays it exactly, the down GEMM on the plain prefill tile gives the same bits, and the
-    output matches the DeepGEMM path up to the K grouping."""
+    for bit, the down GEMM runs on the plain prefill tile with the shared expert's tile's bits, a CUDA graph replays
+    it exactly, and the output matches the DeepGEMM path up to the K grouping."""
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
         cute_dsl_mxfp8_shared_expert_gemm_rubin,
     )
@@ -594,38 +595,42 @@ def test_fp8_block_scale_mlp_k64_prefill_matches_deep_gemm(rows, monkeypatch):
     x_fp8 = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
     assert mlp._can_run_k64_prefill_fp8(x_fp8)
 
+    prefill_gemm, calls = cute_dsl_custom_ops.cute_dsl_mxfp8_prefill_gemm_rubin, []
+
+    def recording_prefill_gemm(*args):
+        output = prefill_gemm(*args)
+        calls.append((args[0].shape[0], output is not None))
+        return output
+
     h2, h2_scale = mlp._k64_gate_up_swiglu_fp8(x_fp8)
-    gate_up = cute_dsl_mxfp8_shared_expert_gemm_rubin(
-        x_fp8[0],
-        mlp.gate_up_proj.weight,
-        packed_1x128_to_r128c4(x_fp8[1], rows, hidden),
-        mlp.gate_up_proj.weight_scale_r128c4,
-    )
+    with monkeypatch.context() as capped:
+        # The reference GEMM on the shared expert's tile, which the SwiGLU epilogue also runs on.
+        capped.setattr(cute_dsl_custom_ops, "cute_dsl_mxfp8_prefill_gemm_rubin", lambda *_: None)
+        gate_up = cute_dsl_mxfp8_shared_expert_gemm_rubin(
+            x_fp8[0],
+            mlp.gate_up_proj.weight,
+            packed_1x128_to_r128c4(x_fp8[1], rows, hidden),
+            mlp.gate_up_proj.weight_scale_r128c4,
+        )
     ref, ref_scale = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
         gate_up, limit, True
     )
     assert torch.equal(h2.view(torch.uint8), ref.view(torch.uint8))
     assert torch.equal(h2_scale, ref_scale)
 
+    monkeypatch.setattr(
+        cute_dsl_custom_ops, "cute_dsl_mxfp8_prefill_gemm_rubin", recording_prefill_gemm
+    )
     out = mlp(x_fp8)
+    assert calls == [(rows, True)], "the down GEMM did not run on the prefill tile"
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = mlp(x_fp8)
     graph.replay()
     torch.testing.assert_close(captured, out, rtol=0, atol=0)
-    # The down GEMM on the plain prefill tile gives the same bits.
-    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
-
-    prefill_gemm, calls = cute_dsl_custom_ops.cute_dsl_mxfp8_prefill_gemm_rubin, []
-    monkeypatch.setattr(
-        cute_dsl_custom_ops,
-        "cute_dsl_mxfp8_prefill_gemm_rubin",
-        lambda *args: calls.append(args[0].shape[0]) or prefill_gemm(*args),
-    )
-    monkeypatch.setenv("TRTLLM_CUTEDSL_SE_DOWN_PREFILL_TILE", "1")
+    # The shared expert's tile gives the same bits.
+    monkeypatch.setattr(cute_dsl_custom_ops, "cute_dsl_mxfp8_prefill_gemm_rubin", lambda *_: None)
     torch.testing.assert_close(mlp(x_fp8), out, rtol=0, atol=0)
-    assert calls == [rows]
-    monkeypatch.delenv("TRTLLM_CUTEDSL_SE_DOWN_PREFILL_TILE")
     monkeypatch.setattr(mlp, "_can_run_k64_prefill_fp8", lambda _: False)
     deep_gemm = mlp(x_fp8)
     assert torch.isfinite(out).all()

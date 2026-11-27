@@ -50,10 +50,6 @@ except ImportError:
 # where a static grid runs a second wave.
 _DENSE_GEMM_SCHEDULER_ENV = "TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER"
 _dense_gemm_scheduler_announced = set()
-# TRTLLM_CUTEDSL_SE_DOWN_PREFILL_TILE=1 runs the prefill shared expert's down
-# GEMM on the plain SM107 prefill tile (512x256 with B reuse, no shared-memory
-# cap) instead of the shared expert's capped tile; same output bits.
-_SE_DOWN_PREFILL_TILE_ENV = "TRTLLM_CUTEDSL_SE_DOWN_PREFILL_TILE"
 
 
 def _dense_gemm_scheduler_override() -> Optional[str]:
@@ -16319,23 +16315,22 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 input: torch.Tensor, weight: torch.Tensor,
                 input_scale: torch.Tensor,
                 weight_scale: torch.Tensor) -> Optional[torch.Tensor]:
-            """BF16 ``input @ weight.T`` of MXFP8 operands with R128c4 UE8M0 scales on the prefill shared expert's tile,
-            or None when that tile does not fit the shape."""
+            """BF16 ``input @ weight.T`` of MXFP8 operands with R128c4 UE8M0 scales on the SM107 prefill tile where it
+            fits, else on the prefill shared expert's tile; None when the latter does not fit the shape."""
             if not cute_dsl_mxfp8_shared_expert_tile_fits(
                     input.shape[0], weight.shape[0], input.shape[1],
                     input.device):
                 return None
-            if os.environ.get(_SE_DOWN_PREFILL_TILE_ENV, "0") == "1":
-                output = cute_dsl_mxfp8_prefill_gemm_rubin(
-                    input, weight, input_scale, weight_scale,
-                    _get_mxfp8_gemm_alpha(input.device))
-                if output is not None:
-                    return output
+            alpha = _get_mxfp8_gemm_alpha(input.device)
+            output = cute_dsl_mxfp8_prefill_gemm_rubin(input, weight,
+                                                       input_scale,
+                                                       weight_scale, alpha)
+            if output is not None:
+                return output
             inputs = [
                 input, weight,
                 input_scale.view(torch.uint8),
-                weight_scale.view(torch.uint8),
-                _get_mxfp8_gemm_alpha(input.device)
+                weight_scale.view(torch.uint8), alpha
             ]
             return _se_prefill_runner()(inputs, tactic=_SE_PREFILL_TACTIC_SM107)
 
