@@ -4153,9 +4153,6 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         # which the FFN boundary can produce alongside the BF16 router input. An AWQ/ARC
         # pre-quant scale must apply before that quantization, so those MoEs take BF16.
         nvfp4_moe = self.model_config.moe_backend in ("CUTEDSL", "CUTEDSL_FC12", "TRTLLM")
-        # A split FFN boundary also writes the separate shared expert's FP8 1x128 input, which it
-        # would otherwise quantize itself; TRTLLM_V41_SPLIT_SHARED_FP8=0 turns that off for A/B.
-        split_fp8 = os.environ.get("TRTLLM_V41_SPLIT_SHARED_FP8", "1").lower() not in ("0", "false")
         leaves_pulled = False
         for idx, layer in enumerate(layers):
             layer._moe_nvfp4_input = (
@@ -4166,7 +4163,9 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             layer._shared_fp8_1x128 = layer._moe_nvfp4_input and _shared_expert_takes_fp8_1x128(
                 layer.mlp
             )
-            layer._split_shared_fp8 = split_fp8 and _shared_expert_takes_fp8_1x128(layer.mlp)
+            # A split FFN boundary also writes the separate shared expert's FP8 1x128 input, which it
+            # would otherwise quantize itself.
+            layer._split_shared_fp8 = _shared_expert_takes_fp8_1x128(layer.mlp)
             layer._v41_defer_post_mapping = defer_ok and (
                 idx + 1 < len(layers) or not self.model.disagg_context_only
             )
