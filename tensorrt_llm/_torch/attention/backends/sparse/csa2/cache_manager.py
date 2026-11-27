@@ -337,6 +337,8 @@ class CSA2CacheManager(KVCacheManagerV2):
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     # _can_commit_generation_blocks only narrows the base's.
     _narrows_generation_commit = True
+    # Cold PRIVATE pool groups hold the live caches' pages only; the reusable groups take the rest.
+    _cold_private_live = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:

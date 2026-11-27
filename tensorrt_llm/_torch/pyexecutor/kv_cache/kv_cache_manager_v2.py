@@ -2395,6 +2395,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _planned_donation: Optional[RemoteCacheConfig] = None
     # True while a __init__ wrapped by _withdraws_remote_donation_on_error runs.
     _guarding_construction: bool = False
+    # With a cold tier, size the cold PRIVATE pool groups to the live caches (_cold_private_batch).
+    _cold_private_live: bool = False
     # Filled lazily by _cold_pool_group_membership(); the grouping is fixed after construction.
     # Declared on the class so it is present even when an instance is built without running __init__.
     _cold_pool_group_membership_cache: Optional[tuple[tuple[int, frozenset[int]], ...]] = None
@@ -5030,17 +5032,11 @@ class KVCacheManagerV2(BaseResourceManager):
             reuse_policy=layer.reuse_policy,
         )
 
-    def _cold_private_batch(
-        self, kv_cache_config: KvCacheConfig, cache_tiers: List[CacheTierConfig]
-    ) -> Optional[BatchDesc]:
-        """Every live cache at its widest windows, for TLLM_KVCM2_COLD_PRIVATE_LIVE=1 with a cold tier."""
-        if os.environ.get("TLLM_KVCM2_COLD_PRIVATE_LIVE") != "1" or len(cache_tiers) < 2:
+    def _cold_private_batch(self, cache_tiers: List[CacheTierConfig]) -> Optional[BatchDesc]:
+        """Every live cache at its widest windows, the bound of the cold PRIVATE pool groups; None
+        unless ``_cold_private_live`` is set and there is a cold tier."""
+        if not self._cold_private_live or len(cache_tiers) < 2:
             return None
-        if kv_cache_config.enable_kv_pool_rebalance:
-            raise ValueError(
-                "TLLM_KVCM2_COLD_PRIVATE_LIVE=1 does not support "
-                "kv_cache_config.enable_kv_pool_rebalance"
-            )
         block = self._ledger_tokens_per_block
         # Capacity at the first token of a block: every sliding window then spans its most blocks.
         capacity = (self.max_seq_len + self._kv_alloc_extra_tokens - 1) // block * block + 1
@@ -5239,7 +5235,7 @@ class KVCacheManagerV2(BaseResourceManager):
             layers=layer_configs,
             typical_step=typical_step,
             constraints=constraints,
-            cold_private_batch=self._cold_private_batch(kv_cache_config, cache_tiers),
+            cold_private_batch=self._cold_private_batch(cache_tiers),
             max_util_for_resume=kv_cache_config.max_util_for_resume,
             # self, not kv_cache_config: __init__ may have forced this off for a
             # manager whose pools cannot take a mid-block prefix. Re-reading the
