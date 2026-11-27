@@ -1213,6 +1213,17 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
         torch.cuda.synchronize()
         return [output.clone(), metadata.csa2_indices[0].clone(), *(p.clone() for p in pools)]
 
+    def assert_same(actual, expected):
+        # The packed arm folds the q-norm into the Q GEMMs: the output agrees to that fold's rounding.
+        torch.testing.assert_close(
+            actual[0].float(),
+            expected[0].float(),
+            rtol=0,
+            atol=5e-2 * expected[0].abs().max().item(),
+        )
+        for got, want in zip(actual[1:], expected[1:]):
+            assert torch.equal(got, want)
+
     with flashinfer_mxfp8_decode_graph_capture():
         with flashinfer_mxfp8_autotune():
             run(True)
@@ -1226,8 +1237,7 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
             packed_queries.clear()
             actual = observe(run(True))
             assert packed_queries == [False] and 4 in side_streams
-            for got, want in zip(actual, expected):
-                assert torch.equal(got, want)
+            assert_same(actual, expected)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = run(True)
@@ -1238,8 +1248,7 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
             graph.replay()
             actual = observe(captured)
             expected = observe(run(False))
-            for got, want in zip(actual, expected):
-                assert torch.equal(got, want)
+            assert_same(actual, expected)
     torch.cuda.synchronize()
 
 
@@ -4454,3 +4463,157 @@ def test_inverse_rope_mxfp8_rows_past_int32_offsets():
         full = unswizzle(scales.view(groups, sf_rows, depth // 32)[group])[rows - 2 : rows]
         alone = unswizzle(tail_scales.view(groups, 128, depth // 32)[group])[:2]
         assert torch.equal(full, alone)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_swa_and_reuse_rows_release_direct_decode_after_wait(monkeypatch):
+    """Decode steps of a SWA, a Full and a Reuse layer whose SWA / Reuse row writes release the decode
+    after their own PDL wait give the cache bytes and outputs of writes released at their end."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.modules.linear import (
+        flashinfer_mxfp8_autotune,
+        flashinfer_mxfp8_decode_graph_capture,
+    )
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("The early release runs on SM100/SM103")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    torch.manual_seed(953)
+    layout = CSA2Layout((0, 2, 2), (1,), (1,), index_topk=2, window_size=4)
+    assert [layout.layer(i).mode for i in range(3)] == [
+        CSA2Mode.SWA,
+        CSA2Mode.FULL,
+        CSA2Mode.REUSE,
+    ]
+    manager = CSA2CacheManager(
+        KvCacheConfig(
+            enable_block_reuse=False,
+            max_gpu_total_bytes=128 << 20,
+            enable_swa_scratch_reuse=True,
+            dtype="fp8",
+        ),
+        CacheType.SELFKONLY,
+        num_layers=3,
+        tokens_per_block=128,
+        max_seq_len=128,
+        max_batch_size=1,
+        max_input_len=4,
+        max_num_tokens=8,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=128,
+        layout=layout,
+    )
+    request = LlmRequest(
+        request_id=43,
+        max_new_tokens=4,
+        input_tokens=[1, 2, 3, 4],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    assert manager.prepare_context(request)
+    assert manager.resize_context(request, request.context_chunk_size)
+    manager._stream.synchronize()
+    try:
+        aux_stream = torch.cuda.Stream()
+        models = [
+            _native_model(
+                aux_stream=aux_stream, layout=layout, kv_cache_dtype="fp8", layer_idx=layer
+            )[0]
+            for layer in range(3)
+        ]
+        for model in models:
+            for linear in (model.wq_a, model.wq_b, model.wkv):
+                linear.quant_method.tune_mxfp8_backends = True
+        monkeypatch.setattr(csa2_module, "do_multi_stream", lambda: True)
+        # Whether each row write's compiled kernel releases its dependent early.
+        releases = []
+        launch = kernel._launch
+        monkeypatch.setattr(
+            kernel,
+            "_launch",
+            lambda key, *args: (key[0] == "quantize" and releases.append(key[4]))
+            or launch(key, *args),
+        )
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=1, max_num_tokens=8, kv_cache_manager=manager
+        )
+        metadata.request_ids = [request.py_request_id]
+        metadata.num_contexts = 1
+        metadata.prompt_lens = [4]
+        metadata.seq_lens = torch.tensor([1], dtype=torch.int32, device="cpu")
+        hidden = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+        metadata.prepare()
+        for model in models:
+            model(hidden, metadata.csa2_positions, metadata)
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[1])
+        metadata.num_contexts = 0
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        positions = metadata.csa2_positions
+        pools = [manager.get_swa_buffer(layer) for layer in range(3)]
+        pools += [manager.get_main_buffer(1), manager.get_index_pages(1)]
+        torch.cuda.synchronize()
+        base = [pool.clone() for pool in pools]
+
+        resolve = csa2_backend.CSA2TrtllmAttention._resolve_sparse_inputs
+
+        def resolve_released_at_end(self, count, forward_args, *, release_after_wait=False):
+            return resolve(self, count, forward_args)
+
+        def run(release):
+            monkeypatch.setattr(
+                csa2_backend.CSA2TrtllmAttention,
+                "_resolve_sparse_inputs",
+                resolve if release else resolve_released_at_end,
+            )
+            for pool, saved in zip(pools, base):
+                pool.copy_(saved)
+            metadata.reset_routing()
+            releases.clear()
+            return [model(hidden, positions, metadata) for model in models]
+
+        def observe(outputs):
+            torch.cuda.synchronize()
+            return [*(output.clone() for output in outputs), *(pool.clone() for pool in pools)]
+
+        with flashinfer_mxfp8_decode_graph_capture():
+            with flashinfer_mxfp8_autotune():
+                run(True)
+            for _ in range(2):
+                hidden.normal_()
+                expected = observe(run(False))
+                assert releases == [False] * 3
+                actual = observe(run(True))
+                # The SWA and Reuse writes release early; the Full layer's releases at its end.
+                assert releases == [True, False, True]
+                for got, want in zip(actual, expected):
+                    assert torch.equal(got, want)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = run(True)
+            for sign in (-1.0, 1.0):
+                hidden.mul_(sign)
+                for pool, saved in zip(pools, base):
+                    pool.copy_(saved)
+                graph.replay()
+                actual = observe(captured)
+                expected = observe(run(False))
+                for got, want in zip(actual, expected):
+                    assert torch.equal(got, want)
+        torch.cuda.synchronize()
+    finally:
+        manager.free_resources(request)
+        manager.shutdown()
