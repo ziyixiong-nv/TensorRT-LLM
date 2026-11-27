@@ -1217,8 +1217,6 @@ _TP_ATTN_ROW_LIMIT = 64
 _BACKFILL_CONTIG_MIN_ROWS = 64
 # "0" skips the stage-0 token table, freeing its device memory (stage 0 runs its projections).
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
-# "0" projects every stage-0 row of the batched draft instead of keeping the noise token's rows.
-_STAGE0_NOISE_ROWS_ENV = "TRTLLM_DSPARK_STAGE0_NOISE_ROWS"
 # Rows up to which the draft's wo_b can run inside the all-reduce boundary.
 _OB_BOUNDARY_MAX_ROWS = 16
 
@@ -2798,10 +2796,8 @@ class DSv4DSparkDraftModel(nn.Module):
             coefficients=stage.hc_attn.lagged_coefficients,
         )
 
-    def _stage0_noise_rows(self) -> Optional[DSparkNoiseRows]:
+    def _stage0_noise_rows(self) -> DSparkNoiseRows:
         """Stage 0's noise-token projections for the batched attention-DP draft."""
-        if os.environ.get(_STAGE0_NOISE_ROWS_ENV, "1") != "1":
-            return None
         rows = getattr(self, "_noise_rows", None)
         if rows is None:
             max_gens = getattr(self.model_config, "max_batch_size", None) or 1
