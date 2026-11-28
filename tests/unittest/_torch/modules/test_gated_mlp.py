@@ -253,7 +253,7 @@ def test_deepseek_dense_layer_enables_locality_domain_bf16_mlp(
 @pytest.mark.parametrize("rows", [6, 12])
 @pytest.mark.parametrize("backend", ["deep_gemm", "cute_dsl", "disable_deep_gemm"])
 @torch.inference_mode()
-def test_fp8_block_scale_mlp_small_m_matches_deep_gemm(rows, backend):
+def test_fp8_block_scale_mlp_small_m_matches_deep_gemm(rows, backend, monkeypatch):
     """A tuned shared-expert-sized FP8 MLP is at least as close to the exact product as its
     untuned forward."""
     from tensorrt_llm._torch.autotuner import AutoTuner, autotune
@@ -267,6 +267,11 @@ def test_fp8_block_scale_mlp_small_m_matches_deep_gemm(rows, backend):
         torch.cuda.get_device_capability() != (10, 7) or not IS_CUTLASS_DSL_RUBIN_AVAILABLE
     ):
         pytest.skip("The CuTe DSL candidate requires Rubin helpers on SM107")
+    if backend != "deep_gemm":
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLMXFP8RubinLinear
+
+        # The reference models correctly rounded GEMM outputs; split-K adds BF16 partials.
+        monkeypatch.setattr(CuteDSLMXFP8RubinLinear, "split_k_candidates", (1,))
     torch.manual_seed(0)
     hidden, intermediate = 5120, 1152
     config = ModelConfig(
