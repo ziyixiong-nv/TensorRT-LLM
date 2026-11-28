@@ -1577,10 +1577,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
 
         if (
-            not self.tactic_autotune
+            getattr(self, "mega_fc1_weight_sf", None) is not None
+            and not self.tactic_autotune
             # uGPU-localized weights keep their scales.
             and self._ugpu_weight_layout == "none"
-            and getattr(self, "mega_fc1_weight_sf", None) is not None
             and any(megamoe_weight_scale_codes_supported(bucket) for bucket in self._maxt_buckets)
         ):
             self._scale_codes = self._encode_scale_codes()
