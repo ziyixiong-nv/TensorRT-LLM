@@ -1206,13 +1206,18 @@ def test_deep_ep_adapter_free_cache_miss_rejected_during_capture(
     ],
 )
 def test_scheduler_selects_cutedsl_deep_ep_direct_metadata(
-    disabled: bool, supports_post_quant: bool, expected: bool
+    monkeypatch: pytest.MonkeyPatch, disabled: bool, supports_post_quant: bool, expected: bool
 ) -> None:
+    sm_version = "tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4.get_sm_version"
+    monkeypatch.setattr(sm_version, lambda: 100)
     backend = TrtllmCutedslGroupedGemmNvfp4Impl.__new__(TrtllmCutedslGroupedGemmNvfp4Impl)
     backend.disable_deep_ep_direct_metadata = disabled
     backend.use_fused_finalize = True
     backend._weights_created = True
     assert backend.can_use_deep_ep_direct_metadata(supports_post_quant) is expected
+    # The SM107 grouped GEMM has no count-native variant.
+    monkeypatch.setattr(sm_version, lambda: 107)
+    assert backend.can_use_deep_ep_direct_metadata(supports_post_quant) is False
 
 
 @pytest.mark.cpu_only
@@ -1257,8 +1262,11 @@ def test_cutedsl_direct_metadata_request_fails_without_fused_finalize() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("disabled,expected", [(False, True), (True, False)])
 def test_scheduler_threads_deep_ep_expert_metadata_to_cutedsl(
-    disabled: bool, expected: bool
+    monkeypatch: pytest.MonkeyPatch, disabled: bool, expected: bool
 ) -> None:
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4.get_sm_version", lambda: 100
+    )
     recv_expert_count = torch.tensor([3, 0, 5], dtype=torch.int32)
     expert_capacity = 8
     comm = DeepEPLowLatency.__new__(DeepEPLowLatency)
