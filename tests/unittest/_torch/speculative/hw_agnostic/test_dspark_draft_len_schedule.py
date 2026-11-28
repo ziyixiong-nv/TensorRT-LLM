@@ -241,6 +241,10 @@ def test_managed_pages_remain_complete_across_five_zero_five_draft_steps():
     worker = _worker(worker_cls=DSv41DSparkWorker)
     worker.spec_config.max_draft_len = 5
     worker._context_kv_only = False
+    # DSv41DSparkWorker.__init__ defaults off SM107.
+    worker._stage_side = False
+    worker._draft_rings = None
+    worker._paged_ahead = None
     worker._ctx_len[:2] = torch.tensor([10, 20])
     worker._position_initialized[:2] = True
     worker._kv_windows = None
