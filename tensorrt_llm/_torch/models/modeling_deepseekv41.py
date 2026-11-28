@@ -2148,10 +2148,10 @@ class DeepseekV41Model(DeepseekV4Model):
         from ..attention.backends.sparse.csa2.metadata import csa2_side_stream
 
         if (
-            self.model_config.mapping.enable_attention_dp
-            or not do_multi_stream()
+            not do_multi_stream()
             or is_in_breakable_cuda_graph()
             or not isinstance(attn_metadata, CSA2TrtllmMetadata)
+            or self.model_config.mapping.enable_attention_dp
             or attn_metadata.num_ctx_tokens != 0
             or attn_metadata.num_tokens == 0
         ):
