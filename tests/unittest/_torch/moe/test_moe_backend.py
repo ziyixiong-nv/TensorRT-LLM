@@ -895,11 +895,13 @@ def test_fp4_block_scale_moe_decode_tuning(
         runner = FP4BlockScaleMoERunner(
             512, 10, None, None, 512, 0, 64, None, 1, do_finalize, 0, decode_tuning=decode_tuning
         )
-        assert runner.unique_id() == (
-            (10, 512, 64, 0)
-            + ((True, do_finalize) if decode_tuning else ())
-            + (512, False, 1, None, None, "random")
-        )
+        kernel_key = (10, 512, 64, 0) + ((True, do_finalize) if decode_tuning else ())
+        routing_key = (512, False, 1, None, None, "random")
+        monkeypatch.setattr(trtllm_gen_custom_ops, "get_sm_version", lambda: 100)
+        assert runner.unique_id() == kernel_key + routing_key
+        # SM107 tunes decode-sized calls over tile-8 tactics only and keys them apart.
+        monkeypatch.setattr(trtllm_gen_custom_ops, "get_sm_version", lambda: 107)
+        assert runner.unique_id() == kernel_key + ("decode_tile8",) + routing_key
 
 
 @pytest.mark.cpu_only
@@ -2149,6 +2151,8 @@ def test_cutedsl_finalize_weights_once_with_the_router_weight_on_the_input(leaf_
         comm_plan=SimpleNamespace(
             moe_output=None,
             enable_alltoall=False,
+            moe_output_zeroed=False,
+            fc2_row_map=None,
             recv_expert_count=None,
             deep_ep_expert_capacity=None,
             use_deep_ep_direct_metadata=False,
