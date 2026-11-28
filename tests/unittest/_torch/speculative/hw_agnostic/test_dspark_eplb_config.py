@@ -76,6 +76,7 @@ def _model_config(lb_config=None, num_hidden_layers=NUM_HIDDEN_LAYERS):
         max_seq_len=8192,
         use_low_precision_moe_combine=False,
         megamoe_fuse_shared_expert=False,
+        use_cuda_graph=False,
         pretrained_config=SimpleNamespace(num_hidden_layers=num_hidden_layers),
     )
 
@@ -262,7 +263,6 @@ def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch):
         moe_backend=None,
         moe_tactic=None,
     )
-    model_config.use_cuda_graph = False
     draft_config = SimpleNamespace(pretrained_config=SimpleNamespace(model_type="deepseek_v4"))
     built = SimpleNamespace(dspark_model=SimpleNamespace())
     draft_cls = Mock(return_value=built)
