@@ -7149,6 +7149,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # the cache joined. Adapters that need separate host tables must snapshot
             # the Batch's rows before those tables are consumed.
             return
+        if not self.num_pools:
+            return
         index = self.index_mapper.get_index(request_id)
         for beam_idx in range(int(kv_cache.beam_width)):
             views = self._page_index_views(index * self.max_beam_width + beam_idx)
