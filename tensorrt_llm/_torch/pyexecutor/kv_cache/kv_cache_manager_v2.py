@@ -11150,7 +11150,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.kv_cache_type == CacheTypeCpp.CROSS:
                 # The first decoder context writes the entire encoder K/V,
                 # independently of the decoder's context chunk boundaries.
-                self._advance_context_history(req, kv_cache, req.encoder_output_len)
+                self._resize_context_history(req, kv_cache, req.encoder_output_len)
                 kv_cache.enable_swa_scratch_reuse = False
                 continue
             should_block_reuse = (
