@@ -1725,6 +1725,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def handle_errors_synced(self) -> bool:
         return False
 
+    def set_fleet_retiring_gen_receives(self, any_rank_retiring: bool) -> None:
+        return None
+
     def admit(self, fitting_gen_init: List[LlmRequest]) -> Tuple[List[LlmRequest], bool]:
         return fitting_gen_init, False
 
