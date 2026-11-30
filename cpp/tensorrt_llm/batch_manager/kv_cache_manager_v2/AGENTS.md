@@ -450,7 +450,11 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   for the constraint floors. The region owner computes the count, including the
   headroom `KvCache::resume()` needs below `maxUtilForResume`; the group is the
   region's alone because that gate reads each pool group's utilization. Cold
-  tiers are sized as before.
+  tiers are sized as before, except that `coldPrivateBatch` fixes each cold
+  PRIVATE pool group at that batch's PRIVATE pages when they are below its ratio
+  share (`mColdFixedSlots`, per level). A suspended cache's PRIVATE pages are
+  HELD and cannot leave the last level, so the batch must cover every live
+  cache; `needAdjustment()` and `adjust()` throw while such a group exists.
 - `NodeRef` is a stable `std::list` iterator, but only within the exact
   `LRUEvictionPolicy` that issued it. Iterators from different lists are not
   comparable or interchangeable.

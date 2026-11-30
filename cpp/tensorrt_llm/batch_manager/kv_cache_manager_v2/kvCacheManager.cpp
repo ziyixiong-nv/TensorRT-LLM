@@ -23,6 +23,7 @@
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -46,6 +47,12 @@ static double nowSeconds()
                std::chrono::steady_clock::now().time_since_epoch())
                                    .count())
         / 1e6;
+}
+
+//! A rebalance targets every cold group's ratio share, which a fixed cold PRIVATE group never returns to.
+static void checkRebalanceSupported(StorageManager const& storage)
+{
+    TLLM_CHECK_WITH_INFO(!storage.hasColdFixedSlots(), "KV pool rebalancing is not supported with cold_private_batch");
 }
 
 // ---------------------------------------------------------------------------
@@ -89,8 +96,8 @@ std::vector<int> PageIndexConverter::operator()(std::vector<int> const& baseIndi
                 totalOffset += appliedLayerOffset % scratchPages;
             }
             int slotIdx = totalOffset / scale;
-            TLLM_CHECK_DEBUG_WITH_INFO(slotIdx < scratchSlots.size(), "Scratch slot %d past the %d the range describes",
-                slotIdx, scratchSlots.size());
+            KVCM2_CHECK_DEBUG_WITH_INFO(slotIdx < scratchSlots.size(),
+                "Scratch slot %d past the %d the range describes", slotIdx, scratchSlots.size());
             int slotId = scratchSlots[slotIdx];
             int offset = totalOffset % scale;
             index = slotId * scale + (crossesSlots ? offset : (offset + appliedLayerOffset) % scale);
@@ -141,10 +148,10 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     mRadixTree = std::make_shared<BlockRadixTree>(mLifeCycles, mConfig.tokensPerBlock, mEventSink);
 
     StorageConfig storageConfig = createStorageConfig(mConfig);
-    mStorage
-        = std::make_shared<StorageManager>(mLifeCycles, storageConfig, mConfig.tokensPerBlock, std::move(coldPageCodec),
-            mConfig.swaScratchReuse, mConfig.typicalStep, mConfig.constraints, mConfig.initialPoolRatio, mEventSink,
-            mConfig.maxUtilForResume, mConfig.coldTierOffloadMinPriority, mConfig.coldTypicalStep, mConfig.enableStats);
+    mStorage = std::make_shared<StorageManager>(mLifeCycles, storageConfig, mConfig.tokensPerBlock,
+        std::move(coldPageCodec), mConfig.swaScratchReuse, mConfig.typicalStep, mConfig.constraints,
+        mConfig.initialPoolRatio, mEventSink, mConfig.maxUtilForResume, mConfig.coldTierOffloadMinPriority,
+        mConfig.coldTypicalStep, mConfig.enableStats, mConfig.coldPrivateBatch);
     // The context the storage above lives in; teardown pushes it on threads that have none.
     cuCheck(cuCtxGetCurrent(&mCudaContext));
     TLLM_CHECK_WITH_INFO(mCudaContext != nullptr, "KVCacheManagerV2 requires a current CUDA context");
@@ -494,7 +501,7 @@ void KvCacheManager::shutdown()
     }
     _checkNoLivingKvCaches("shutdown()");
     clearReusableBlocks();
-    TLLM_CHECK_DEBUG(mStorage);
+    KVCM2_CHECK_DEBUG(mStorage);
 
     // Post-condition: after clearing all reusable blocks and with no active KvCaches,
     // no evictable pages should remain.
@@ -502,7 +509,7 @@ void KvCacheManager::shutdown()
     {
         for (PoolGroupIndex pgIdx{0}; pgIdx < lvl.numPoolGroups(); ++pgIdx)
         {
-            TLLM_CHECK_DEBUG(lvl.controller.numEvictablePages(pgIdx) == 0);
+            KVCM2_CHECK_DEBUG(lvl.controller.numEvictablePages(pgIdx) == 0);
         }
     }
 
@@ -524,7 +531,7 @@ void KvCacheManager::clearReusableBlocks()
     TLLM_CHECK_WITH_INFO(unsafe == 0,
         "clear_reusable_blocks() with %zu KV cache(s) still open; close them (or drain the engine) first",
         static_cast<size_t>(unsafe));
-    TLLM_CHECK_DEBUG(mRadixTree);
+    KVCM2_CHECK_DEBUG(mRadixTree);
     mRadixTree->clear();
     ++mReuseStateVersion;
 }
@@ -1546,7 +1553,7 @@ void KvCacheManager::commitConnectorReusedBlocks(ConnectorReusedBlocksByLifeCycl
 {
     for (auto const& [lifeCycle, numBlocks] : byLifeCycle)
     {
-        TLLM_CHECK_DEBUG(numBlocks >= 0);
+        KVCM2_CHECK_DEBUG(numBlocks >= 0);
         if (numBlocks != 0)
         {
             mIterConnectorReusedBlocks[lifeCycle] += numBlocks;
@@ -1584,7 +1591,7 @@ void KvCacheManager::recordRequestResumed()
 
 void KvCacheManager::recordDiskPrefetchBlocks(int64_t numBlocks)
 {
-    TLLM_CHECK_DEBUG(numBlocks >= 0);
+    KVCM2_CHECK_DEBUG(numBlocks >= 0);
     if (!mConfig.enableStats)
     {
         return;
@@ -1602,7 +1609,7 @@ int64_t KvCacheManager::getAndResetIterationDiskPrefetchBlocks()
 
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)
 {
-    TLLM_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));
+    KVCM2_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));
     if (!mConfig.enableStats)
     {
         return;
@@ -1620,7 +1627,7 @@ CountsByLevel KvCacheManager::getAndResetIterationCachedTokensByLevel()
 
 void KvCacheManager::commitConnectorCachedTokens(int64_t numTokens)
 {
-    TLLM_CHECK_DEBUG(numTokens >= 0);
+    KVCM2_CHECK_DEBUG(numTokens >= 0);
     if (!mConfig.enableStats)
     {
         return;
@@ -1789,7 +1796,7 @@ std::vector<BufferId> KvCacheManager::allBufferIds() const
 int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) const
 {
     auto const apiLock = lockShared();
-    TLLM_CHECK_DEBUG(batchSize > 0);
+    KVCM2_CHECK_DEBUG(batchSize > 0);
     int tokPerBlock = tokensPerBlock();
     PoolGroupIndex numPg = mStorage->numPoolGroups();
     auto const& lcs = mLifeCycles;
@@ -1821,7 +1828,7 @@ int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) 
     auto minSlots = getNumSlots(1);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
     {
-        TLLM_CHECK_DEBUG(minSlots[pgIdx] >= 0);
+        KVCM2_CHECK_DEBUG(minSlots[pgIdx] >= 0);
         SlotCount const reservedSlots = minSlots[pgIdx] * (batchSize - 1);
         remainingSlots[pgIdx] -= reservedSlots;
         if (remainingSlots[pgIdx] < 0)
@@ -1835,7 +1842,7 @@ int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) 
         auto needed = getNumSlots(numBlocks * tokPerBlock);
         for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
         {
-            TLLM_CHECK_DEBUG(needed[pgIdx] >= 0);
+            KVCM2_CHECK_DEBUG(needed[pgIdx] >= 0);
             if (needed[pgIdx] > remainingSlots[pgIdx])
             {
                 return false;
@@ -1890,7 +1897,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherLa
 
     for (KvCache* kvc : mLivingKvCaches)
     {
-        TLLM_CHECK_DEBUG(kvc->status() == KvCache::Status::SUSPENDED);
+        KVCM2_CHECK_DEBUG(kvc->status() == KvCache::Status::SUSPENDED);
         for (auto const& sb : kvc->blocks())
         {
             for (auto const& beamPages : sb.pages)
@@ -1902,7 +1909,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherLa
                     {
                         continue;
                     }
-                    TLLM_CHECK_DEBUG_WITH_INFO(std::holds_alternative<SharedPtr<PageHolder>>(beamPages[lc]),
+                    KVCM2_CHECK_DEBUG_WITH_INFO(std::holds_alternative<SharedPtr<PageHolder>>(beamPages[lc]),
                         "Non-null holder must be PageHolder in suspended state");
                     auto const& pg = blockPageGetPage(beamPages[lc]);
                     if (!pg)
@@ -1910,9 +1917,9 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherLa
                         continue;
                     }
                     // Mirrors Python assertions for invariant checking.
-                    TLLM_CHECK_DEBUG_WITH_INFO(
+                    KVCM2_CHECK_DEBUG_WITH_INFO(
                         pg->status() == PageStatus::HELD, "Page in suspended KvCache must be HELD");
-                    TLLM_CHECK_DEBUG_WITH_INFO((pg->scheduledForEviction() == (pg->cacheLevel != lastLevel)),
+                    KVCM2_CHECK_DEBUG_WITH_INFO((pg->scheduledForEviction() == (pg->cacheLevel != lastLevel)),
                         "Eviction scheduling invariant violated");
                     if (pg->scheduledForEviction())
                     {
@@ -2020,7 +2027,7 @@ bool KvCacheManager::_needAdjustment(CacheLevel level) const
     float const tolerance = mConfig.poolRebalance.ratioTolerance;
     for (PoolGroupIndex pgIdx{0}; pgIdx < target.size() && pgIdx < current.size(); ++pgIdx)
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(current[pgIdx] > 0.f && target[pgIdx] > 0.f, "ratios must not be zero");
+        KVCM2_CHECK_DEBUG_WITH_INFO(current[pgIdx] > 0.f && target[pgIdx] > 0.f, "ratios must not be zero");
         float ratio = target[pgIdx] / current[pgIdx];
         // Symmetric in target vs current: compare the larger of the two ratios, so the test
         // does not depend on which side has drifted.
@@ -2033,6 +2040,7 @@ bool KvCacheManager::_needAdjustment(CacheLevel level) const
 bool KvCacheManager::needAdjustment() const
 {
     auto const apiLock = lockShared();
+    checkRebalanceSupported(*mStorage);
     if (mNumSampledKvCaches < mConfig.poolRebalance.minSampledKvCaches)
         return false;
     double now = nowSeconds();
@@ -2047,6 +2055,7 @@ void KvCacheManager::adjust()
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for pool adjustment");
+    checkRebalanceSupported(*mStorage);
     for (KvCache* kvc : mLivingKvCaches)
         TLLM_CHECK_WITH_INFO(kvc->status() == KvCache::Status::SUSPENDED,
             "level adjustment requires every KvCache to be SUSPENDED: _adjustLevel may "

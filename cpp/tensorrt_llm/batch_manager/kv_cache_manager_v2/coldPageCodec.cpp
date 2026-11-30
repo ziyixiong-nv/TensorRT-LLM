@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/coldPageCodec.h"
 #include "kv_cache_manager_v2/batchedPageCopy.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "tensorrt_llm/common/logger.h"
 
@@ -221,7 +222,7 @@ private:
         // sanity check on the host-array path, where the scan happens to be cheap and possible.
         if (mCopier.pageIndexLocation() == PageIndexLocation::kHost)
         {
-            TLLM_CHECK_DEBUG(std::all_of(pageIndices, pageIndices + numBasePages,
+            KVCM2_CHECK_DEBUG(std::all_of(pageIndices, pageIndices + numBasePages,
                 [](PageIndexPair const& pair) { return pair.dst >= 0 && pair.src >= 0; }));
         }
 

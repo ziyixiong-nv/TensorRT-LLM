@@ -38,14 +38,16 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
   list(APPEND SHA256_SRCS ${SHA256_ARM_SHANI})
 endif()
 
+# common.cpp defines gDebug, which the package headers read, so it goes with the
+# library every package user links.
 set(KV_CACHE_HOST_MEMORY_SRCS
+    kv_cache_manager_v2/common.cpp
     kv_cache_manager_v2/utils/hostMem.cpp
     kv_cache_manager_v2/utils/hostMemBacking.cpp
     kv_cache_manager_v2/utils/staticHostMem.cpp
     kv_cache_manager_v2/utils/poison.cpp)
 
 set(KV_CACHE_MANAGER_V2_SRCS
-    kv_cache_manager_v2/common.cpp
     kv_cache_manager_v2/config.cpp
     kv_cache_manager_v2/cudaVirtMem.cpp
     kv_cache_manager_v2/localityDomain.cpp

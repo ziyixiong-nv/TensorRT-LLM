@@ -18,6 +18,7 @@
 #pragma once
 
 #include "kv_cache_manager_v2/stats.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
@@ -135,9 +136,9 @@ public:
         {
             return false;
         }
-        TLLM_CHECK_DEBUG(lookupTokens > 0);
-        TLLM_CHECK_DEBUG(0 <= reusedTokens && reusedTokens <= lookupTokens);
-        TLLM_CHECK_DEBUG(tokensPerBlock > 0);
+        KVCM2_CHECK_DEBUG(lookupTokens > 0);
+        KVCM2_CHECK_DEBUG(0 <= reusedTokens && reusedTokens <= lookupTokens);
+        KVCM2_CHECK_DEBUG(tokensPerBlock > 0);
 
         bool const isHit = reusedTokens > 0;
         SsmSnapshotIterationStatsDelta delta;
@@ -231,7 +232,7 @@ public:
             }
             else
             {
-                TLLM_CHECK_DEBUG(removedEnd == segment.blockEnd);
+                KVCM2_CHECK_DEBUG(removedEnd == segment.blockEnd);
                 segment.blockEnd = removedBegin;
             }
             --index;
@@ -300,13 +301,13 @@ public:
         {
             return;
         }
-        TLLM_CHECK_DEBUG(level < mCachedTokensByLevel.size());
+        KVCM2_CHECK_DEBUG(level < mCachedTokensByLevel.size());
         if (level >= mCachedTokensByLevel.size())
         {
             return;
         }
         auto& count = mCachedTokensByLevel.at(level);
-        TLLM_CHECK_DEBUG(maxTokens >= 0);
+        KVCM2_CHECK_DEBUG(maxTokens >= 0);
         count = std::min(count, maxTokens);
     }
 
@@ -319,7 +320,7 @@ public:
     // cache level. Manager-global like the attribution above, for the same reason.
     bool recordConnectorCachedTokens(int64_t numTokens)
     {
-        TLLM_CHECK_DEBUG(numTokens >= 0);
+        KVCM2_CHECK_DEBUG(numTokens >= 0);
         if (numTokens <= 0)
         {
             return false;
@@ -372,7 +373,7 @@ private:
         {
             return;
         }
-        TLLM_CHECK_DEBUG(lifeCycle.has_value());
+        KVCM2_CHECK_DEBUG(lifeCycle.has_value());
         auto const it = mConnectorReusedBlocksByLifeCycle.try_emplace(*lifeCycle, 0).first;
         it->second += numBlocks;
         if (it->second == 0)
@@ -391,7 +392,7 @@ private:
         mRequestStats.add(delta.requestStats);
         if (!delta.iterationStats.empty())
         {
-            TLLM_CHECK_DEBUG(delta.lifeCycle.has_value());
+            KVCM2_CHECK_DEBUG(delta.lifeCycle.has_value());
             mIterationStatsByLifeCycle[*delta.lifeCycle].add(delta.iterationStats);
         }
         addConnectorReusedBlocks(delta.lifeCycle, delta.connectorReusedBlocks);
@@ -408,7 +409,7 @@ private:
         mRequestStats.subtract(delta.requestStats);
         if (!delta.iterationStats.empty())
         {
-            TLLM_CHECK_DEBUG(delta.lifeCycle.has_value());
+            KVCM2_CHECK_DEBUG(delta.lifeCycle.has_value());
             auto const it = mIterationStatsByLifeCycle.find(*delta.lifeCycle);
             if (it != mIterationStatsByLifeCycle.end())
             {

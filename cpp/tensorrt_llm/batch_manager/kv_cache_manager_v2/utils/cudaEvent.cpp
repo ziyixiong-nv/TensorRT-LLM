@@ -18,6 +18,8 @@
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/exceptions.h"
 
+#include <optional>
+
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
@@ -72,12 +74,21 @@ CachedCudaEvent CachedCudaEvent::makeNull() noexcept
     return CachedCudaEvent{};
 }
 
+uint64_t cudaStreamId(CudaStream stream)
+{
+    unsigned long long id = 0;
+    cuCheck(cuStreamGetId(reinterpret_cast<CUstream>(stream), &id));
+    return id;
+}
+
 CachedCudaEvent::CachedCudaEvent(CudaStream stream) noexcept
 {
+    static std::atomic<uint64_t> serials{0};
     KVCM2_POISON_ON_EXCEPT(
         [&]()
         {
-            mEvent = std::make_shared<PooledEvent>(CudaEventPool::instance().get());
+            mEvent = std::make_shared<PooledEvent>(CudaEventPool::instance().get(), cudaStreamId(stream),
+                serials.fetch_add(1, std::memory_order_relaxed) + 1);
             cuCheck(cuEventRecord(mEvent->load(), reinterpret_cast<CUstream>(stream)));
         });
 }
@@ -115,12 +126,29 @@ void CachedCudaEvent::synchronize() const
 
 void CachedCudaEvent::waitInStream(CudaStream stream) const
 {
-    CUevent event = handle();
-    if (event == nullptr)
+    ReadyEvent const event = toWait();
+    if (event.handle == nullptr || event.streamId == cudaStreamId(stream))
     {
         return;
     }
-    cuCheck(cuStreamWaitEvent(reinterpret_cast<CUstream>(stream), event, 0));
+    cuCheck(cuStreamWaitEvent(reinterpret_cast<CUstream>(stream), event.handle, 0));
+}
+
+void streamWaitReadyEvents(CudaStream stream, std::vector<ReadyEvent> const& events)
+{
+    std::vector<CUevent> handles;
+    handles.reserve(events.size());
+    std::optional<uint64_t> waiter;
+    for (auto const& event : events)
+    {
+        if (event.handle == nullptr)
+            continue;
+        if (!waiter)
+            waiter = cudaStreamId(stream);
+        if (event.streamId != *waiter)
+            handles.push_back(event.handle);
+    }
+    streamWaitEvents(stream, std::move(handles));
 }
 
 void CachedCudaEvent::close() const noexcept
@@ -166,6 +194,54 @@ TemporaryCudaStream::TemporaryCudaStream(std::vector<CUevent> priorEvents)
 // Mirrors Python's merge_events() in _utils.py.
 // ---------------------------------------------------------------------------
 
+namespace
+{
+
+// The latest merges, keyed by the serials of their live events: every page a request releases
+// carries the same readers' finish events, so its pages would otherwise merge one set each.
+class MergeMemo
+{
+public:
+    static MergeMemo& instance()
+    {
+        static MergeMemo memo;
+        return memo;
+    }
+
+    std::optional<CachedCudaEvent> find(std::vector<uint64_t> const& key)
+    {
+        std::lock_guard<std::mutex> const lock(mMutex);
+        for (auto const& [serials, merged] : mEntries)
+        {
+            if (serials == key)
+            {
+                return merged;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void insert(std::vector<uint64_t> key, CachedCudaEvent const& merged)
+    {
+        std::lock_guard<std::mutex> const lock(mMutex);
+        if (mEntries.size() < kEntries)
+        {
+            mEntries.emplace_back(std::move(key), merged);
+            return;
+        }
+        mEntries[mNext] = {std::move(key), merged};
+        mNext = (mNext + 1) % kEntries;
+    }
+
+private:
+    static constexpr size_t kEntries = 8;
+    std::mutex mMutex;
+    std::vector<std::pair<std::vector<uint64_t>, CachedCudaEvent>> mEntries;
+    size_t mNext = 0;
+};
+
+} // namespace
+
 CachedCudaEvent mergeEvents(CachedCudaEvent* events, size_t count)
 {
     // A single live event is returned as is rather than merged, so track one live event and
@@ -188,29 +264,47 @@ CachedCudaEvent mergeEvents(CachedCudaEvent* events, size_t count)
         }
     };
     countLive();
-    if (numLive > 1)
-    {
-        // A merge costs a pooled stream, a wait per event and a record. Completed events order
-        // nothing: dropping them leaves a released page with its owner's finish event alone.
-        for (size_t i = 0; i < count; ++i)
-            (void) events[i].queryComplete();
-        countLive();
-    }
     if (numLive == 0)
         return CachedCudaEvent::makeNull();
     if (numLive == 1)
         return std::move(*onlyLive);
-    // Multiple live events: merge via TemporaryCudaStream. Closed events yield a null handle,
-    // which streamWaitEvents drops.
-    std::vector<CUevent> priors;
-    priors.reserve(count);
+    std::vector<uint64_t> key;
+    key.reserve(count);
     for (size_t i = 0; i < count; ++i)
-        priors.push_back(events[i].handle());
-    TemporaryCudaStream tempStream(std::move(priors));
     {
-        auto scope = tempStream.enter();
+        if (!events[i].isClosed())
+            key.push_back(events[i].serial());
     }
-    return tempStream.takeFinishEvent();
+    std::sort(key.begin(), key.end());
+    key.erase(std::unique(key.begin(), key.end()), key.end());
+    if (auto merged = MergeMemo::instance().find(key))
+        return std::move(*merged);
+    // A merge costs a pooled stream, a wait per event and a record. Completed events order
+    // nothing: dropping them leaves a released page with its owner's finish event alone.
+    for (size_t i = 0; i < count; ++i)
+        (void) events[i].queryComplete();
+    countLive();
+    CachedCudaEvent merged = CachedCudaEvent::makeNull();
+    if (numLive == 1)
+    {
+        merged = *onlyLive;
+    }
+    else if (numLive > 1)
+    {
+        // Multiple live events: merge via TemporaryCudaStream. Closed events yield a null handle,
+        // which streamWaitEvents drops.
+        std::vector<CUevent> priors;
+        priors.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            priors.push_back(events[i].handle());
+        TemporaryCudaStream tempStream(std::move(priors));
+        {
+            auto scope = tempStream.enter();
+        }
+        merged = tempStream.takeFinishEvent();
+    }
+    MergeMemo::instance().insert(std::move(key), merged);
+    return merged;
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

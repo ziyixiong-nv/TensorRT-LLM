@@ -2034,7 +2034,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment,
+                std::optional<kv::BatchDesc> coldPrivateBatch)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2065,6 +2066,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->regions = std::move(regions);
                 cfg->hostMemBacking = std::move(hostMemBacking);
                 cfg->coldTypicalStep = std::move(coldTypicalStep);
+                cfg->coldPrivateBatch = std::move(coldPrivateBatch);
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -2080,7 +2082,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1)
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
+            nb::arg("cold_private_batch").none() = std::nullopt)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2098,6 +2101,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::for_setter(nb::arg("value").none()),
             "Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's "
             "per-layer-group slot-count proportions at cold page sizes.")
+        .def_rw("cold_private_batch", &kv::KVCacheManagerConfig::coldPrivateBatch,
+            "The most live caches at once. With a cold tier, each cold PRIVATE pool group holds exactly "
+            "their PRIVATE pages, if that is below its ratio share; the reusable groups split the rest.")
         .def_rw("constraints", &kv::KVCacheManagerConfig::constraints)
         .def_rw("host_sparse_pool_quota", &kv::KVCacheManagerConfig::hostSparsePoolQuota,
             "Host bytes the GPU tier's host-backed pools may take. None has the storage manager set it "
@@ -3742,6 +3748,82 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("text_only") = std::nullopt, nb::arg("enable_request_stats") = false,
             nb::arg("kv_cache_retention_config") = std::nullopt, nb::arg("locality_domain_id").none() = std::nullopt,
             nb::arg("optional_reuse_max_backtrack") = 0)
+        .def(
+            "grow_generation",
+            [](kv::KvCacheManager& self, std::vector<kv::KvCache*> const& caches, std::vector<int> const& growths,
+                int windowBound)
+            {
+                TLLM_CHECK_WITH_INFO(caches.size() == growths.size(), "grow_generation: %zu caches but %zu growths",
+                    caches.size(), growths.size());
+                std::vector<std::pair<size_t, int>> lowRows;
+                size_t row = 0;
+                bool failed = false;
+                {
+                    nb::gil_scoped_release release;
+                    auto const lock = self.lockExclusive();
+                    for (; row < caches.size(); ++row)
+                    {
+                        kv::KvCache& cache = *caches[row];
+                        if (!cache.isActive())
+                        {
+                            break;
+                        }
+                        int const capacity = cache.capacity();
+                        if (!cache.resize(capacity + growths[row]))
+                        {
+                            failed = true;
+                            break;
+                        }
+                        if (capacity <= windowBound)
+                        {
+                            lowRows.emplace_back(row, capacity);
+                        }
+                    }
+                }
+                return std::make_tuple(row, failed, std::move(lowRows));
+            },
+            nb::arg("caches"), nb::arg("growths"), nb::arg("window_bound"),
+            "Grow caches[i] by growths[i] tokens, in order, under one lock and one GIL release.\n\n"
+            "Stops before the first suspended cache and at the first failed resize. Returns the rows grown, whether "
+            "the next row's resize failed, and (row, capacity before) of each grown row that started at or below "
+            "window_bound.")
+        .def(
+            "update_generation",
+            [](kv::KvCacheManager& self, std::vector<kv::KvCache*> const& caches,
+                std::vector<std::optional<int>> const& rewinds, std::vector<std::optional<int>> const& historyLengths)
+            {
+                TLLM_CHECK_WITH_INFO(caches.size() == rewinds.size() && caches.size() == historyLengths.size(),
+                    "update_generation: %zu caches, %zu rewinds, %zu history lengths", caches.size(), rewinds.size(),
+                    historyLengths.size());
+                std::vector<size_t> inactiveRows;
+                size_t row = 0;
+                {
+                    nb::gil_scoped_release release;
+                    auto const lock = self.lockExclusive();
+                    for (; row < caches.size(); ++row)
+                    {
+                        kv::KvCache& cache = *caches[row];
+                        if (!cache.isActive())
+                        {
+                            inactiveRows.push_back(row);
+                            continue;
+                        }
+                        auto const& rewind = rewinds[row];
+                        std::optional<int> const capacity
+                            = rewind.has_value() ? std::optional<int>{cache.capacity() - *rewind} : std::nullopt;
+                        if (!cache.resize(capacity, historyLengths[row]))
+                        {
+                            break;
+                        }
+                    }
+                }
+                return std::make_pair(row, std::move(inactiveRows));
+            },
+            nb::arg("caches"), nb::arg("rewinds"), nb::arg("history_lengths"),
+            "Resize caches[i] to its capacity minus rewinds[i] (None keeps the capacity) and history_lengths[i], in "
+            "order, under one lock and one GIL release, skipping suspended caches.\n\n"
+            "Stops at the first failed resize. Returns the failed row's index, or len(caches) when every resize "
+            "succeeded, and the suspended rows skipped.")
         .def(
             "probe_reuse",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens)

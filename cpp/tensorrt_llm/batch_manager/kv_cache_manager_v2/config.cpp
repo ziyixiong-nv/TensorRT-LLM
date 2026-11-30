@@ -340,6 +340,10 @@ void KVCacheManagerConfig::validate() const
         TLLM_CHECK_WITH_INFO(
             !coldTypicalStep->kvCaches.empty(), "cold_typical_step must describe at least one KV cache");
     }
+    if (coldPrivateBatch.has_value())
+    {
+        coldPrivateBatch->validate();
+    }
 
     poolRebalance.validate();
     hostMemBacking.validate();

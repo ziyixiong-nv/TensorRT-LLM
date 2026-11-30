@@ -20,6 +20,7 @@
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCache.h"        // for KvCache
 #include "kv_cache_manager_v2/storageManager.h" // for StorageManager
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "tensorrt_llm/common/assert.h"
 
@@ -60,7 +61,7 @@ Page::~Page()
         [this]()
         {
             manager->cancelRetentionExpiry(*this);
-            TLLM_CHECK_DEBUG_WITH_INFO(status() == PageStatus::DROPPABLE && !scheduledForEviction(),
+            KVCM2_CHECK_DEBUG_WITH_INFO(status() == PageStatus::DROPPABLE && !scheduledForEviction(),
                 "Page destroyed while still held or scheduled for eviction");
             if (hasValidSlot())
             {
@@ -106,7 +107,7 @@ SharedPtr<PageHolder> Page::hold(PageSlab* slab)
         if (!manager->isEvictable(*this))
         {
             manager->excludeFromEviction(*this);
-            TLLM_CHECK_DEBUG(!scheduledForEviction());
+            KVCM2_CHECK_DEBUG(!scheduledForEviction());
         }
     }
     return h;
@@ -157,7 +158,7 @@ CommittedPage::CommittedPage(
     , block(blk.get())
     , numTokensInBlock(numTokensInBlock_)
 {
-    TLLM_CHECK_DEBUG(0 < numTokensInBlock_ && numTokensInBlock_ <= static_cast<int>(blk->tokens.size()));
+    KVCM2_CHECK_DEBUG(0 < numTokensInBlock_ && numTokensInBlock_ <= static_cast<int>(blk->tokens.size()));
 }
 
 CommittedPage::~CommittedPage()
@@ -175,7 +176,7 @@ CommittedPage::~CommittedPage()
                 auto* prev = blk->unlinkPage(lifeCycle, this);
                 if (prev != nullptr)
                 {
-                    TLLM_CHECK_DEBUG_WITH_INFO(prev == this, "unlinkPage returned unexpected page");
+                    KVCM2_CHECK_DEBUG_WITH_INFO(prev == this, "unlinkPage returned unexpected page");
                     LifeCycle const& lc = manager->lifeCycles().getLifeCycle(lifeCycle);
                     Block::clearStaleBlocksAfterPageUnlink(*blk, lifeCycle, lc);
                 }
@@ -239,12 +240,12 @@ UncommittedPage::~UncommittedPage()
 SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     SharedPtr<Block> blk, CachedCudaEvent readyEv, int numTokensInBlock, Page const* retentionSource)
 {
-    TLLM_CHECK_DEBUG(!scheduledForEviction());
+    KVCM2_CHECK_DEBUG(!scheduledForEviction());
     // Check before building: replacePage() below drops the superseded page, so a failure
     // in between must not lose a usable snapshot.
-    TLLM_CHECK_DEBUG_WITH_INFO(blk->canReplacePage(lifeCycle, numTokensInBlock),
+    KVCM2_CHECK_DEBUG_WITH_INFO(blk->canReplacePage(lifeCycle, numTokensInBlock),
         "Block slot for this lifecycle already has a page covering more tokens");
-    TLLM_CHECK_DEBUG_WITH_INFO(status() == PageStatus::DROPPABLE, "Release holder/lock before converting");
+    KVCM2_CHECK_DEBUG_WITH_INFO(status() == PageStatus::DROPPABLE, "Release holder/lock before converting");
 
     // Set the ready event before transfer (matches Python: self.ready_event = ready_event).
     this->readyEvent = std::move(readyEv);
@@ -268,8 +269,8 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     resetSlot();
     readyEvent = CachedCudaEvent::makeNull();
 
-    TLLM_CHECK_DEBUG(!hasValidSlot() && readyEvent.isClosed());
-    TLLM_CHECK_DEBUG_WITH_INFO(committed->hasValidSlot(), "committed page must have a valid slot after transfer");
+    KVCM2_CHECK_DEBUG(!hasValidSlot() && readyEvent.isClosed());
+    KVCM2_CHECK_DEBUG_WITH_INFO(committed->hasValidSlot(), "committed page must have a valid slot after transfer");
 
     // Register in block storage.
     blk->replacePage(lifeCycle, committed.get());
@@ -291,7 +292,7 @@ PageHolder::~PageHolder()
     KVCM2_POISON_ON_EXCEPT(
         [this]()
         {
-            TLLM_CHECK_DEBUG_WITH_INFO(uniqLock.expired(), "PageHolder destroyed while lock still active");
+            KVCM2_CHECK_DEBUG_WITH_INFO(uniqLock.expired(), "PageHolder destroyed while lock still active");
 
             page->holder.reset(); // clear back-reference
             auto const manager = page->manager;
@@ -338,7 +339,7 @@ SharedPageLock PageHolder::lock(
     if (page->scheduledForEviction())
     {
         page->manager->excludeFromEviction(*page);
-        TLLM_CHECK_DEBUG(!page->scheduledForEviction());
+        KVCM2_CHECK_DEBUG(!page->scheduledForEviction());
     }
 
     return ul->share(kvCache, beamIndex, ordinal, lc, skipWait);
@@ -363,14 +364,14 @@ UniqPageLock::~UniqPageLock()
         [this]
         {
             Page& p = *page();
-            TLLM_CHECK_DEBUG(p.cacheLevel == kHotLevel && !p.scheduledForEviction());
+            KVCM2_CHECK_DEBUG(p.cacheLevel == kHotLevel && !p.scheduledForEviction());
             // Set readyEvent to the merged finish events of all readers. For committed (read-only)
             // pages, this means the next reader will wait for prior reads to complete, which is
             // unnecessary but correct. See the CommittedPage comment in page.h for rationale.
             p.readyEvent = mergeEvents(finishEvents);
 
             // Clear the holder's lock reference.
-            TLLM_CHECK_DEBUG(holder);
+            KVCM2_CHECK_DEBUG(holder);
             holder->uniqLock.reset();
 
             // Optimized path (mirrors Python): set holder=nullptr, then check if still evictable.
@@ -408,7 +409,7 @@ void UniqPageLock::notifyFinish(CachedCudaEvent event)
 
 SharedPtr<Page> const& UniqPageLock::page() const
 {
-    TLLM_CHECK_DEBUG(holder && holder->page);
+    KVCM2_CHECK_DEBUG(holder && holder->page);
     return holder->page;
 }
 
@@ -459,13 +460,13 @@ SharedPageLock& SharedPageLock::operator=(SharedPageLock&& other) noexcept
 
 SharedPtr<Page> const& SharedPageLock::page() const
 {
-    TLLM_CHECK_DEBUG(mUniqLock);
+    KVCM2_CHECK_DEBUG(mUniqLock);
     return mUniqLock->page();
 }
 
 SharedPtr<Page> SharedPageLock::unlock(bool keepPageIndex)
 {
-    TLLM_CHECK_DEBUG(mUniqLock);
+    KVCM2_CHECK_DEBUG(mUniqLock);
 
     // Record finish event from the KvCache stream.
     mUniqLock->notifyFinish(mUser.kvCache->finishEvent());
@@ -486,7 +487,7 @@ void SharedPageLock::acquirePageIndex()
     int old = kvc->updateBasePageIndex(
         mUser.beamIndex, mUser.ordinal, mUser.lifeCycle, slotIdToPageIndexValue(pg.slotId()));
     // Mirrors Python assertion: old base index must be BAD (prevents double-locking same slot).
-    TLLM_CHECK_DEBUG_WITH_INFO(
+    KVCM2_CHECK_DEBUG_WITH_INFO(
         old == kBadPageIndex.value(), "Double-lock: page index already acquired for this (beam, ordinal, lc)");
     (void) old;
 }
@@ -499,7 +500,7 @@ void SharedPageLock::releasePageIndex()
         // entry. updateBasePageIndex deliberately returns BAD for this ordinal.
         auto const& lc = page()->manager->lifeCycles().getLifeCycle(mUser.lifeCycle);
         auto const* attention = std::get_if<AttnLifeCycle>(&lc);
-        TLLM_CHECK_DEBUG(std::holds_alternative<SsmLifeCycle>(lc) || (attention && allowsCheckpoint(*attention)));
+        KVCM2_CHECK_DEBUG(std::holds_alternative<SsmLifeCycle>(lc) || (attention && allowsCheckpoint(*attention)));
         return;
     }
     int oldBaseIndex
@@ -507,7 +508,7 @@ void SharedPageLock::releasePageIndex()
     // SSM pages use kBadBlockOrdinal, for which updateBasePageIndex returns kBadPageIndex.
     int const expectedBaseIndex
         = mUser.ordinal == kBadBlockOrdinal ? kBadPageIndex.value() : slotIdToPageIndexValue(page()->slotId());
-    TLLM_CHECK_DEBUG(oldBaseIndex == expectedBaseIndex);
+    KVCM2_CHECK_DEBUG(oldBaseIndex == expectedBaseIndex);
     (void) oldBaseIndex;
     (void) expectedBaseIndex;
 }
@@ -519,9 +520,9 @@ void SharedPageLock::releasePageIndex()
 std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<BatchedLockTarget> const& targets)
 {
     auto* storeMgr = kvCache.storageManager();
-    TLLM_CHECK_DEBUG(storeMgr);
+    KVCM2_CHECK_DEBUG(storeMgr);
     // All pages must belong to the same storage manager.
-    TLLM_CHECK_DEBUG(targets.empty()
+    KVCM2_CHECK_DEBUG(targets.empty()
         || std::all_of(targets.begin(), targets.end(), [&](auto const& t) { return t.page->manager == storeMgr; }));
 
     // Shared prefixes and beams may name the same physical page more than once.
@@ -533,6 +534,12 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     uint64_t const visit = storeMgr->nextVisitStamp();
     std::vector<SharedPtr<Page>> pages;
     pages.reserve(targets.size());
+    // Open-addressing pointer set, at most half full; Fibonacci hashing spreads aligned addresses.
+    int shift = 60;
+    while ((size_t{1} << (64 - shift)) < 2 * targets.size())
+        --shift;
+    size_t const mask = (size_t{1} << (64 - shift)) - 1;
+    std::vector<Page*> seen(mask + 1, nullptr);
     for (auto const& target : targets)
     {
         auto const& page = target.page;
@@ -576,11 +583,11 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
 
     // Wait for all ready events on KvCache's stream (deduplicated).
     {
-        std::vector<CUevent> readyEvents;
+        std::vector<ReadyEvent> readyEvents;
         readyEvents.reserve(targets.size());
         for (auto const& t : targets)
-            readyEvents.push_back(t.page->readyEvent.handle());
-        streamWaitEvents(reinterpret_cast<CudaStream>(kvCache.cudaStream()), std::move(readyEvents));
+            readyEvents.push_back(t.page->readyEvent.toWait());
+        streamWaitReadyEvents(reinterpret_cast<CudaStream>(kvCache.cudaStream()), readyEvents);
     }
 
     // Lock all pages.
@@ -664,7 +671,7 @@ ScratchSlotLock& ScratchSlotLock::operator=(ScratchSlotLock&& other) noexcept
 
 Slot ScratchSlotLock::detachSlot()
 {
-    TLLM_CHECK_DEBUG(mSlot.hasValidSlot());
+    KVCM2_CHECK_DEBUG(mSlot.hasValidSlot());
     Slot result;
     result.setSlot(mSlot);
     return result;
@@ -672,12 +679,12 @@ Slot ScratchSlotLock::detachSlot()
 
 void ScratchSlotLock::unlock()
 {
-    TLLM_CHECK_DEBUG(mSlot.hasValidSlot());
+    KVCM2_CHECK_DEBUG(mSlot.hasValidSlot());
     mSlot.readyEvent = mOwner->finishEvent();
     // Slot's implicit move leaves its optional ID engaged. Transfer ownership
     // explicitly so destruction cannot release this physical slot a second time.
     mOwner->storageManager()->releaseSlot(mLifeCycle, kHotLevel, detachSlot());
-    TLLM_CHECK_DEBUG(!mSlot.hasValidSlot());
+    KVCM2_CHECK_DEBUG(!mSlot.hasValidSlot());
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

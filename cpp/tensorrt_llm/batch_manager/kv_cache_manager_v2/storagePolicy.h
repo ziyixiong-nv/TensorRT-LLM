@@ -29,8 +29,9 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 
 //! Inline capacities of the KV cache manager's small containers. A block holds the pages of up to
 //! kInlineLifeCycles life cycles and kInlineBeams beams inline, so walking a request's blocks stays
-//! local in memory; more life cycles or beams spill to the heap.
-inline constexpr uint32_t kInlineLifeCycles = 4;
+//! local in memory; more life cycles or beams spill to the heap, one allocation per block.
+//! Six: DeepSeek-V4.1's CSA2 layout with DSpark draft layers has five, one spare.
+inline constexpr uint32_t kInlineLifeCycles = 6;
 inline constexpr uint32_t kInlineBeams = 1;
 //! A request-private page's finish events; only shared prefix pages spill to the heap.
 inline constexpr uint32_t kInlineFinishEvents = 2;

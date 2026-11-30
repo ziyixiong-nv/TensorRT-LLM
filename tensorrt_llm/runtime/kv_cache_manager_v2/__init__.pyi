@@ -634,6 +634,9 @@ class KVCacheManagerConfig:
     # Rounds each match candidate down to a multiple of this; must divide
     # tokens_per_block. 1 keeps token-granular reuse.
     reuse_match_alignment: int = 1
+    # The most live caches at once. With a cold tier, each cold PRIVATE pool group holds exactly their
+    # PRIVATE pages, if that is below its ratio share; the reusable groups split the rest.
+    cold_private_batch: BatchDesc | None = None
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -1994,6 +1997,30 @@ class KVCacheManager:
         ``optional_reuse_max_backtrack`` bounds selectable OPTIONAL endpoints to
         [max(1, P - max_backtrack), P], where P is the REQUIRED match. Only their
         lookback pages are held until initial resume. Defaults to zero (P only).
+        """
+        ...
+    def grow_generation(
+        self, caches: Sequence[_KVCache], growths: Sequence[int], window_bound: int
+    ) -> tuple[int, bool, list[tuple[int, int]]]:
+        """Grow ``caches[i]`` by ``growths[i]`` tokens, in order, under one lock and one GIL release.
+
+        Stops before the first suspended cache and at the first failed resize. Returns the rows
+        grown, whether the next row's resize failed, and ``(row, capacity before)`` of each grown
+        row that started at or below ``window_bound``.
+        """
+        ...
+    def update_generation(
+        self,
+        caches: Sequence[_KVCache],
+        rewinds: Sequence[int | None],
+        history_lengths: Sequence[int | None],
+    ) -> tuple[int, list[int]]:
+        """Resize ``caches[i]`` in order, under one lock and one GIL release.
+
+        Each active cache goes to its capacity minus ``rewinds[i]`` (``None`` keeps the capacity)
+        and ``history_lengths[i]``; suspended caches are skipped. Stops at the first failed
+        resize. Returns the failed row's index, or ``len(caches)`` when every resize succeeded,
+        and the suspended rows skipped.
         """
         ...
     def refresh_retention(self) -> None: ...

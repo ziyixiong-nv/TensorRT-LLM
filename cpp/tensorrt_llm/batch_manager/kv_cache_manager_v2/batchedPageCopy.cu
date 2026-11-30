@@ -16,6 +16,7 @@
  */
 
 #include "batchedPageCopy.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "utils/hostMem.h"
 
@@ -898,7 +899,7 @@ void BatchedPageCopier::launchCopyEngine(PoolCopyArgs const& args, CUstream stre
     for (uint32_t slot = 0; slot < args.numPairs; ++slot)
     {
         PageIndexPair const pair = args.pairs[slot]; // host memory; see pageIndexLocation()
-        TLLM_CHECK_DEBUG(pair.dst >= 0 && pair.src >= 0);
+        KVCM2_CHECK_DEBUG(pair.dst >= 0 && pair.src >= 0);
         copyEngineDsts[slot] = args.dstBase + static_cast<uint64_t>(pair.dst) * args.dstStride;
         copyEngineSrcs[slot] = args.srcBase + static_cast<uint64_t>(pair.src) * args.srcStride;
     }

@@ -18,6 +18,7 @@
 #include "kv_cache_manager_v2/copyEngine.h"
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 
@@ -97,7 +98,7 @@ static void twoHopTransfer(
         StagingBuffer buf = manager.acquire(numBytes, maxSize, numBytes, 1, stream);
         MemAddress addr = buf.address();
         size_t n = buf.size() / numBytes;
-        TLLM_CHECK_DEBUG(n > 0 && n <= remaining);
+        KVCM2_CHECK_DEBUG(n > 0 && n <= remaining);
 
         // First hop: src → staging
         {

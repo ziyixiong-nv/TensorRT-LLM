@@ -16,6 +16,7 @@
  */
 
 #include "kv_cache_manager_v2/tokenIdExt.h"
+#include "kv_cache_manager_v2/utils/debugCheck.h"
 
 #include "kv_cache_manager_v2/utils/math.h" // DynamicBitset
 #include "tensorrt_llm/common/assert.h"
@@ -146,7 +147,7 @@ private:
     // called between growing/shrinking one and resizing the other).
     [[nodiscard]] size_t capacity() const
     {
-        TLLM_CHECK_DEBUG(mInUse.size() == mStore.size());
+        KVCM2_CHECK_DEBUG(mInUse.size() == mStore.size());
         return mStore.size();
     }
 
