@@ -24,6 +24,7 @@ consumes it exactly once per verified step. These tests pin that pairing
 (GPU-free logic; no engine needed).
 """
 
+from collections import Counter
 from types import SimpleNamespace
 
 import torch
@@ -62,12 +63,16 @@ def _fake_request(*, verified, accepted, draft_buffer_len):
         py_total_accepted_draft_tokens=0,
         py_per_pos_drafted=[0] * MAX_SPEC_DECODE_POSITIONS,
         py_per_pos_accepted=[0] * MAX_SPEC_DECODE_POSITIONS,
+        py_spec_dec_steps=Counter(),
     )
 
 
 def _accumulate(requests, max_draft_len=0):
-    executor = SimpleNamespace(max_draft_len=max_draft_len)
+    """One step's accumulation, then the fold a response emission runs."""
+    executor = SimpleNamespace(max_draft_len=max_draft_len, stream_interval=40)
     PyExecutor._accumulate_spec_dec_stats(executor, SimpleNamespace(requests=requests))
+    for request in requests:
+        PyExecutor._fold_spec_dec_stats(executor, request)
 
 
 class TestAccumulator:

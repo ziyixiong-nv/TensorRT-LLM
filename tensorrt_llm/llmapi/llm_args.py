@@ -2657,7 +2657,7 @@ class MoeConfig(StrictBaseModel):
         default=False,
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
-        "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
+        "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103/SM107, under "
         "attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "
         "ignored otherwise.",
         status="prototype",
@@ -2770,10 +2770,13 @@ class AttentionDpConfig(StrictBaseModel):
         description="Pack the per-iteration attention-DP host collectives of "
         "the disaggregated executor loops (error and KV-timeout votes, rank "
         "state, can-queue and the CUDA-graph padding vector) into two "
-        "fixed-width all-gathers. Inactive, with an info log naming the "
-        "reason, in modes the packing does not cover (for example PP or CP, "
-        "speculative decoding, KV connectors, an aggregated executor). Every "
-        "rank must see the same value.")
+        "fixed-width all-gathers. With the overlap scheduler over MPI, each "
+        "pass's response gather also moves to the next pass's exchange and "
+        "runs non-blocking. Inactive, with an info log naming the reason, in "
+        "modes the packing does not cover (for example PP or CP, speculative "
+        "decoding without the overlap scheduler or with a dynamic draft "
+        "length, KV connectors, an aggregated executor). Every rank must see "
+        "the same value.")
     timeout_iters: int = Field(
         default=50, description="The number of iterations to timeout.")
     batching_wait_iters: int = Field(

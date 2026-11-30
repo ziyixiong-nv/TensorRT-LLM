@@ -33,7 +33,7 @@ from ..llm_request import (
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
-from . import ctx_decoder_batch
+from . import ctx_decoder_batch, ctx_pass_pairing
 from .prefix_wait_planner import PrefixWaitPlanner
 from .scheduler import (
     RemoteTailPhase,
@@ -195,6 +195,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lockstep_remote_managers: tuple = ()
 
     _ctx_decoder_held = False
+    _lean_generation = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -443,6 +444,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Decoder window whose final-window chunks this pass holds (ctx_decoder_batch.py); 0: none.
         self._ctx_decoder_hold_window = 0
         self._ctx_decoder_held = False
+        # Not-started context requests this pass runs after the others (ctx_pass_pairing.py).
+        self._ctx_pair_deferred: set[int] = set()
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's KV-transfer window (DisaggTransferAdmissionController).
@@ -452,6 +455,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         defer them and revert the allocation.
         """
         self._disagg_transfer_controller = controller
+
+    def enable_lean_request_loops(self) -> None:
+        """Let plain generation requests take a short path through ``_schedule_loop`` (beam width 1 only)."""
+        self._lean_generation = self._single_beam
 
     def _pregrown_context_tokens(self, req: LlmRequest) -> int:
         """KV capacity a context request holds past its position, left by a skipped forward.
@@ -563,6 +570,76 @@ class KVCacheV2Scheduler(RequestScheduler):
                 plan.holdable_rows += rows
                 refill -= held_tokens
         return plan
+
+    def set_ctx_pair_deferred(self, request_ids: set[int]) -> None:
+        """Run these not-started context requests after the others this pass."""
+        self._ctx_pair_deferred = request_ids
+
+    def plan_context_candidates(
+        self, active_requests: RequestList, inflight_ids, max_passes: int
+    ) -> list[ctx_pass_pairing.PassCandidate]:
+        """This rank's next ``max_passes`` context passes, without allocating: arrival order with
+        long-prefill demotion, token budget, request cap and chunk unit, as ``plan_context_pass``
+        estimates them. Started requests take their chunks first and run in every pass; the
+        not-started ones fill the rest of each pass in order, counting their uncached-prefill
+        estimate. Each pass starts at the first request the previous one did not reach, so it is
+        the pass that runs when the requests of the passes before it go last. Empty when started
+        requests fill the pass or no request waits."""
+        started, waiting = [], []
+        for req in active_requests:
+            if (
+                req.is_attention_dp_dummy
+                or req.state_value != self._context_init_state_value
+                or req.request_id in inflight_ids
+                or req.py_csa2_remote_tail_mode is not None
+            ):
+                continue
+            (started if req.context_current_position > 0 else waiting).append(req)
+        if self._ctx_demote_uncached_tokens:
+            demoted = [
+                req
+                for req in waiting
+                if req.py_request_id not in self._ctx_demote_released and self._is_long_context(req)
+            ]
+            if demoted:
+                ids = {id(req) for req in demoted}
+                waiting = [req for req in waiting if id(req) not in ids] + demoted
+        budget = self.max_num_tokens if self.max_num_tokens is not None else 1 << 62
+        unit = self.chunk_unit_size or 1
+        head: list[tuple[int, int]] = []
+        for req in started:
+            if budget < unit or len(head) >= self.max_num_requests:
+                return []
+            remaining = max(1, int(req.context_remaining_length))
+            chunk = min(budget, remaining)
+            if chunk < remaining:
+                chunk = chunk // unit * unit
+            if chunk <= 0:
+                return []
+            head.append((int(req.context_current_position), chunk))
+            budget -= chunk
+        if budget < unit or len(head) >= self.max_num_requests or not waiting:
+            return []
+        candidates: list[ctx_pass_pairing.PassCandidate] = []
+        position = 0
+        while len(candidates) < max_passes and position < len(waiting):
+            chunks, left = list(head), budget
+            candidate = ctx_pass_pairing.PassCandidate()
+            while position < len(waiting) and left >= unit and len(chunks) < self.max_num_requests:
+                req = waiting[position]
+                position += 1
+                remaining = max(1, int(req.context_remaining_length))
+                estimate = req.py_uncached_prefill_tokens
+                if isinstance(estimate, int) and estimate > 0:
+                    remaining = min(remaining, estimate)
+                take = remaining if remaining <= left else left // unit * unit
+                chunks.append((int(req.prompt_len) - remaining, take))
+                left -= take
+                candidate.request_ids.append(req.py_request_id)
+                candidate.overdue |= req.py_ctx_pair_moves >= max_passes - 1
+            candidate.cost = ctx_pass_pairing.pass_cost(chunks)
+            candidates.append(candidate)
+        return candidates
 
     def set_async_transfer_manager(self, mgr) -> None:
         """Register the AsyncTransferManager the deadlock detector consults.
@@ -826,8 +903,129 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        # A plain generation request skips the general body below: the same checks, allocation
+        # and budget updates (BudgetTracker.can_fit_tokens / commit inlined) in the same order.
+        lean = (
+            self._lean_generation is True
+            and not has_inflight
+            and exclusive_remote_mode is None
+            and self.peft_cache_manager is None
+        )
+        lean_low = self._no_schedule_until_state_value
+        lean_high = self._no_schedule_after_state_value
+        lean_excluded = (
+            self._context_init_state_value,
+            self._encoder_init_state_value,
+            self._disagg_gen_init_state_value,
+        )
+        max_num_tokens, max_num_requests = budget.max_num_tokens, budget.max_num_requests
+        allocate = None
+        native = None
+        if lean:
+            # Without a draft pool _try_allocate_generation is the target manager's call.
+            allocate = (
+                self.kv_cache_manager.try_allocate_generation
+                if self.draft_kv_cache_manager is None
+                else self._try_allocate_generation
+            )
+            if (
+                self.draft_kv_cache_manager is None
+                and getattr(self.kv_cache_manager, "_native_step", False) is True
+            ):
+                native = self.kv_cache_manager.try_allocate_generation_run
         while req_it < req_it_end:
             req = requests_list[req_it]
+
+            if lean and not recompute_pause_state.victim_indices:
+                req_state_value = req.state_value
+                if (
+                    lean_low <= req_state_value < lean_high
+                    and req_state_value not in lean_excluded
+                    and budget.num_requests < max_num_requests
+                ):
+                    draft_tokens = req.py_draft_tokens
+                    req_tokens = 1 + (len(draft_tokens) if draft_tokens is not None else 0)
+                    if (
+                        max_num_tokens is not None
+                        and budget.num_tokens + req_tokens > max_num_tokens
+                    ):
+                        break
+                    scheduled_beam_width = 1
+                    # A suspended (or missing) cache resumes through try_allocate_generation; checking
+                    # the head keeps rebuilding the run behind each such request linear.
+                    if native is None or not self.kv_cache_manager.is_request_active(
+                        req.py_request_id
+                    ):
+                        allocated = allocate(req)
+                    else:
+                        # This request and the following ones that pass the same checks with the
+                        # budget they would leave, grown in one call.
+                        run, run_tokens = [req], [req_tokens]
+                        num_tokens = budget.num_tokens + req_tokens
+                        num_requests = budget.num_requests + 1
+                        end = req_it + 1
+                        while end < req_it_end and num_requests < max_num_requests:
+                            next_req = requests_list[end]
+                            state_value = next_req.state_value
+                            if (
+                                not lean_low <= state_value < lean_high
+                                or state_value in lean_excluded
+                            ):
+                                break
+                            next_draft = next_req.py_draft_tokens
+                            next_tokens = 1 + (len(next_draft) if next_draft is not None else 0)
+                            if (
+                                max_num_tokens is not None
+                                and num_tokens + next_tokens > max_num_tokens
+                            ):
+                                break
+                            run.append(next_req)
+                            run_tokens.append(next_tokens)
+                            num_tokens += next_tokens
+                            num_requests += 1
+                            end += 1
+                        grown, failed = native(run)
+                        if grown:
+                            scheduled_gen.extend(run[:grown])
+                            budget.num_tokens += sum(run_tokens[:grown])
+                            budget.num_requests += grown
+                            req_it += grown
+                            if not failed:
+                                continue
+                        if failed:
+                            req = run[grown]
+                            allocated = False
+                        else:
+                            # The run stopped at this request: try_allocate_generation takes it.
+                            allocated = allocate(req)
+                    if allocated:
+                        scheduled_gen.append(req)
+                        budget.num_tokens += req_tokens
+                        budget.num_requests += 1
+                        req_it += 1
+                        continue
+                    action, tokens, scheduled_beam_width, req_it_end = (
+                        self._try_schedule_generation(
+                            req,
+                            budget,
+                            requests_list,
+                            req_it,
+                            req_it_end,
+                            recompute_pause_state,
+                            evicted,
+                            recompute_paused,
+                            inflight_request_ids,
+                            scheduled_beam_width,
+                            allocated=False,
+                        )
+                    )
+                    if action is ScheduleAction.STOP:
+                        break
+                    if action is ScheduleAction.SCHEDULED:
+                        scheduled_gen.append(req)
+                        budget.commit(req, tokens, 0)
+                    req_it += 1
+                    continue
 
             if req_it in recompute_pause_state.victim_indices:
                 req_it += 1
@@ -1046,6 +1244,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                         and self._pregrown_context_tokens(r) > 0
                     ),
                 )
+                for reqs in (pending_ctx, starved_ctx)
+            )
+        # Context pass pairing: this pass's other requests first (stable).
+        if self._ctx_pair_deferred:
+            deferred = self._ctx_pair_deferred
+            pending_ctx, starved_ctx = (
+                sorted(reqs, key=lambda r: r.py_request_id in deferred)
                 for reqs in (pending_ctx, starved_ctx)
             )
         # New requests that wait for a prefix another request prefills, planned
@@ -2460,11 +2665,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         recompute_paused: RequestList,
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
+        allocated: Optional[bool] = None,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
 
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
+        *allocated*: the result of an allocation the caller already attempted for this step.
         """
         beam_width = (
             1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
@@ -2480,7 +2687,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
         self._lost_kv_error = None
-        success = self._try_allocate_generation(req)
+        success = self._try_allocate_generation(req) if allocated is None else allocated
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
             return lost, 0, scheduled_beam_width, req_it_end

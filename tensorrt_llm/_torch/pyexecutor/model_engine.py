@@ -1322,6 +1322,16 @@ class ModelEngine:
             runtime_draft_len=runtime_draft_len,
         )
 
+    def adp_padding_sampling_mode(
+        self, graph_batch: ScheduledRequests, *, enable_spec_decode: bool = False
+    ) -> int | None:
+        """The ``sampling_mode`` the forward of ``graph_batch`` sends on the
+        attention-DP padding exchange, or None when it sends none."""
+        mode = getattr(self._runner, "adp_padding_sampling_mode", None)
+        if mode is None:
+            return None
+        return mode(graph_batch, enable_spec_decode=enable_spec_decode)
+
     def _forward_scheduled(
         self,
         inputs: ScheduledInputs,

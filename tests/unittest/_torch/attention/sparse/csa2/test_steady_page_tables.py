@@ -23,6 +23,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2Trtl
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
@@ -34,10 +35,15 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequestState,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
-from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
+    DSparkDecodingConfig,
+    KvCacheConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
@@ -51,7 +57,9 @@ skip_pre_blackwell = pytest.mark.skipif(
 )
 
 
-def _manager(attention_dp, disaggregated, scratch, block=BLOCK, *, draft_stages=0):
+def _manager(
+    attention_dp, disaggregated, scratch, block=BLOCK, *, draft_stages=0, **kv_cache_config
+):
     spec_config = DSparkDecodingConfig(max_draft_len=DRAFT_LEN)
     if draft_stages:
         spec_config.__dict__["draft_is_embedded_in_target"] = True
@@ -62,6 +70,7 @@ def _manager(attention_dp, disaggregated, scratch, block=BLOCK, *, draft_stages=
             enable_block_reuse=False,
             enable_swa_scratch_reuse=scratch,
             dtype="fp8",
+            **kv_cache_config,
         ),
         CacheType.SELFKONLY,
         num_layers=4,
@@ -1032,3 +1041,201 @@ def test_row_bounded_page_tables_match_full_width(monkeypatch, attention_dp):
         for request in active:
             manager.free_resources(request)
         manager.shutdown()
+
+
+def _assert_same_caches(full, lean, step):
+    """Both managers hold the same caches, page-index rows and free pages."""
+    assert full.kv_cache_map.keys() == lean.kv_cache_map.keys(), f"step {step}"
+    free = [
+        [stat.available for stat in manager._get_storage_statistics(kv_cache_manager_v2.GPU_LEVEL)]
+        for manager in (full, lean)
+    ]
+    assert free[0] == free[1], f"step {step}: free pages differ"
+    fields = ("is_active", "capacity", "history_length", "num_blocks", "page_storage_version")
+    for request_id, cache in full.kv_cache_map.items():
+        other = lean.kv_cache_map[request_id]
+        assert [getattr(other, f) for f in fields] == [getattr(cache, f) for f in fields], (
+            f"step {step}: request {request_id}"
+        )
+        if cache.is_active:
+            for group in range(full.num_pools):
+                pages = [
+                    np.asarray(c.get_base_page_indices(group))[: cache.num_blocks]
+                    for c in (cache, other)
+                ]
+                assert np.array_equal(*pages), f"step {step}: request {request_id} pages"
+    assert torch.equal(full.host_kv_cache_block_offsets, lean.host_kv_cache_block_offsets), (
+        f"step {step}: page-index rows differ"
+    )
+
+
+def _hog_free_pages(manager):
+    """Caches holding every page the pool can still grant, so a growth into a new block fails."""
+    hogs = []
+    while True:
+        cache = manager.impl.create_kv_cache()
+        assert cache.resume(manager._stream.cuda_stream)
+        capacity = 0
+        while capacity < manager.max_seq_len and cache.resize(capacity + BLOCK):
+            capacity += BLOCK
+        hogs.append(cache)
+        if capacity < manager.max_seq_len:
+            return hogs
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("attention_dp", [True], ids=["adp"])
+@torch.inference_mode()
+def test_lean_generation_step_matches_full_step(attention_dp):
+    """With the lean decode step and cached page-index views, and then also native runs and updates
+    under the lean scheduler loop, the scheduler admits the same requests, and caches, page-index
+    rows, free pages and forward inputs match the full path over overlap decode steps with rejected
+    drafts, joins, finishes, suspensions, unqueued steps and growths that fail mid-run."""
+    rng = random.Random(0)
+    arms = []
+    for name in ("full", "lean", "native"):
+        # Resumes are not refused while the hogs fill the pool, and the ladder only suspends.
+        manager = _manager(attention_dp, True, False, max_util_for_resume=1.0)
+        scheduler = KVCacheV2Scheduler(
+            max_batch_size=MAX_BATCH,
+            max_num_tokens=4096,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            enable_recompute_pause=False,
+        )
+        if name == "native":
+            scheduler.enable_lean_request_loops()
+        arms.append(
+            SimpleNamespace(
+                manager=manager,
+                scheduler=scheduler,
+                metadata=_metadata(manager),
+                active=[],
+                batch=[],
+                previous=[],
+                hogs=[],
+            )
+        )
+    full, lean, native = arms
+    assert all(arm.manager._lean_step and arm.manager._native_step for arm in arms)
+    assert native.scheduler._lean_generation
+    # The full arm takes the per-request paths and builds page-index views on every bind; the lean
+    # arm updates one request at a time.
+    full.manager._lean_step = full.manager._native_step = lean.manager._native_step = False
+    page_index_views = full.manager._page_index_views
+
+    def uncached_views(row):
+        full.manager._index_view_cache = None
+        return page_index_views(row)
+
+    full.manager._page_index_views = uncached_views
+    runs = []
+    grow_run = native.manager.try_allocate_generation_run
+
+    def record_run(requests):
+        grown, failed = grow_run(requests)
+        runs.append((len(requests), grown, failed))
+        return grown, failed
+
+    native.manager.try_allocate_generation_run = record_run
+    updates = []
+    update_native = native.manager._update_generation_native
+
+    def record_update(requests, finished):
+        updates.append(len(requests))
+        update_native(requests, finished)
+
+    native.manager._update_generation_native = record_update
+    # Accepted drafts of the last forwarded batch; they land after the next step is prepared.
+    pending = {}
+    next_id = 1
+
+    def admit(prompt):
+        nonlocal next_id
+        for arm in arms:
+            arm.active.append(_admit(arm.manager, next_id, prompt))
+        next_id += 1
+
+    # From these steps on, four requests run while hog caches hold every free page.
+    hog_windows = {100: 130, 200: 230}
+    hog_end = None
+    try:
+        for step in range(300):
+            if step in hog_windows:
+                while len(full.active) < 4:
+                    admit(rng.randrange(BLOCK - 8, 5 * BLOCK + 60))
+                for arm in arms:
+                    arm.hogs = _hog_free_pages(arm.manager)
+                hog_end = hog_windows[step]
+            elif step == hog_end:
+                for arm in arms:
+                    for cache in arm.hogs:
+                        cache.close()
+                    arm.hogs = []
+            if len(full.active) < MAX_BATCH - 2 and (not full.active or rng.random() < 0.05):
+                prompt = rng.randrange(BLOCK - 8, 5 * BLOCK + 60)
+                # No admission while the hogs hold the pool; the draws keep the trajectory.
+                if not full.hogs:
+                    admit(prompt)
+            if full.active and rng.random() < 0.03:
+                row = rng.randrange(len(full.active))
+                for arm in arms:
+                    arm.manager.suspend_request(arm.active[row])
+            for arm in arms:
+                arm.batch = list(
+                    arm.scheduler.schedule_request(arm.active, set()).generation_requests
+                )
+            for arm in (lean, native):
+                assert [r.py_request_id for r in arm.batch] == [
+                    r.py_request_id for r in full.batch
+                ], f"step {step}: scheduled requests differ"
+            if not full.batch or rng.random() < 0.05:
+                # Not queued: the growth is given back and the previous batch waits a step.
+                for arm in arms:
+                    for request in arm.batch:
+                        arm.manager.revert_allocate_generation(request)
+            else:
+                starts = [r.max_beam_num_tokens - 1 + DRAFT_LEN + 1 for r in full.batch]
+                inputs = []
+                for arm in arms:
+                    _prepare(arm.metadata, arm.batch, starts)
+                    inputs.append(_clone(_forward_inputs(arm.metadata, len(arm.batch))))
+                _assert_identical(inputs[1], inputs[0], step)
+                _assert_identical(inputs[2], inputs[0], step)
+                finished = {rid for rid in pending if rng.random() < 0.04}
+                for arm in arms:
+                    requests = [r for r in arm.previous if r.py_request_id in pending]
+                    for request in requests:
+                        if request.py_request_id in finished:
+                            request.state = LlmRequestState.GENERATION_COMPLETE
+                    if requests:
+                        _accept(arm.manager, requests, [pending[r.py_request_id] for r in requests])
+                    for request in requests:
+                        if request.py_request_id in finished and request in arm.active:
+                            arm.active.remove(request)
+                            arm.manager.free_resources(request)
+                    arm.previous = arm.batch
+                pending = {
+                    r.py_request_id: rng.randrange(DRAFT_LEN + 1)
+                    for r in full.batch
+                    if r.py_request_id not in finished
+                }
+            _assert_same_caches(full.manager, lean.manager, step)
+            _assert_same_caches(full.manager, native.manager, step)
+        # The lean paths ran: a lean growth read the window bound, and binds reused cached views.
+        for arm in (lean, native):
+            assert arm.manager._lean_max_window is not None
+            assert arm.manager._index_view_cache is not None and arm.manager._index_view_cache[1]
+        # Native runs grew several rows at once, failed after growing some, and stopped at a suspended cache.
+        assert any(grown >= 2 for _, grown, _ in runs)
+        assert any(failed and grown > 0 for _, grown, failed in runs)
+        assert any(not failed and grown < size for size, grown, failed in runs)
+        # Native updates resized several caches at once.
+        assert any(rows >= 2 for rows in updates)
+    finally:
+        for arm in arms:
+            for cache in arm.hogs:
+                cache.close()
+            for request in arm.active:
+                arm.manager.free_resources(request)
+            arm.manager.shutdown()

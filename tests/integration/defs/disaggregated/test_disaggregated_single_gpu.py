@@ -554,6 +554,87 @@ def test_disaggregated_gen_preemption_greedy_parity(generation_overlap):
                          gen_preemption=True)
 
 
+@skip_pre_hopper
+def test_disaggregated_adp_join_scheduling_greedy_parity():
+    """Generation requests joined every fourth pass decode as when sent one at a time.
+
+    They reach an attention-DP generation worker together, with TLLM_ADP_ADMIT_EVERY=4.
+    """
+    model = model_path("Qwen3-0.6B")
+    prompts = [
+        "What is the capital of Germany?",
+        "What is the capital of France?",
+        "Name three primary colors.",
+        "How many legs does a spider have?",
+        "Which planet is closest to the Sun?",
+        "What is the boiling point of water?",
+    ]
+    # Different lengths, so requests leave and join the batch of two on different steps.
+    max_tokens = [12, 20, 8, 16, 10, 14]
+    worker_pytorch_configs = [
+        dict(disable_overlap_scheduler=True,
+             max_batch_size=len(prompts),
+             max_num_tokens=256,
+             max_seq_len=64),
+        dict(disable_overlap_scheduler=False,
+             max_batch_size=2,
+             max_num_tokens=64,
+             max_seq_len=64,
+             enable_attention_dp=True),
+    ]
+    worker_args = [
+        (KvCacheConfig(max_tokens=512, enable_block_reuse=False),
+         CacheTransceiverConfig(backend="DEFAULT"), pytorch_config, model, rank)
+        for rank, pytorch_config in enumerate(worker_pytorch_configs)
+    ]
+    env = {
+        **single_host_ucx_env(), "UCX_MM_ERROR_HANDLING": "y",
+        "TLLM_ADP_ADMIT_EVERY": "4"
+    }
+    port_name = mpi_publish_name()
+
+    with MPIPoolExecutor(max_workers=2, env=env) as executor:
+        futures = [
+            executor.submit(worker_entry_point, *worker_arg)
+            for worker_arg in worker_args
+        ]
+        intercomm = None
+        try:
+            intercomm = mpi_initialize_intercomm(port_name)
+            for _ in range(2):
+                intercomm.recv(tag=MPI_READY)
+
+            def generation_requests():
+                requests = []
+                for prompt, tokens in zip(prompts, max_tokens):
+                    sampling_params = SamplingParams(max_tokens=tokens,
+                                                     ignore_eos=True,
+                                                     top_k=1)
+                    context = send_requests_to_worker(
+                        [(prompt, sampling_params,
+                          DisaggregatedParams(request_type="context_only"))], 0,
+                        intercomm)[0]
+                    disagg_params = context[0].disaggregated_params
+                    disagg_params.request_type = "generation_only"
+                    requests.append((prompt, sampling_params, disagg_params))
+                return requests
+
+            references = [
+                send_requests_to_worker([request], 1, intercomm)[0][0]
+                for request in generation_requests()
+            ]
+            outputs = send_requests_to_worker(generation_requests(), 1,
+                                              intercomm)
+            for output, reference, tokens in zip(outputs, references,
+                                                 max_tokens):
+                assert len(reference.token_ids) == tokens
+                assert output[0].token_ids == reference.token_ids
+        finally:
+            mpi_send_termination_request(intercomm)
+            for future in futures:
+                future.result()
+
+
 @skip_no_hopper
 @pytest.mark.parametrize("model", ["DeepSeek-V3-Lite-fp8/fp8"])
 @pytest.mark.parametrize("generation_overlap", [False, True])

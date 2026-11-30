@@ -2018,6 +2018,9 @@ class DecoderWarmup:
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Engram):
                     module.warmup_kernels()
+            provider = getattr(getattr(self.model, "model", None), "engram_hash_provider", None)
+            if provider is not None:
+                provider.warmup_kernels(torch.device("cuda", torch.cuda.current_device()))
         torch.cuda.synchronize()
         # Idle attention-DP ranks also finish JIT before collective forwards.
         if self.mapping.tp_size > 1 and self.dist is not None:

@@ -5,6 +5,7 @@
 
 import dataclasses
 import os
+import pickle
 import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Optional, cast
@@ -15,9 +16,19 @@ if TYPE_CHECKING:
     from .scheduler.adp_router import ADPRouter
 
 import numpy as np
+import torch
 
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.bindings.executor import Request
+from tensorrt_llm.bindings.executor import (
+    ContextPhaseParams,
+    GuidedDecodingParams,
+    KvCacheRetentionConfig,
+    LoraConfig,
+    MropeConfig,
+    MultimodalInput,
+    Request,
+    RequestType,
+)
 from tensorrt_llm.mapping import CpType
 
 from ..distributed import Distributed
@@ -422,29 +433,137 @@ def _prompt_batch_slices(lengths: list[int]) -> Iterator[tuple[int, int, int]]:
     if start < len(lengths):
         yield start, len(lengths), total_tokens
 
+_PROMPT_SPLICE_ERROR = (
+    "The pickled state of tensorrt_llm.bindings.executor.Request no longer leads with the prompt "
+    "as int32 bytes, which broadcasting requests without their prompts (RequestBroadcaster "
+    "prompts_to_owners) relies on."
+)
+_PROMPTLESS_STATE_ERROR = (
+    "_PromptlessRequest no longer reads the pickled state of tensorrt_llm.bindings.executor.Request "
+    "field by field; update its fields to match Request.__getstate__."
+)
+
+
+def _request_from_state(state: tuple) -> Request:
+    """The bound ``Request`` of a pickled ``Request`` state."""
+    request = Request.__new__(Request)
+    request.__setstate__(state)
+    return request
+
+
+class _PromptlessRequest:
+    """Pickles as ``request`` with a one-token placeholder prompt; only the receivers build it."""
+
+    __slots__ = ("state",)
+
+    def __init__(self, request: Request) -> None:
+        # The fields of Request.__getstate__ after the prompt, which it would copy first.
+        self.state = (
+            _PROMPT_PLACEHOLDER,
+            request.max_tokens,
+            request.streaming,
+            request.sampling_config,
+            request.output_config,
+            request.end_id,
+            request.position_ids,
+            request.bad_words,
+            request.stop_words,
+            request.embedding_bias,
+            request.multimodal_input,
+            request.mrope_config,
+            request.lora_config,
+            request.kv_cache_retention_config,
+            request.encoder_input_token_ids,
+            request.client_id,
+            request.return_all_generated_tokens,
+            request.priority,
+            request.request_type,
+            request.context_phase_params,
+            request.encoder_input_features,
+            request.encoder_output_length,
+            request.guided_decoding_params,
+            request.disagg_request_id,
+            request.cache_salt,
+        )
+
+    def __reduce__(self) -> tuple:
+        return _request_from_state, (self.state,)
+
 
 def _request_without_prompt(request: ExecutorRequest) -> ExecutorRequest:
-    """A copy of ``request`` whose prompt is a one-token placeholder (see _check_prompt_splice)."""
-    stripped = Request.__new__(Request)
-    stripped.__setstate__((_PROMPT_PLACEHOLDER, *request.request.__getstate__()[1:]))
-    return ExecutorRequest(stripped, request.inputs)
+    """``request`` to broadcast, with the placeholder prompt (see _check_prompt_splice)."""
+    return ExecutorRequest(_PromptlessRequest(request.request), request.inputs)
+
+
+def _state_probe(prompt: list[int]) -> Request:
+    """A request with every state field set, with distinct values among fields of one type."""
+    return Request(
+        input_token_ids=prompt,
+        max_tokens=2,
+        streaming=True,
+        end_id=3,
+        position_ids=[0, 1, 2],
+        bad_words=[[6]],
+        stop_words=[[7, 8]],
+        embedding_bias=torch.zeros(2),
+        multimodal_input=MultimodalInput([[13] * 8], [0], [1]),
+        mrope_config=MropeConfig(torch.full((2,), 0.5), 14),
+        lora_config=LoraConfig(task_id=12),
+        kv_cache_retention_config=KvCacheRetentionConfig([], 35),
+        encoder_input_token_ids=[4, 5],
+        client_id=5,
+        return_all_generated_tokens=False,
+        priority=0.25,
+        type=RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        context_phase_params=ContextPhaseParams([9], 10, None, None, None, None),
+        encoder_input_features=torch.ones(3, 4),
+        encoder_output_length=7,
+        guided_decoding_params=GuidedDecodingParams(GuidedDecodingParams.GuideType.JSON),
+        disagg_request_id=11,
+        cache_salt="probe",
+    )
+
+
+def _same_state_value(a: object, b: object) -> bool:
+    """MropeConfig states and tuples compare element by element, tensors by value (their pickles
+    may differ) and everything else by pickled bytes."""
+    if isinstance(a, MropeConfig) and isinstance(b, MropeConfig):
+        a, b = a.__getstate__(), b.__getstate__()
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(map(_same_state_value, a, b))
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        return (
+            isinstance(a, torch.Tensor)
+            and isinstance(b, torch.Tensor)
+            and a.dtype == b.dtype
+            and a.shape == b.shape
+            and torch.equal(a, b)
+        )
+    return pickle.dumps(a) == pickle.dumps(b)
+
+
+def _state_fields_match(state: tuple, probe: Request) -> bool:
+    """Whether _PromptlessRequest reads ``probe``'s pickled ``state`` after the prompt."""
+    fields = _PromptlessRequest(probe).state[1:]
+    return len(state) == 1 + len(fields) and all(map(_same_state_value, state[1:], fields))
 
 
 def _check_prompt_splice() -> None:
-    """Raise unless the binding's pickled ``Request`` state leads with the prompt as int32 bytes."""
+    """Raise unless the binding's pickled ``Request`` state leads with the prompt as int32 bytes
+    and _PromptlessRequest reads the rest in order."""
     prompt = [1, 2, 3]
-    probe = ExecutorRequest.adapt(Request(input_token_ids=prompt, max_tokens=1))
-    state = probe.request.__getstate__()
-    if (
-        not isinstance(state, tuple)
-        or state[:1] != (np.asarray(prompt, dtype=np.int32).tobytes(),)
-        or _request_without_prompt(probe).num_input_tokens != 1
-    ):
-        raise RuntimeError(
-            "The pickled state of tensorrt_llm.bindings.executor.Request no longer leads with "
-            "the prompt as int32 bytes, which broadcasting requests without their prompts "
-            "(RequestBroadcaster prompts_to_owners) relies on."
-        )
+    try:
+        probe = _state_probe(prompt)
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
+        raise RuntimeError(_PROMPTLESS_STATE_ERROR) from e
+    state = probe.__getstate__()
+    if not isinstance(state, tuple) or state[:1] != (np.asarray(prompt, dtype=np.int32).tobytes(),):
+        raise RuntimeError(_PROMPT_SPLICE_ERROR)
+    if not _state_fields_match(state, probe):
+        raise RuntimeError(_PROMPTLESS_STATE_ERROR)
+    sent = pickle.dumps(_request_without_prompt(ExecutorRequest.adapt(probe)))
+    if pickle.loads(sent).num_input_tokens != 1:
+        raise RuntimeError(_PROMPT_SPLICE_ERROR)
 
 
 def _without_prompt(item):

@@ -28,6 +28,7 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SampleStateSpec,
     SampleStateTensorsSpec,
     SpecSampler,
+    native_batch_manager,
 )
 from tensorrt_llm.bindings.executor import FinishReason
 
@@ -87,11 +88,12 @@ def _reference_update(requests, new_tokens, new_tokens_lens):
                 break
 
 
-def _state(requests, new_tokens, new_tokens_lens):
+def _state(requests, new_tokens, new_tokens_lens, next_draft_tokens, verify_lens):
     host = SampleStateTensorsSpec(
         new_tokens=torch.tensor(new_tokens, dtype=torch.int32),
         new_tokens_lens=torch.tensor(new_tokens_lens, dtype=torch.int32),
-        next_draft_tokens=torch.zeros(NUM_REQUESTS, DRAFT_LEN, dtype=torch.int32),
+        next_draft_tokens=torch.tensor(next_draft_tokens, dtype=torch.int32),
+        verify_lens=None if verify_lens is None else torch.tensor(verify_lens, dtype=torch.int32),
     )
     return SampleStateSpec(
         requests=requests,
@@ -103,8 +105,16 @@ def _state(requests, new_tokens, new_tokens_lens):
     )
 
 
+@pytest.mark.parametrize(
+    "path,windows",
+    [("general", False), ("lean", True), ("native", True)],
+    ids=["general-uniform", "lean-ragged", "native-ragged"],
+)
 @pytest.mark.parametrize("seed", [0])
-def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed):
+def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed, path, windows):
+    native_update = getattr(native_batch_manager, "spec_update_requests", None)
+    if path == "native" and native_update is None:
+        pytest.skip("the bindings predate spec_update_requests")
     reasons = {}
     finish_by = LlmRequest.finish_by
 
@@ -117,14 +127,26 @@ def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed):
     sampler.max_seq_len = MAX_SEQ_LEN
     sampler.draft_len = DRAFT_LEN
     sampler.max_accepted_path_len = DRAFT_LEN + 1
+    sampler._lean_update = path != "general"
+    handled = []
+    if path == "native":
+
+        def recording_native_update(*args):
+            handled.append(native_update(*args))
+            return handled[-1]
+
+        sampler._native_update = recording_native_update
 
     # Two copies of one workload: update_requests drives one, the reference the other.
     actual = [_request(i, random.Random(seed * 1000 + i)) for i in range(NUM_REQUESTS)]
     expected = [_request(i, random.Random(seed * 1000 + i)) for i in range(NUM_REQUESTS)]
     rng = random.Random(seed)
+    draft_rng = random.Random(seed + 1)
+    window_rng = random.Random(seed + 2)
     # Requests that completed before this batch are skipped.
     for index in rng.sample(range(NUM_LONG_RUNNERS, NUM_REQUESTS), 3):
         actual[index].state = expected[index].state = LlmRequestState.GENERATION_COMPLETE
+    decoding_iters = [0] * NUM_REQUESTS
 
     for step in range(NUM_STEPS):
         # new_tokens: [DRAFT_LEN + 1, slots, beam]
@@ -132,14 +154,40 @@ def test_update_requests_matches_handle_stop_criteria(monkeypatch, seed):
             [[rng.randrange(VOCAB)] for _ in range(NUM_REQUESTS)] for _ in range(DRAFT_LEN + 1)
         ]
         new_tokens_lens = [rng.randint(1, DRAFT_LEN + 1) for _ in range(NUM_REQUESTS)]
-        sampler.update_requests(_state(actual, new_tokens, new_tokens_lens))
+        next_draft_tokens = [
+            [draft_rng.randrange(VOCAB) for _ in range(DRAFT_LEN)] for _ in range(NUM_REQUESTS)
+        ]
+        live = [request.state != LlmRequestState.GENERATION_COMPLETE for request in actual]
+        # Executed windows that fit each live request's accepted tokens.
+        verify_lens = (
+            [
+                window_rng.randint(new_tokens_lens[r.py_seq_slot], DRAFT_LEN + 1) if was_live else 1
+                for r, was_live in zip(actual, live)
+            ]
+            if windows
+            else None
+        )
+        sampler.update_requests(
+            _state(actual, new_tokens, new_tokens_lens, next_draft_tokens, verify_lens)
+        )
         _reference_update(expected, new_tokens, new_tokens_lens)
-        for got, want in zip(actual, expected):
+        for index, (got, want, was_live) in enumerate(zip(actual, expected, live)):
             label = f"seed {seed} step {step} request {got.py_request_id}"
             assert got.get_tokens(0) == want.get_tokens(0), label
             assert got.state == want.state, label
             assert reasons.get(id(got)) == reasons.get(id(want)), label
+            decoding_iters[index] += was_live
+            assert got.py_decoding_iter == decoding_iters[index], label
+            if was_live:
+                accepted = new_tokens_lens[got.py_seq_slot] - 1
+                verified = verify_lens[index] - 1 if windows else DRAFT_LEN
+                assert got.py_num_accepted_draft_tokens == accepted, label
+                assert got.py_num_draft_tokens_verified == min(DRAFT_LEN, verified), label
+                assert got.py_rewind_len == verified - accepted, label
+                assert got.py_draft_tokens == next_draft_tokens[got.py_seq_slot], label
 
+    # The native path took every step, the Python loop none.
+    assert handled == ([True] * NUM_STEPS if path == "native" else [])
     # The workload reaches every finish reason; the long runners are still running.
     finished = [reasons[id(r)][0][0] for r in expected if id(r) in reasons]
     assert {FinishReason.END_ID, FinishReason.LENGTH, FinishReason.STOP_WORDS} <= set(finished)

@@ -50,6 +50,207 @@ using namespace tensorrt_llm::runtime;
 namespace tensorrt_llm::nanobind::batch_manager
 {
 
+namespace
+{
+
+// The Python LlmRequest's per-step fields, interned once for the process lifetime.
+struct SpecUpdateFields
+{
+    PyObject* seqSlot{PyUnicode_InternFromString("py_seq_slot")};
+    PyObject* endId{PyUnicode_InternFromString("py_end_id")};
+    PyObject* maxNewTokens{PyUnicode_InternFromString("py_max_new_tokens")};
+    PyObject* origPromptLen{PyUnicode_InternFromString("py_orig_prompt_len")};
+    PyObject* stopWords{PyUnicode_InternFromString("py_stop_words_list")};
+    PyObject* numAccepted{PyUnicode_InternFromString("py_num_accepted_draft_tokens")};
+    PyObject* numVerified{PyUnicode_InternFromString("py_num_draft_tokens_verified")};
+    PyObject* rewindLen{PyUnicode_InternFromString("py_rewind_len")};
+    PyObject* draftTokens{PyUnicode_InternFromString("py_draft_tokens")};
+    PyObject* decodingIter{PyUnicode_InternFromString("py_decoding_iter")};
+    PyObject* finishBy{PyUnicode_InternFromString("finish_by")};
+};
+
+nb::object getField(nb::handle object, PyObject* name)
+{
+    PyObject* value = PyObject_GetAttr(object.ptr(), name);
+    if (value == nullptr)
+    {
+        throw nb::python_error();
+    }
+    return nb::steal(value);
+}
+
+void setField(nb::handle object, PyObject* name, nb::handle value)
+{
+    if (PyObject_SetAttr(object.ptr(), name, value.ptr()) != 0)
+    {
+        throw nb::python_error();
+    }
+}
+
+int64_t toInt64(nb::handle value)
+{
+    long long const result = PyLong_AsLongLong(value.ptr());
+    if (result == -1 && PyErr_Occurred())
+    {
+        throw nb::python_error();
+    }
+    return result;
+}
+
+bool isTrue(nb::handle value)
+{
+    int const result = PyObject_IsTrue(value.ptr());
+    if (result < 0)
+    {
+        throw nb::python_error();
+    }
+    return result != 0;
+}
+
+//! SpecSampler._update_requests_lean for all rows in one call. Returns false, having changed nothing, when a
+//! request is not a native LlmRequest or a buffer or slot is outside the layout below; the caller then runs the
+//! Python loop, which raises where it would.
+bool specUpdateRequests(nb::handle requests, at::Tensor const& newTokens, at::Tensor const& newTokensLens,
+    at::Tensor const& nextDraftTokens, std::optional<at::Tensor> const& verifyLens,
+    std::optional<std::vector<int64_t>> const& draftLens, int64_t runtimeDraftLen, int64_t maxAcceptedPathLen,
+    int64_t maxSeqLen, nb::handle stopCheck)
+{
+    static SpecUpdateFields const fields;
+    auto const isHostInt = [](at::Tensor const& tensor, int64_t dims)
+    { return tensor.device().is_cpu() && tensor.scalar_type() == at::kInt && tensor.dim() == dims; };
+    if (!PyList_Check(requests.ptr()) || !isHostInt(newTokens, 3) || !isHostInt(newTokensLens, 1)
+        || !isHostInt(nextDraftTokens, 2) || (verifyLens && !isHostInt(*verifyLens, 1)) || runtimeDraftLen < 0
+        || newTokens.size(0) < maxAcceptedPathLen || newTokens.size(2) < 1)
+    {
+        return false;
+    }
+    auto const numSlots = std::min({newTokens.size(1), newTokensLens.size(0), nextDraftTokens.size(0)});
+    auto const numRequests = static_cast<std::size_t>(PyList_GET_SIZE(requests.ptr()));
+
+    struct LiveRow
+    {
+        std::size_t index;
+        tb::LlmRequest* request;
+        nb::handle handle;
+        int64_t slot;
+    };
+
+    std::vector<LiveRow> live;
+    live.reserve(numRequests);
+    for (std::size_t index = 0; index < numRequests; ++index)
+    {
+        nb::handle handle = PyList_GET_ITEM(requests.ptr(), static_cast<Py_ssize_t>(index));
+        tb::LlmRequest* request = nullptr;
+        if (!nb::try_cast<tb::LlmRequest*>(handle, request, false) || request == nullptr)
+        {
+            return false;
+        }
+        if (request->getState() == tb::LlmRequestState::kGENERATION_COMPLETE)
+        {
+            continue;
+        }
+        nb::object const slotValue = getField(handle, fields.seqSlot);
+        if (!PyLong_Check(slotValue.ptr()))
+        {
+            return false;
+        }
+        int64_t const slot = toInt64(slotValue);
+        if (slot < 0 || slot >= numSlots || (draftLens && index >= draftLens->size())
+            || (verifyLens && static_cast<int64_t>(index) >= verifyLens->size(0)))
+        {
+            return false;
+        }
+        live.push_back({index, request, handle, slot});
+    }
+
+    auto const tokens = newTokens.accessor<int32_t, 3>();
+    auto const lens = newTokensLens.accessor<int32_t, 1>();
+    auto const drafts = nextDraftTokens.accessor<int32_t, 2>();
+    auto const draftWidth = std::min<int64_t>(runtimeDraftLen, nextDraftTokens.size(1));
+    std::optional<at::TensorAccessor<int32_t, 1>> windows;
+    if (verifyLens)
+    {
+        windows.emplace(verifyLens->accessor<int32_t, 1>());
+        // Every window is checked before any request changes.
+        for (auto const& row : live)
+        {
+            int64_t const window = (*windows)[static_cast<int64_t>(row.index)];
+            int64_t const numNewTokens = lens[row.slot];
+            int64_t maxNewTokens = std::min(window, maxAcceptedPathLen);
+            if (draftLens)
+            {
+                maxNewTokens = std::min(maxNewTokens, (*draftLens)[row.index] + 1);
+            }
+            if (window < 1 || window > runtimeDraftLen + 1 || numNewTokens < 1 || numNewTokens > maxNewTokens)
+            {
+                throw nb::value_error(
+                    "executed verify_lens must be positive and new_tokens_lens must fit the executed window, "
+                    "original proposals, and token storage");
+            }
+        }
+    }
+
+    for (auto const& row : live)
+    {
+        nb::handle const handle = row.handle;
+        int64_t const numNewTokens = lens[row.slot];
+        if (numNewTokens > maxAcceptedPathLen)
+        {
+            std::string const message = "accepted " + std::to_string(numNewTokens)
+                + " tokens in one step, but new_tokens is sized for " + std::to_string(maxAcceptedPathLen);
+            PyErr_SetString(PyExc_AssertionError, message.c_str());
+            throw nb::python_error();
+        }
+        nb::object const endIdValue = getField(handle, fields.endId);
+        bool const hasEndId = !endIdValue.is_none();
+        int64_t const endId = hasEndId ? toInt64(endIdValue) : 0;
+        int64_t const numTokens = row.request->getNumTokens(0);
+        int64_t const maxNewTokens = toInt64(getField(handle, fields.maxNewTokens));
+        int64_t const origPromptLen = toInt64(getField(handle, fields.origPromptLen));
+        int64_t const room = std::min(maxNewTokens - (numTokens - origPromptLen), maxSeqLen - numTokens);
+        bool const hasStopWords = isTrue(getField(handle, fields.stopWords));
+        for (int64_t i = 0; i < numNewTokens; ++i)
+        {
+            auto const token = tokens[i][row.slot][0];
+            row.request->addNewToken(token, 0);
+            std::optional<tle::FinishReason> reason;
+            if (hasEndId && token == endId)
+            {
+                reason = tle::FinishReason::kEND_ID;
+            }
+            else if (i + 1 >= room)
+            {
+                reason = tle::FinishReason::kLENGTH;
+            }
+            else if (hasStopWords && isTrue(stopCheck(handle, token, 0)))
+            {
+                reason = tle::FinishReason::kSTOP_WORDS;
+            }
+            if (reason)
+            {
+                handle.attr(nb::handle(fields.finishBy))(*reason, 0);
+                break;
+            }
+        }
+        int64_t const numAccepted = numNewTokens - 1;
+        setField(handle, fields.numAccepted, nb::int_(numAccepted));
+        int64_t const verifiedLen = windows ? (*windows)[static_cast<int64_t>(row.index)] - 1 : runtimeDraftLen;
+        int64_t const draftedLen = draftLens ? (*draftLens)[row.index] : 0;
+        setField(handle, fields.numVerified, nb::int_(std::min(draftedLen, verifiedLen)));
+        setField(handle, fields.rewindLen, nb::int_(verifiedLen - numAccepted));
+        nb::list nextDraft;
+        for (int64_t j = 0; j < draftWidth; ++j)
+        {
+            nextDraft.append(drafts[row.slot][j]);
+        }
+        setField(handle, fields.draftTokens, nextDraft);
+        setField(handle, fields.decodingIter, nb::int_(toInt64(getField(handle, fields.decodingIter)) + 1));
+    }
+    return true;
+}
+
+} // namespace
+
 void initBindings(nb::module_& m)
 {
     using GenLlmReq = tb::GenericLlmRequest<runtime::ITensor::SharedPtr>;
@@ -478,6 +679,13 @@ void initBindings(nb::module_& m)
         nb::arg("requests"), nb::arg("tokens"), nb::arg("beam_idx"),
         "Add new tokens to multiple LLM requests. The tokens vector should contain tokens for beam beam_idx of all "
         "requests in order.");
+
+    m.def("spec_update_requests", &specUpdateRequests, nb::arg("requests"), nb::arg("new_tokens"),
+        nb::arg("new_tokens_lens"), nb::arg("next_draft_tokens"), nb::arg("verify_lens").none(),
+        nb::arg("draft_lens").none(), nb::arg("runtime_draft_len"), nb::arg("max_accepted_path_len"),
+        nb::arg("max_seq_len"), nb::arg("stop_check"),
+        "SpecSampler's per-request update of all rows of a step in one call; False (nothing changed) when the "
+        "Python loop must run instead.");
 
     m.def(
         "prepare_encoder_decoder_inputs",

@@ -213,3 +213,20 @@ def test_graph_output_scatter_under_cuda_malloc_async():
         timeout=120,
     )
     assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-3000:]
+
+
+@pytest.mark.parametrize("side_stream", [False], ids=["main_stream"])
+def test_slot_table_follows_batch_changes(monkeypatch, side_stream):
+    """Batches that keep, change, reorder and return to earlier slots store each step's rows at its
+    requests' slots, and count each request's drafts as the general form does."""
+    sampler = _sampler(monkeypatch)
+    sampler.stores_on_side_stream = side_stream
+    batches = ((6, 2), (6, 2), (1, 5, 3), (6, 2), (2, 6), (2, 6), (0,))
+    for seed, slots in enumerate(batches, start=1):
+        scheduled, outputs = _step(seed, slots)
+        effective = 1 if seed == 5 else None
+        scheduled.generation_requests[0].py_draft_tokens_effective_len = effective
+        state = sampler.sample_async(scheduled, outputs, [])
+        state.sampler_event.synchronize()
+        _assert_step(state, scheduled, outputs)
+        assert state.draft_lens == [3 if effective is None else 1] + [3] * (len(slots) - 1)

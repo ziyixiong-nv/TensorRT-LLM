@@ -134,6 +134,7 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
             "request_cancellation",
             "inflight_cancel_active",
             "requires_gen_cancellation_consensus",
+            "note_gen_broadcast",
         ]
     )
     engine.disagg.supports_logical_context_cancellation.return_value = True
@@ -292,7 +293,8 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     group.run(cancel)
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for engine, request in zip(engines, requests):
-        assert engine.dist.calls == [("tp_allgather", ([], {}, [], [], {}))] * 2
+        # Every rank joins the empty vote; with no cancel ID anywhere, none repeats it.
+        assert engine.dist.calls == [("tp_allgather", ([], {}, [], [], {}))]
         assert not engine.active_requests and not engine.canceled_req_ids
         assert request.is_finished_due_to_cancellation
         assert engine.async_transfer_manager.requests_in_transfer() == {11: request}

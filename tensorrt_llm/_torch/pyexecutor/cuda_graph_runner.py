@@ -388,6 +388,7 @@ class CUDAGraphRunner:
     _capture_variants: Tuple[Optional[int], ...] = ()
     # Default for runners built without __init__ (test stubs).
     _adp_graph_batch_hint: Optional[List[Tuple[bool, int, int]]] = None
+    _adp_graph_batch_modes: Optional[List[int]] = None
     # Whether _agree_graph_shape can agree on a replay key (config.skip_adp_count_gather).
     _agreement_carries_replay_key = True
 
@@ -468,6 +469,7 @@ class CUDAGraphRunner:
         # Callers outside the executor loop (warmup, KV-cache estimation,
         # drafters) never see one and gather exactly as before.
         self._adp_graph_batch_hint: Optional[List[Tuple[bool, int, int]]] = None
+        self._adp_graph_batch_modes: Optional[List[int]] = None
 
     def _create_shared_static_tensors(self):
         """Allocates static tensors sized for the largest possible batch."""
@@ -1826,18 +1828,31 @@ class CUDAGraphRunner:
         # configured batch size; that sum is just padded_bs.
         return padded_bs <= self.config.batch_size
 
-    def set_adp_graph_batch_hint(self, hint: List[Tuple[bool, int,
-                                                        int]]) -> None:
+    def set_adp_graph_batch_hint(
+            self,
+            hint: List[Tuple[bool, int, int]],
+            sampling_modes: Optional[List[int]] = None) -> None:
         """Stash the per-rank ``(can_run_cuda_graph, batch_size, tier)`` rows.
 
-        Overwrites any previous hint. Must be called identically on every
-        attention-DP rank (see ``_adp_graph_batch_hint``).
+        ``sampling_modes``, when given, are every rank's ``sampling_mode`` of
+        the padding exchange (see ``take_sampling_modes``). Overwrites any
+        previous hint. Must be called identically on every attention-DP rank
+        (see ``_adp_graph_batch_hint``).
         """
         self._adp_graph_batch_hint = hint
+        self._adp_graph_batch_modes = sampling_modes
 
     def clear_adp_graph_batch_hint(self) -> None:
         """Drop an unconsumed hint (no-op when none is set)."""
         self._adp_graph_batch_hint = None
+        self._adp_graph_batch_modes = None
+
+    def adp_hint_sampling_mode(self) -> Optional[int]:
+        """This rank's sampling mode carried by the pending padding hint, or None."""
+        modes = self._adp_graph_batch_modes
+        if self._adp_graph_batch_hint is None or modes is None:
+            return None
+        return modes[self.config.mapping.tp_rank]
 
     def _get_padded_batch(self,
                           batch: ScheduledRequests,
@@ -1923,10 +1938,15 @@ class CUDAGraphRunner:
             # present, otherwise perform the gather. The hint is popped so it
             # can never be reused by a later forward.
             graph_batch_info = self._adp_graph_batch_hint
+            hinted_modes = self._adp_graph_batch_modes
             self._adp_graph_batch_hint = None
+            self._adp_graph_batch_modes = None
             if graph_batch_info is None:
                 graph_batch_info = self._gather_adp_graph_batch_info(
                     batch, can_run_cuda_graph, SampleType.FULL, sampling_mode)
+            elif sampling_mode is not None and hinted_modes is not None:
+                # Bound to this call's batch, as the gather binds them.
+                self._sampling_modes = (batch, hinted_modes)
             if all(rank_info[0] for rank_info in graph_batch_info):
                 new_batch_size = max(rank_info[1]
                                      for rank_info in graph_batch_info)
