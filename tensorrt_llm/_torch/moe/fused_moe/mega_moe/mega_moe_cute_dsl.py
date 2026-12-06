@@ -1873,6 +1873,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def slots_of_experts(self, expert_ids: torch.Tensor) -> torch.Tensor:
         """The slots the static placement routes ``expert_ids`` [rows, top_k] to, as the launch does."""
         if self._replicated:
+            if expert_ids.is_cuda:
+                from .replica_slots import replica_slots
+
+                return replica_slots(self._slot_of_expert, expert_ids, int(self.num_experts))
             return _replica_slots(self._slot_of_expert, expert_ids, int(self.num_experts))
         return torch.index_select(self._slot_of_expert, 0, expert_ids.reshape(-1)).view(
             expert_ids.shape

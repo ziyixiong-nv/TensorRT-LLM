@@ -127,11 +127,11 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         return None
 
     def _can_backfill_main_kv(self, draft_model) -> bool:
-        return (
-            bool(self._draft_kv_buffers)
-            and not self.mapping.enable_attention_dp
-            and draft_model.dspark_model._tp_attention_ready
-        )
+        if not self._draft_kv_buffers:
+            return False
+        if self.mapping.enable_attention_dp:
+            return super()._can_backfill_main_kv(draft_model)
+        return draft_model.dspark_model._tp_attention_ready
 
     def _fused_accept(
         self, logits, attn_metadata, spec_metadata, vocab_sharded=False, prepare=None

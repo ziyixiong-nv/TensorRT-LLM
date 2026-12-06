@@ -421,7 +421,10 @@ class EngramAdpExchange:
         # Epoch 0 = never sent (zero-filled buffers); the first exchange is epoch 1.
         self._state = torch.tensor([1, 0], dtype=torch.int32, device=device)
         num_sms = _multi_processor_count(device.index)
+        from tensorrt_llm._utils import get_sm_version
+
         self._max_programs = num_sms
+        self._recv_programs = max(1, num_sms * (8 if get_sm_version() == 107 else 1))
         self._push_programs = max(1, int(num_sms * _PUSH_SM_FRACTION))
         self._keepalive = keepalive
 
@@ -583,7 +586,7 @@ class EngramAdpExchange:
         num_words = round_.local_count * self.heads * (self.dim // 2)
         if num_words == 0:
             return out
-        grid = max(1, min(triton.cdiv(num_words, _RECV_BLOCK), self._max_programs))
+        grid = max(1, min(triton.cdiv(num_words, _RECV_BLOCK), self._recv_programs))
         _receive_kernel[(grid,)](
             out.view(torch.int32),
             self._state,

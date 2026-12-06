@@ -577,6 +577,20 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
             for stage in range(self.num_stages)
         )
 
+    @staticmethod
+    def _context_drafter_fits_balancer(draft_config: ModelConfig) -> bool:
+        """Keep the context-KV-only drafter when the balancer is absent or static with no draft layers."""
+        lb = getattr(draft_config, "moe_load_balancer", None)
+        if lb is None:
+            return True
+        if (getattr(lb, "layer_updates_per_iter", 0) or 0) > 0:
+            return False
+        assignments = getattr(lb, "initial_global_assignments", None) or {}
+        if not assignments:
+            return True
+        base = int(draft_config.pretrained_config.num_hidden_layers)
+        return not any(int(layer) >= base for layer in assignments)
+
     def __init__(
         self,
         draft_config: ModelConfig,
@@ -585,9 +599,8 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
         context_kv_only: bool = False,
         **kwargs,
     ) -> None:
-        # The context-only drafter has no MoE layer, so a target load balancer places nothing there.
         use_ctx_only = context_kv_only or (
-            is_context_worker and getattr(draft_config, "moe_load_balancer", None) is None
+            is_context_worker and self._context_drafter_fits_balancer(draft_config)
         )
         draft_model_cls = _DSv41DSparkContextDraftModel if use_ctx_only else self.draft_model_cls
         super().__init__(draft_config, *args, draft_model_cls=draft_model_cls, **kwargs)

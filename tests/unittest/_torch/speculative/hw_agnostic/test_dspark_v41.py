@@ -1144,7 +1144,7 @@ def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
         moe_load_balancer=object() if has_eplb else None,
     )
     wrapper = modeling_dspark._build_dspark_draft(target, draft, None, SimpleNamespace())
-    slim = role == "context" and not has_eplb
+    slim = role == "context"
     expected = modeling_dspark_v41._DSv41DSparkContextDraftModel if slim else DSv41DSparkDraftModel
     selected_draft.assert_called_once_with(expected)
     assert wrapper.is_dspark_context_worker is (role == "context")
