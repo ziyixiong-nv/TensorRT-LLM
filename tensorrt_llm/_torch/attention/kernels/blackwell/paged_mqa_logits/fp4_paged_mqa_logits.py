@@ -38,8 +38,9 @@ Epilogue dtype flows:
   fp16 path: tmem_load fp32 → cvt fp16 → packed ReLU/FMA (fma.rn.f16x2) → store
   bf16 path: tmem_load fp32 → cvt bf16 → packed ReLU/FMA (fma.rn.bf16x2) → store
 
-  Op surface accepts fp32 weights; the host wrapper casts to `epi_dtype`
-  before passing to the kernel, so the tma_atom_w dtype matches `self.epi_bytes`.
+  Op surface accepts fp32 weights; the host wrapper casts them to `epi_dtype`,
+  except for split rows, whose fp32 weights the bf16 epilogue converts as it
+  caches them (`weight_dtype`).
 
 The module also contains a standalone correctness driver with input generation,
 FP4 quantization, schedule construction, compilation, dispatch, and a PyTorch
@@ -205,6 +206,53 @@ def _st_global_f32_if(addr_i64, fval, flag, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _st_global_lo16(addr_i64, packed, *, loc=None, ip=None):
+    """Store the low 16 bits of ``packed`` at ``addr_i64``."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr_i64).ir_value(loc=loc, ip=ip), Int32(packed).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .b16 l, h;\n\tmov.b32 {l, h}, $1;\n\tst.global.b16 [$0], l;\n\t}",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _bf16x2_hsum_dup(packed, *, loc=None, ip=None) -> Int32:
+    """lo + hi of a BF16 pair in both halves (the BF16 add of the two halves)."""
+    return Int32(
+        llvm.inline_asm(
+            Int32.mlir_type,
+            [Int32(packed).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b16 l, h;\n\t.reg .b32 a, b;\n\tmov.b32 {l, h}, $1;\n\tmov.b32 a, {l, l};\n\t"
+            "mov.b32 b, {h, h};\n\tadd.bf16x2 $0, a, b;\n\t}",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16_hi_as_f32(packed, *, loc=None, ip=None) -> cutlass.Float32:
+    """The BF16 in the high half of ``packed`` as FP32 (exact)."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            cutlass.Float32.mlir_type,
+            [Int32(packed).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b32 t;\n\tand.b32 t, $1, -65536;\n\tmov.b32 $0, t;\n\t}",
+            "=f,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def pack_f16x2(
     a: Float16,
     b: Float16,
@@ -259,27 +307,6 @@ def fma_f16x2(
             ],
             "fma.rn.f16x2 $0, $1, $2, $3;",
             "=r,r,r,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def max_f16x2(
-    a: Int32,
-    b: Int32,
-    *,
-    loc=None,
-    ip=None,
-) -> Int32:
-    i32_ty = Int32.mlir_type
-    return Int32(
-        llvm.inline_asm(
-            i32_ty,
-            [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
-            "max.f16x2 $0, $1, $2;",
-            "=r,r,r",
             loc=loc,
             ip=ip,
         )
@@ -358,27 +385,6 @@ def fma_bf16x2(
 
 
 @dsl_user_op
-def max_bf16x2(
-    a: Int32,
-    b: Int32,
-    *,
-    loc=None,
-    ip=None,
-) -> Int32:
-    i32_ty = Int32.mlir_type
-    return Int32(
-        llvm.inline_asm(
-            i32_ty,
-            [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
-            "max.bf16x2 $0, $1, $2;",
-            "=r,r,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def add_bf16x2(
     a: Int32,
     b: Int32,
@@ -414,12 +420,38 @@ def unpack_bf16x2(
     return r0, r1
 
 
+@dsl_user_op
+def cvt_x2(
+    lo: cutlass.Float32,
+    hi: cutlass.Float32,
+    half: str,
+    relu: bool,
+    *,
+    loc=None,
+    ip=None,
+) -> Int32:
+    """Two FP32 values (``max(x, 0)`` first if ``relu``) rounded to a packed ``half`` pair, ``lo`` low; one CVT."""
+    return Int32(
+        llvm.inline_asm(
+            Int32.mlir_type,
+            [
+                cutlass.Float32(hi).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(lo).ir_value(loc=loc, ip=ip),
+            ],
+            f"cvt.rn{'.relu' if relu else ''}.{half}x2.f32 $0, $1, $2;",
+            "=r,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _rcv(dt, lo, hi):
+    return cvt_x2(lo, hi, "f16" if dt is Float16 else "bf16", True)
+
+
 def _pk(dt, a, b):
     return pack_f16x2(a, b) if dt is Float16 else pack_bf16x2(a, b)
-
-
-def _mx(dt, a, b):
-    return max_f16x2(a, b) if dt is Float16 else max_bf16x2(a, b)
 
 
 def _fm(dt, a, b, c):
@@ -432,6 +464,10 @@ def _ad(dt, a, b):
 
 def _up(dt, a):
     return unpack_f16x2(a) if dt is Float16 else unpack_bf16x2(a)
+
+
+# (epilogue, logits) dtypes of split query rows: FP32, or BF16 reduced in BF16.
+_SPLIT_ROW_DTYPES = ((cutlass.Float32, cutlass.Float32), (cutlass.BFloat16, cutlass.BFloat16))
 
 
 def _subview(tensor, offset, count):
@@ -572,6 +608,7 @@ class FP4MQALogitsKernel:
         row_heads: int = 0,
         emit_block_max: bool = False,
         use_pdl: bool = TRTLLM_ENABLE_PDL,
+        weight_dtype=None,
     ):
         # The epilogue FMA works on head groups of 4. The N tile itself only
         # needs the tcgen05 rule (8 <= N <= N_max, N % 8 == 0); the SF layouts
@@ -712,15 +749,11 @@ class FP4MQALogitsKernel:
             )
         if emit_block_meta and not use_batched_store:
             raise ValueError("emit_block_meta reads result_arr; it needs use_batched_store")
-        # Per-arch optimization gates (None = auto). On Rubin the
-        # backend schedules the UMMA consumer-release late in the math loop
-        # for nn=2-shaped loops, throttling the MMA pipe per KV tile.
+        # Per-arch optimization gates (None = auto).
         # - use_flat_logits_view (flat logits view + carried row offset):
         #   regresses on Rubin at every nn, growing with ctx; pure win on
         #   Blackwell. Auto: off on Rubin.
-        # - use_two_level_task_loop (two-level task loop): the late release
-        #   triggers at nn_atom=2, where the flat loop wins; all other nn
-        #   keep the two-level loop. Auto: on except Rubin nn_atom=2.
+        # - use_two_level_task_loop (two-level task loop). Auto: on.
         # The flat-view-off Rubin value was tuned on exact instantiations; with
         # the uneven epilogue dispatch it cost 1.4-1.9x on Rubin, so the auto
         # value keeps the flat view on for uneven instantiations.
@@ -728,7 +761,7 @@ class FP4MQALogitsKernel:
         if use_flat_logits_view is None:
             use_flat_logits_view = not (is_rubin and not self.uneven)
         if use_two_level_task_loop is None:
-            use_two_level_task_loop = not (is_rubin and _next_n_atom == 2)
+            use_two_level_task_loop = True
         self.use_flat_logits_view = use_flat_logits_view
         self.use_two_level_task_loop = use_two_level_task_loop
         # relu(x) = (x+|x|)/2 (FADD2+abs, register-path only, paired with a
@@ -741,7 +774,8 @@ class FP4MQALogitsKernel:
         # ``row_heads`` < num_heads: each query row holds num_heads / row_heads
         # rows of row_heads consecutive heads, each written as its own logits
         # row (out_rows per sequence) and reduced in DeepGEMM's add order,
-        # (s0x + s1x) + (s0y + s1y), so the logits are DeepGEMM's bits.
+        # (s0x + s1x) + (s0y + s1y), so FP32 logits are DeepGEMM's bits; a BF16
+        # epilogue reduces in BF16 in the same order.
         self.split_rows = num_heads // row_heads if row_heads else 1
         self.row_heads = num_heads // self.split_rows
         if self.split_rows > 1 and (
@@ -750,8 +784,7 @@ class FP4MQALogitsKernel:
             or num_next_n_atoms != 1
             or self.uneven
             or num_epi_subtiles != 1
-            or epi_dtype != cutlass.Float32
-            or output_dtype != cutlass.Float32
+            or (epi_dtype, output_dtype) not in _SPLIT_ROW_DTYPES
             or not use_batched_store
             or emit_block_meta
             or emit_seed_counts
@@ -759,7 +792,7 @@ class FP4MQALogitsKernel:
             or emit_cand_bucketed
         ):
             raise ValueError(
-                "Split query rows need FP32, one atom, one epilogue sub-tile, "
+                "Split query rows need FP32 or BF16 logits, one atom, one epilogue sub-tile, "
                 "batched stores and no GVR emission"
             )
         self.out_rows = next_n * self.split_rows
@@ -769,19 +802,34 @@ class FP4MQALogitsKernel:
             num_next_n_atoms != 1
             or self.uneven
             or not use_batched_store
-            or output_dtype != cutlass.Float32
+            or output_dtype not in (cutlass.Float32, cutlass.BFloat16)
         ):
-            raise ValueError("Block maxima need one atom, batched stores and FP32 logits")
+            raise ValueError("Block maxima need one atom, batched stores and FP32 or BF16 logits")
         self.emit_block_max = emit_block_max
-        # The emission keeps the epilogue fast with 4 fewer register-cached weights per token.
-        self.block_max_w_cut = 4 if emit_block_max else 0
+        # BF16 logits with block maxima: row sums kept as BF16 pairs and stored through per-request row pointers
+        self.row_ptr_store = bool(
+            emit_block_max
+            and not emit_block_meta
+            and epi_dtype is cutlass.BFloat16
+            and output_dtype is cutlass.BFloat16
+        )
+        # The emission keeps the FP32 epilogue fast with 4 fewer register-cached weights per token;
+        # packed epilogues cache weight pairs, so every head fits.
+        self.block_max_w_cut = 4 if emit_block_max and epi_dtype == cutlass.Float32 else 0
         # epi_bytes covers fp16 and bf16 (FP8 only handled fp16).
         self.epi_bytes = 2 if epi_dtype in (cutlass.Float16, cutlass.BFloat16) else 4
+        # Head weights arrive as epi_dtype, or as fp32 for a split-row bf16 epilogue.
+        self.w_dtype = epi_dtype if weight_dtype is None else weight_dtype
+        if self.w_dtype != epi_dtype and (
+            self.w_dtype != cutlass.Float32 or epi_dtype != cutlass.BFloat16 or self.split_rows == 1
+        ):
+            raise ValueError("Only split rows with a BF16 epilogue read FP32 head weights")
+        self.w_bytes = 4 if self.w_dtype == cutlass.Float32 else 2
         # sW stage stride padded to 128-byte SMEM alignment for TMA bulk copy.
         # Without padding, e.g. fp16 + N=32 gives 64B per stage, so stage 1
         # at +64 would be misaligned (TMA requires 128-byte aligned SMEM dest).
-        w_stage_bytes = self.N * self.epi_bytes
-        self.w_stage_stride = ((w_stage_bytes + 127) // 128 * 128) // self.epi_bytes
+        w_stage_bytes = self.N * self.w_bytes
+        self.w_stage_stride = ((w_stage_bytes + 127) // 128 * 128) // self.w_bytes
         self.output_dtype = output_dtype
         if num_epi_subtiles > 1 and num_heads % num_epi_subtiles != 0:
             raise ValueError("num_heads must be divisible by num_epi_subtiles")
@@ -804,6 +852,9 @@ class FP4MQALogitsKernel:
         # This parameter could be tuned when needed.
         # self.num_umma_stages = 2 if next_n == 1 else 1
         self.num_umma_stages = 1
+        # The BF16 block-max path keeps two accumulator stages per math warpgroup where their TMEM fits
+        if self.row_ptr_store and self.N <= 128 and _target_is_rubin():
+            self.num_umma_stages = 2
         # KV pipeline depth
         self.num_kv_stages = 6
         # smem_pad_bytes (FP8 sub-partition opt knob) dropped.
@@ -863,6 +914,13 @@ class FP4MQALogitsKernel:
                 qa, self.num_next_n_atoms, self.atom_base, self.atom_rem
             )
 
+    def _weight_pair(self, a, b):
+        """Two cached head weights as one packed epilogue register (FP32 weights rounded once, exactly here)."""
+        edt = self.epi_dtype
+        if cutlass.const_expr(self.w_dtype != edt):
+            return cvt_x2(a, b, "f16" if edt is Float16 else "bf16", False)
+        return _pk(edt, a, b)
+
     def _epi_tokens(
         self,
         n_valid,
@@ -909,7 +967,7 @@ class FP4MQALogitsKernel:
                 q_idx,
                 packed_zero,
             )
-        if cutlass.const_expr(self.use_batched_store):
+        if cutlass.const_expr(self.use_batched_store and not self.row_ptr_store):
             # Batched STG: all result_arr[r] -> mLogits in one pass.
             for r in range(n_valid * self.split_rows):
                 if cutlass.const_expr(self.use_flat_logits_view):
@@ -997,18 +1055,28 @@ class FP4MQALogitsKernel:
                 ):
                     # This head starts the next row: close the previous one.
                     row = t * self.split_rows + h_g // self.row_heads - 1
-                    result_arr[row] = self.output_dtype((s0x + s1x) + (s0y + s1y))
-                    s0x = cutlass.Float32(0.0)
-                    s0y = cutlass.Float32(0.0)
-                    s1x = cutlass.Float32(0.0)
-                    s1y = cutlass.Float32(0.0)
+                    if cutlass.const_expr(self.row_ptr_store):
+                        result_arr[row] = _bf16x2_hsum_dup(_ad(edt, ps01, ps23))
+                        ps01 = pz
+                        ps23 = pz
+                    elif cutlass.const_expr(self.epi_dtype != cutlass.Float32):
+                        h0, h1 = _up(edt, _ad(edt, ps01, ps23))
+                        result_arr[row] = self.output_dtype(h0 + h1)
+                        ps01 = pz
+                        ps23 = pz
+                    else:
+                        result_arr[row] = self.output_dtype((s0x + s1x) + (s0y + s1y))
+                        s0x = cutlass.Float32(0.0)
+                        s0y = cutlass.Float32(0.0)
+                        s1x = cutlass.Float32(0.0)
+                        s1y = cutlass.Float32(0.0)
                 # packed path catches fp16 & bf16
                 if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
-                    pa01 = _mx(edt, _pk(edt, edt(acc_vec[n0]), edt(acc_vec[n0 + 1])), pz)
-                    pa23 = _mx(edt, _pk(edt, edt(acc_vec[n0 + 2]), edt(acc_vec[n0 + 3])), pz)
+                    pa01 = _rcv(edt, acc_vec[n0], acc_vec[n0 + 1])
+                    pa23 = _rcv(edt, acc_vec[n0 + 2], acc_vec[n0 + 3])
                     r0 = t * NUM_W_IN_REG + h_g
-                    ps01 = _fm(edt, pa01, _pk(edt, w_cache[r0], w_cache[r0 + 1]), ps01)
-                    ps23 = _fm(edt, pa23, _pk(edt, w_cache[r0 + 2], w_cache[r0 + 3]), ps23)
+                    ps01 = _fm(edt, pa01, w_cache[r0 // 2], ps01)
+                    ps23 = _fm(edt, pa23, w_cache[r0 // 2 + 1], ps23)
                 else:
                     x0 = acc_vec[n0]
                     x1 = acc_vec[n0 + 1]
@@ -1048,17 +1116,30 @@ class FP4MQALogitsKernel:
                 ):
                     # This head starts the next row: close the previous one.
                     row = t * self.split_rows + h_g // self.row_heads - 1
-                    result_arr[row] = self.output_dtype((s0x + s1x) + (s0y + s1y))
-                    s0x = cutlass.Float32(0.0)
-                    s0y = cutlass.Float32(0.0)
-                    s1x = cutlass.Float32(0.0)
-                    s1y = cutlass.Float32(0.0)
+                    if cutlass.const_expr(self.row_ptr_store):
+                        result_arr[row] = _bf16x2_hsum_dup(_ad(edt, ps01, ps23))
+                        ps01 = pz
+                        ps23 = pz
+                    elif cutlass.const_expr(self.epi_dtype != cutlass.Float32):
+                        h0, h1 = _up(edt, _ad(edt, ps01, ps23))
+                        result_arr[row] = self.output_dtype(h0 + h1)
+                        ps01 = pz
+                        ps23 = pz
+                    else:
+                        result_arr[row] = self.output_dtype((s0x + s1x) + (s0y + s1y))
+                        s0x = cutlass.Float32(0.0)
+                        s0y = cutlass.Float32(0.0)
+                        s1x = cutlass.Float32(0.0)
+                        s1y = cutlass.Float32(0.0)
                 if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
-                    pa01 = _mx(edt, _pk(edt, edt(acc_vec[n0]), edt(acc_vec[n0 + 1])), pz)
-                    pa23 = _mx(edt, _pk(edt, edt(acc_vec[n0 + 2]), edt(acc_vec[n0 + 3])), pz)
+                    pa01 = _rcv(edt, acc_vec[n0], acc_vec[n0 + 1])
+                    pa23 = _rcv(edt, acc_vec[n0 + 2], acc_vec[n0 + 3])
                     w_i = t * num_heads + h_g
-                    ps01 = _fm(edt, pa01, _pk(edt, sw_col[w_i], sw_col[w_i + 1]), ps01)
-                    ps23 = _fm(edt, pa23, _pk(edt, sw_col[w_i + 2], sw_col[w_i + 3]), ps23)
+                    w0, w1, w2, w3 = (sw_col[w_i + k] for k in range(4))
+                    if cutlass.const_expr(self.w_dtype != self.epi_dtype):
+                        w0, w1, w2, w3 = (edt(w) for w in (w0, w1, w2, w3))
+                    ps01 = _fm(edt, pa01, _pk(edt, w0, w1), ps01)
+                    ps23 = _fm(edt, pa23, _pk(edt, w2, w3), ps23)
                 else:
                     x0 = acc_vec[n0]
                     x1 = acc_vec[n0 + 1]
@@ -1102,7 +1183,11 @@ class FP4MQALogitsKernel:
             else:
                 result_t = s0x + s0y + s1x + s1y
         # drop * scale_val (FP4 SF baked into acc).
-        if cutlass.const_expr(self.use_batched_store):
+        if cutlass.const_expr(self.row_ptr_store):
+            result_arr[t * self.split_rows + self.split_rows - 1] = _bf16x2_hsum_dup(
+                _ad(edt, ps01, ps23)
+            )
+        elif cutlass.const_expr(self.use_batched_store):
             result_arr[t * self.split_rows + self.split_rows - 1] = self.output_dtype(result_t)
         elif cutlass.const_expr(self.use_flat_logits_view):
             out_off_t = out_row_off + t * logits_stride0 + kv_pos
@@ -1110,6 +1195,28 @@ class FP4MQALogitsKernel:
         else:
             out_row = self._atom_out_row_base(q_idx) + t
             mLogits_2d[(out_row, kv_pos)] = self.output_dtype(result_t)
+
+    @cute.jit
+    def _store_rows(self, result_arr, kv_pos, kv_tile, lg_ptr, lg_step, bm_ptr, row_vis, lane):
+        """One tile's BF16 logits rows (lg_step bytes apart) and their 32-position maxima (lane r stores row r's)."""
+        p = lg_ptr + cutlass.Int64(kv_tile) * cutlass.Int64(self.block_kv * 2)
+        for r in cutlass.range_constexpr(self.out_rows):
+            if cutlass.const_expr(r > 0):
+                p = p + lg_step
+            _st_global_lo16(p, result_arr[r])
+        mine = cutlass.Float32(float("-inf"))
+        for r in cutlass.range_constexpr(self.out_rows):
+            value = cutlass.Float32(float("-inf"))
+            if kv_pos < row_vis[r]:
+                value = _bf16_hi_as_f32(result_arr[r])
+            value = cute.arch.warp_redux_sync(value, "fmax")
+            if lane == r:
+                mine = value
+        _st_global_f32_if(
+            bm_ptr + cutlass.Int64(kv_tile) * cutlass.Int64(self.block_kv // 32 * 4),
+            mine,
+            cutlass.Int32(lane < self.out_rows),
+        )
 
     @cute.jit
     def _emit_block_max(self, result_arr, kv_pos, q_idx, mBlockMax32, row_vis):
@@ -1458,7 +1565,7 @@ class FP4MQALogitsKernel:
         #                 [SF:   phys_block_kv * 4 bytes (UE8M0 packed int32)]
         b: cute.Tensor,  # Q: [N, head_dim/2, batch_size] uint8 (FP4 packed)
         sf_q: cute.Tensor,  # Q SF: [N, batch_size] int32 (4 UE8M0 packed per token)
-        weights: cute.Tensor,  # [N, batch_size] epi_dtype (cast by host wrapper)
+        weights: cute.Tensor,  # [N, batch_size] w_dtype
         logits: cute.Tensor,  # [batch_size * next_n, max_context_len]
         block_table: cute.Tensor,  # [batch_size, max_blocks_per_seq]
         context_lens: cute.Tensor,  # [batch_size]
@@ -1662,7 +1769,7 @@ class FP4MQALogitsKernel:
             )
 
         b_copy_size = cute.size_in_bytes(b_dtype, b_smem_layout)
-        w_copy_size = self.N * self.epi_bytes
+        w_copy_size = self.N * self.w_bytes
         # Per sub-block (FP4):
         #   phys_block_kv * (head_dim/2) bytes data + phys_block_kv * 4 bytes SF
         kv_tma_bytes_per_subblock = phys_block_kv * half_head_dim
@@ -2048,7 +2155,7 @@ class FP4MQALogitsKernel:
         # smem_pad_bytes block removed — perf knob always 0 in FP4.
         # Weights SMEM: [N, num_q_stages], shared Q barrier
         sW = smem.allocate_tensor(
-            element_type=self.epi_dtype,
+            element_type=self.w_dtype,
             layout=w_smem_layout_staged,
             byte_alignment=128,
         )
@@ -2848,13 +2955,18 @@ class FP4MQALogitsKernel:
                     - self.block_max_w_cut,
                     num_heads,
                 )
-                w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n,), self.epi_dtype)
+                # Packed epilogues cache head-weight pairs, one 32-bit register each.
+                if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
+                    w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n // 2,), Int32)
+                else:
+                    w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n,), self.epi_dtype)
                 # Batched STG: hold reduced result per t in register; the
                 # actual STG happens once after the for-t loop to land all
                 # STGs in one contiguous LSU phase.
                 if cutlass.const_expr(self.use_batched_store):
                     result_arr = cute.make_rmem_tensor(
-                        (next_n * self.split_rows,), self.output_dtype
+                        (next_n * self.split_rows,),
+                        Int32 if self.row_ptr_store else self.output_dtype,
                     )
                 else:
                     result_arr = None
@@ -2892,6 +3004,21 @@ class FP4MQALogitsKernel:
                 else:
                     mLogits_2d = mLogits
                     mLogits_flat = out_row_off = logits_stride0 = None
+                if cutlass.const_expr(self.row_ptr_store):
+                    lg_base = cutlass.Int64(mLogits.iterator.toint())
+                    lg_stride0 = cutlass.Int64(mLogits.layout.stride[0])
+                    lg_step = lg_stride0 * cutlass.Int64(2)
+                    bm_base = cutlass.Int64(mBlockMax32.iterator.toint())
+                    bm_stride0 = cutlass.Int64(mBlockMax32.layout.stride[0])
+                    lane = cute.arch.lane_idx()
+                    bm_lane_row = cutlass.Int64(min(lane, cutlass.Int32(self.out_rows - 1)))
+                    bm_col = cutlass.Int64(
+                        cute.arch.shuffle_sync(cutlass.Int32(m_coord), 0) // cutlass.Int32(32)
+                    )
+                    lg_ptr = cutlass.Int64(0)
+                    bm_ptr = cutlass.Int64(0)
+                else:
+                    lg_ptr = bm_ptr = lg_step = lane = None
 
                 if cutlass.const_expr(self.emit_block_meta):
                     ctx_cur = cutlass.Int32(0)
@@ -2949,6 +3076,14 @@ class FP4MQALogitsKernel:
                         if cutlass.const_expr(self.emit_block_max):
                             for r_v in cutlass.range_constexpr(self.out_rows):
                                 row_vis[r_v] = mRowVisible[self._atom_out_row_base(q_idx) + r_v]
+                        if cutlass.const_expr(self.row_ptr_store):
+                            row0_q = cutlass.Int64(self._atom_out_row_base(q_idx))
+                            lg_ptr = lg_base + (
+                                row0_q * lg_stride0 + cutlass.Int64(m_coord)
+                            ) * cutlass.Int64(2)
+                            bm_ptr = bm_base + (
+                                (row0_q + bm_lane_row) * bm_stride0 + bm_col
+                            ) * cutlass.Int64(4)
                         if cutlass.const_expr(self.use_flat_logits_view):
                             out_row_off = (
                                 cutlass.Int64(self._atom_out_row_base(q_idx)) * logits_stride0
@@ -2968,14 +3103,20 @@ class FP4MQALogitsKernel:
                         # the fp32 epilogue. The smem-path heads below always
                         # use unscaled weights (halving them there measured
                         # worse in every form tried).
-                        for t_i in cutlass.range_constexpr(next_n):
-                            for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
-                                w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
-                                if cutlass.const_expr(
-                                    self.epi_dtype == cutlass.Float32 and self.use_relu_trick
-                                ):
-                                    w_val = w_val * 0.5
-                                w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
+                        if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
+                            for t_i in cutlass.range_constexpr(next_n):
+                                for w_j in cutlass.range_constexpr(0, NUM_W_IN_REG, 2):
+                                    w_cache[(t_i * NUM_W_IN_REG + w_j) // 2] = self._weight_pair(
+                                        sW[(t_i * num_heads + w_j, q_stage_local)],
+                                        sW[(t_i * num_heads + w_j + 1, q_stage_local)],
+                                    )
+                        else:
+                            for t_i in cutlass.range_constexpr(next_n):
+                                for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
+                                    w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
+                                    if cutlass.const_expr(self.use_relu_trick):
+                                        w_val = w_val * 0.5
+                                    w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
                         if cutlass.const_expr(self.emit_block_meta):
                             # Flush the PREVIOUS request's hit accumulators
                             # before switching context.
@@ -3042,12 +3183,10 @@ class FP4MQALogitsKernel:
                     #                                          rollover runs next)
                     # First iteration is unconditional, matching the original: the
                     # outer while is only entered when the committed (q, kv) != end.
-                    # Gate (use_two_level_task_loop=False, Rubin nn_atom=2 auto):
-                    # forcing kv_go False after the body degenerates the inner
-                    # loop to a single trip, restoring the original flat loop
-                    # (per-task q-change check) without duplicating the skeleton.
-                    # On Rubin the nn=2-shaped two-level loop makes the backend
-                    # schedule the UMMA release late in the loop; flat wins there.
+                    # Gate (use_two_level_task_loop=False): forcing kv_go False
+                    # after the body degenerates the inner loop to a single trip,
+                    # restoring the original flat loop (per-task q-change check)
+                    # without duplicating the skeleton.
                     kv_go = cutlass.Boolean(True)
                     while kv_go:
                         # Process KV block for group 0 (kv_idx + 0)
@@ -3132,9 +3271,20 @@ class FP4MQALogitsKernel:
                         )
                         if cutlass.const_expr(not self.uneven):
                             self._epi_tokens(next_n, *ops)
-                            if cutlass.const_expr(self.emit_block_max):
+                            if cutlass.const_expr(self.emit_block_max and not self.row_ptr_store):
                                 self._emit_block_max(
                                     result_arr, kv_pos, q_idx, mBlockMax32, row_vis
+                                )
+                            if cutlass.const_expr(self.row_ptr_store):
+                                self._store_rows(
+                                    result_arr,
+                                    kv_pos,
+                                    kv_idx,
+                                    lg_ptr,
+                                    lg_step,
+                                    bm_ptr,
+                                    row_vis,
+                                    lane,
                                 )
                             if cutlass.const_expr(self.emit_block_meta):
                                 # Meta pass over the batched results: same post-conversion
@@ -3664,13 +3814,18 @@ class FP4MQALogitsKernel:
                     - self.block_max_w_cut,
                     num_heads,
                 )
-                w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n,), self.epi_dtype)
+                # Packed epilogues cache head-weight pairs, one 32-bit register each.
+                if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
+                    w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n // 2,), Int32)
+                else:
+                    w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n,), self.epi_dtype)
                 # Batched STG: hold reduced result per t in register; the
                 # actual STG happens once after the for-t loop to land all
                 # STGs in one contiguous LSU phase.
                 if cutlass.const_expr(self.use_batched_store):
                     result_arr = cute.make_rmem_tensor(
-                        (next_n * self.split_rows,), self.output_dtype
+                        (next_n * self.split_rows,),
+                        Int32 if self.row_ptr_store else self.output_dtype,
                     )
                 else:
                     result_arr = None
@@ -3708,6 +3863,21 @@ class FP4MQALogitsKernel:
                 else:
                     mLogits_2d = mLogits
                     mLogits_flat = out_row_off = logits_stride0 = None
+                if cutlass.const_expr(self.row_ptr_store):
+                    lg_base = cutlass.Int64(mLogits.iterator.toint())
+                    lg_stride0 = cutlass.Int64(mLogits.layout.stride[0])
+                    lg_step = lg_stride0 * cutlass.Int64(2)
+                    bm_base = cutlass.Int64(mBlockMax32.iterator.toint())
+                    bm_stride0 = cutlass.Int64(mBlockMax32.layout.stride[0])
+                    lane = cute.arch.lane_idx()
+                    bm_lane_row = cutlass.Int64(min(lane, cutlass.Int32(self.out_rows - 1)))
+                    bm_col = cutlass.Int64(
+                        cute.arch.shuffle_sync(cutlass.Int32(m_coord), 0) // cutlass.Int32(32)
+                    )
+                    lg_ptr = cutlass.Int64(0)
+                    bm_ptr = cutlass.Int64(0)
+                else:
+                    lg_ptr = bm_ptr = lg_step = lane = None
 
                 if cutlass.const_expr(self.emit_block_meta):
                     ctx_cur = cutlass.Int32(0)
@@ -3765,6 +3935,14 @@ class FP4MQALogitsKernel:
                         if cutlass.const_expr(self.emit_block_max):
                             for r_v in cutlass.range_constexpr(self.out_rows):
                                 row_vis[r_v] = mRowVisible[self._atom_out_row_base(q_idx) + r_v]
+                        if cutlass.const_expr(self.row_ptr_store):
+                            row0_q = cutlass.Int64(self._atom_out_row_base(q_idx))
+                            lg_ptr = lg_base + (
+                                row0_q * lg_stride0 + cutlass.Int64(m_coord)
+                            ) * cutlass.Int64(2)
+                            bm_ptr = bm_base + (
+                                (row0_q + bm_lane_row) * bm_stride0 + bm_col
+                            ) * cutlass.Int64(4)
                         if cutlass.const_expr(self.use_flat_logits_view):
                             out_row_off = (
                                 cutlass.Int64(self._atom_out_row_base(q_idx)) * logits_stride0
@@ -3784,14 +3962,20 @@ class FP4MQALogitsKernel:
                         # the fp32 epilogue. The smem-path heads below always
                         # use unscaled weights (halving them there measured
                         # worse in every form tried).
-                        for t_i in cutlass.range_constexpr(next_n):
-                            for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
-                                w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
-                                if cutlass.const_expr(
-                                    self.epi_dtype == cutlass.Float32 and self.use_relu_trick
-                                ):
-                                    w_val = w_val * 0.5
-                                w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
+                        if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
+                            for t_i in cutlass.range_constexpr(next_n):
+                                for w_j in cutlass.range_constexpr(0, NUM_W_IN_REG, 2):
+                                    w_cache[(t_i * NUM_W_IN_REG + w_j) // 2] = self._weight_pair(
+                                        sW[(t_i * num_heads + w_j, q_stage_local)],
+                                        sW[(t_i * num_heads + w_j + 1, q_stage_local)],
+                                    )
+                        else:
+                            for t_i in cutlass.range_constexpr(next_n):
+                                for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
+                                    w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
+                                    if cutlass.const_expr(self.use_relu_trick):
+                                        w_val = w_val * 0.5
+                                    w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
                         if cutlass.const_expr(self.emit_block_meta):
                             # Flush the PREVIOUS request's hit accumulators
                             # before switching context.
@@ -3857,12 +4041,10 @@ class FP4MQALogitsKernel:
                     #                                          rollover runs next)
                     # First iteration is unconditional, matching the original: the
                     # outer while is only entered when the committed (q, kv) != end.
-                    # Gate (use_two_level_task_loop=False, Rubin nn_atom=2 auto):
-                    # forcing kv_go False after the body degenerates the inner
-                    # loop to a single trip, restoring the original flat loop
-                    # (per-task q-change check) without duplicating the skeleton.
-                    # On Rubin the nn=2-shaped two-level loop makes the backend
-                    # schedule the UMMA release late in the loop; flat wins there.
+                    # Gate (use_two_level_task_loop=False): forcing kv_go False
+                    # after the body degenerates the inner loop to a single trip,
+                    # restoring the original flat loop (per-task q-change check)
+                    # without duplicating the skeleton.
                     kv_go = cutlass.Boolean(True)
                     while kv_go:
                         # Process KV block for group 1 (kv_idx + 1)
@@ -3940,9 +4122,20 @@ class FP4MQALogitsKernel:
                         )
                         if cutlass.const_expr(not self.uneven):
                             self._epi_tokens(next_n, *ops)
-                            if cutlass.const_expr(self.emit_block_max):
+                            if cutlass.const_expr(self.emit_block_max and not self.row_ptr_store):
                                 self._emit_block_max(
                                     result_arr, kv_pos, q_idx, mBlockMax32, row_vis
+                                )
+                            if cutlass.const_expr(self.row_ptr_store):
+                                self._store_rows(
+                                    result_arr,
+                                    kv_pos,
+                                    kv_idx_1,
+                                    lg_ptr,
+                                    lg_step,
+                                    bm_ptr,
+                                    row_vis,
+                                    lane,
                                 )
                             if cutlass.const_expr(self.emit_block_meta):
                                 # Meta pass over the batched results: same post-conversion

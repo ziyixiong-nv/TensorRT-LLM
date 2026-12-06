@@ -678,6 +678,11 @@ void sentinelCombine(torch::Tensor const& payload, int64_t localNumTokens, torch
 //   formats), the expert ids and optionally the weights, in the workspace's sentinel payload format, and
 //   expertIdPayloadIndex / invalidTokenExpertId must be given. Received rows are then (source rank, token), not
 //   compacted, and rows of tokens not routed here carry invalidTokenExpertId.
+//   - zeroRegion: optional local uint8 bytes (16-byte aligned, a multiple of 16) the dispatch kernel also zeroes,
+//   e.g. a combine payload the experts will add into; without zeroState the caller orders it after every reader.
+//   - zeroState / zeroIndex: optional int64 [4] state of the workspace's two combine regions (MoeA2ADispatchParams::
+//   zero_state) and the region this step uses; zeroRegion (region zeroIndex) is then zeroed only when the previous
+//   dispatch's step used the other region, and region zeroIndex's tag records it.
 //
 // Return values:
 //   - recvTensors: Vector of receive buffers (one tensor per payload), each [ep_size, runtimeMaxTokensPerRank,
@@ -693,7 +698,8 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     torch::Tensor const& workspace, torch::Tensor const& metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
     int64_t epSize, int64_t topK, int64_t numExperts, torch::optional<torch::Tensor> eplbLocalStats,
     torch::optional<int64_t> expertIdPayloadIndex, torch::optional<int64_t> invalidTokenExpertId, bool enableRankMask,
-    torch::optional<torch::Tensor> activeRankMask, bool useSentinel)
+    torch::optional<torch::Tensor> activeRankMask, bool useSentinel, torch::optional<torch::Tensor> zeroRegion,
+    torch::optional<torch::Tensor> zeroState, int64_t zeroIndex)
 {
     using tensorrt_llm::kernels::moe_comm::PayloadDescriptor;
     using tensorrt_llm::kernels::moe_comm::MoeA2ADispatchParams;
@@ -844,6 +850,26 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
         return recvTensors;
     };
 
+    if (zeroRegion.has_value())
+    {
+        torch::Tensor const& zero = zeroRegion.value();
+        CHECK_TH_CUDA(zero);
+        CHECK_TYPE(zero, torch::kUInt8);
+        TORCH_CHECK(zero.is_contiguous(), "zero_region must be contiguous");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(zero.data_ptr()) % 16 == 0 && zero.numel() % 16 == 0,
+            "zero_region must be 16-byte aligned and a multiple of 16 bytes");
+        TORCH_CHECK(!useSentinel, "A sentinel dispatch does not take a zero_region");
+    }
+    if (zeroState.has_value())
+    {
+        torch::Tensor const& state = zeroState.value();
+        CHECK_TH_CUDA(state);
+        CHECK_TYPE(state, torch::kInt64);
+        TORCH_CHECK(state.is_contiguous() && state.numel() == 4, "zero_state must be a contiguous int64 [4] tensor");
+        TORCH_CHECK(zeroIndex == 0 || zeroIndex == 1, "zero_index must be 0 or 1");
+        TORCH_CHECK(!useSentinel, "A sentinel dispatch does not take a zero_state");
+    }
+
     if (useSentinel)
     {
         TORCH_CHECK(!enableEplb, "A sentinel dispatch does not gather EPLB statistics");
@@ -939,6 +965,17 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     else
     {
         TORCH_CHECK(!hasActiveRankMask(activeRankMask), "active_rank_mask requires enable_rank_mask=True");
+    }
+
+    if (zeroRegion.has_value())
+    {
+        params.zero_ptr = zeroRegion->data_ptr();
+        params.zero_bytes = zeroRegion->numel();
+    }
+    if (zeroState.has_value())
+    {
+        params.zero_state = zeroState->data_ptr<int64_t>();
+        params.zero_index = static_cast<int>(zeroIndex);
     }
 
     params.stream = at::cuda::getCurrentCUDAStream();
@@ -1224,7 +1261,10 @@ TORCH_LIBRARY_FRAGMENT(trtllm, module)
         "int? invalid_token_expert_id=None, "
         "bool enable_rank_mask=False, "
         "Tensor? active_rank_mask=None, "
-        "bool use_sentinel=False) -> (Tensor(a!)[], int, Tensor(a!))");
+        "bool use_sentinel=False, "
+        "Tensor(b!)? zero_region=None, "
+        "Tensor(c!)? zero_state=None, "
+        "int zero_index=0) -> (Tensor(a!)[], int, Tensor(a!))");
     module.def(
         "moe_a2a_combine(Tensor(a) payload, int local_num_tokens,"
         "Tensor(a!) workspace, Tensor metainfo, int runtime_max_tokens_per_rank, "

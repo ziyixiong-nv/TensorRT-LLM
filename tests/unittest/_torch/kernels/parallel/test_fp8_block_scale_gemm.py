@@ -783,6 +783,36 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
     _assert_fp8_close(inplace_output, output, max_diff=1e-5)
 
 
+@pytest.mark.skipif(
+    getSMVersion() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="The test requires SM107 and SM107 CuTe DSL support.",
+)
+def test_cute_dsl_mxfp8_prefill_gemm_rubin_alpha_forms_share_tactic():
+    """A 0-dim and a 1-element alpha run the same compiled prefill tactic."""
+    m, n, k = 4096, 1024, 1024
+    torch.random.manual_seed(0)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / k
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / k
+    a_fp8, a_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(a)
+    b_fp8, b_sf_k128 = per_block_cast_to_fp8_e8m0(b)
+    b_sf = fp8_utils.transform_k128_scales_to_cutedsl_mxfp8_layout(b_sf_k128,
+                                                                   mn=n,
+                                                                   k=k)
+
+    alphas = (torch.ones((), dtype=torch.float32, device="cuda"),
+              torch.ones(1, dtype=torch.float32, device="cuda"),
+              torch.ones((), dtype=torch.float32, device="cuda"))
+    outputs = [
+        cute_dsl_custom_ops.cute_dsl_mxfp8_prefill_gemm_rubin(
+            a_fp8, b_fp8, a_sf, b_sf, alpha) for alpha in alphas
+    ]
+
+    assert outputs[0] is not None
+    for output in outputs[1:]:
+        torch.testing.assert_close(output, outputs[0], atol=0, rtol=0)
+    torch.testing.assert_close(outputs[0], a @ b.t(), atol=1e-3, rtol=1e-3)
+
+
 def test_mxfp8_alpha_cache_rejects_first_init_during_capture():
     """A capture cannot perform the per-device cache's one-time allocation."""
     device = torch.device("cuda", 31415)

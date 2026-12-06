@@ -45,9 +45,10 @@ void checkDeviceScalars(at::Tensor const& tensor, int64_t count, at::Device devi
 //! FP8 CSA2 sparse context attention over the shared KV bank; see kernels/csa2SparseContext/csa2SparseContext.h.
 //! q is E4M3 [M, 64, 512], or BF16 [M, 64, 512] with q_scale (FP32 [1]) to quantize it with. Writes output
 //! (BF16 [M, 64, 512]) on the current stream; allocates nothing and needs no workspace. With output_scale, output is
-//! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the BF16 output:
-//! E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4, M rounded up to 4],
-//! rotated back at positions (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
+//! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the output,
+//! quantized from FP32: E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4,
+//! M rounded up to 4] (unit token stride, or unit block stride for token-major storage), rotated back at positions
+//! (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
@@ -68,9 +69,10 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
         TORCH_CHECK(outputScale->is_cuda() && outputScale->device() == q.device()
                 && outputScale->scalar_type() == at::kFloat && outputScale->dim() == 3
                 && outputScale->size(0) == output.size(0) && outputScale->size(1) == output.size(2) / 128
-                && outputScale->size(2) == (q.size(0) + 3) / 4 * 4 && outputScale->stride(2) == 1,
+                && outputScale->size(2) == (q.size(0) + 3) / 4 * 4
+                && (outputScale->stride(2) == 1 || outputScale->stride(1) == 1),
             "csa2_sparse_context: output_scale must be CUDA float32 [groups, heads_per_group * 4, num_tokens rounded "
-            "up to 4] with unit token stride");
+            "up to 4] with unit token or block stride");
         TORCH_CHECK(positions.has_value() && positions->is_cuda() && positions->device() == q.device()
                 && (positions->scalar_type() == at::kInt || positions->scalar_type() == at::kLong)
                 && positions->dim() == 1 && positions->size(0) >= q.size(0) && positions->is_contiguous(),
@@ -152,6 +154,7 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
         params.fp8Scale = outputScale->data_ptr<float>();
         params.fp8ScaleGroupStride = outputScale->stride(0);
         params.fp8ScaleBlockStride = outputScale->stride(1);
+        params.fp8ScaleTokenStride = outputScale->stride(2);
         params.fp8ScaleRows = static_cast<int>(outputScale->size(2));
         params.positions = positions->data_ptr();
         params.positions64 = positions->scalar_type() == at::kLong;

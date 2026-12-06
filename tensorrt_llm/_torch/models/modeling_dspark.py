@@ -77,6 +77,7 @@ fp8 weights separately; ``forward_embed`` (capture) and ``forward_head`` (block
 draft) are the reference-faithful, unit-validated I/O stages.
 """
 
+import bisect
 import copy
 import json
 import math
@@ -96,7 +97,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._utils import get_sm_version, is_blackwell_datacenter
+from ..._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from ...models.modeling_utils import QuantConfig
 from ..attention.attention import Attention
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -108,7 +109,13 @@ from ..model_config import ModelConfig, MoESelection
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.gated_mlp import GatedMLP
-from ..modules.linear import Linear, TensorParallelMode
+from ..modules.linear import (
+    Linear,
+    TensorParallelMode,
+    flashinfer_mxfp8_autotune_active,
+    flashinfer_mxfp8_decode_graph_capture_active,
+)
+from ..modules.low_m_gemm import _should_apply_low_m_gemm
 from ..modules.mhc.hyper_connection import HCHead
 from ..modules.mhc.mhc_lowm import MoeUnfinalized, mhc_allreduce_post_collapse_norm
 from ..modules.multi_stream_utils import private_stream
@@ -152,6 +159,7 @@ _DSPARK_LINEAR_BACKEND_ENV = "TRTLLM_DSPARK_LINEAR_BACKEND"
 if IS_CUTLASS_DSL_AVAILABLE:
     from ..attention.kernels.blackwell.dspark import tp_argmax
     from ..attention.kernels.blackwell.dspark.generation_prepare import dspark_draft_block_inputs
+    from ..attention.kernels.blackwell.dspark.split_kv_attention import EARLY_NONE, EARLY_WINDOW
     from ..custom_ops.dspark_attention_custom_op import (
         fused_dsv4_dspark_attention,
         is_dsv4_dspark_attention_config_supported,
@@ -715,6 +723,47 @@ def _prepare_dspark_attention_rope(
     return main_freqs, freqs_cis[block_pos]
 
 
+class DSparkNoiseRows:
+    """Stage 0's query and block K/V projections (before RoPE) of the noise token, which fills
+    every draft block after its bonus row: kept in persistent buffers whose noise rows each step
+    reuses, so a step projects only the bonus rows."""
+
+    def __init__(self, max_gens: int):
+        self.max_gens = max_gens
+        # Captured graphs address the buffers directly, so every pair stays alive.
+        self._buffers: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def buffers(
+        self,
+        x: torch.Tensor,
+        wq_a: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        wq_b: torch.Tensor,
+        wkv: torch.Tensor,
+        eps: float,
+        freqs_cis: torch.Tensor,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """``(q [N, block, q dim], K/V [N, block, kv dim])`` holding the noise rows of stage-0
+        input ``x`` (``[G, block, hidden]``, rows after the first of a block = the noise token),
+        N >= G; None for one-row blocks or in a capture before buffers for G rows exist."""
+        gens, block, _ = x.shape
+        if block < 2:
+            return None
+        q, kv = self._buffers[-1] if self._buffers else (None, None)
+        if q is None or q.shape[0] < gens or q.shape[1] != block:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            rows = max(gens, self.max_gens)
+            noise = x[:1, 1]
+            q = torch.empty((rows, block, wq_b.shape[0]), dtype=x.dtype, device=x.device)
+            kv = torch.empty((rows, block, wkv.shape[0]), dtype=x.dtype, device=x.device)
+            q_latent = F.linear(noise, wq_a)
+            q[:, 1:] = F.linear(_rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, freqs_cis), wq_b)
+            kv[:, 1:] = F.linear(noise, wkv)
+            self._buffers.append((q, kv))
+        return q, kv
+
+
 def dspark_attention_forward_batched(
     x: torch.Tensor,
     main_x: torch.Tensor,
@@ -756,6 +805,10 @@ def dspark_attention_forward_batched(
     block_tables: Optional[torch.Tensor] = None,
     capacities: Optional[torch.Tensor] = None,
     mxfp8: "DSparkMXFP8Projections | None" = None,
+    lowm_qkv: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
+    ring: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    noise_rows: Optional[DSparkNoiseRows] = None,
+    main_kv_written: bool = False,
 ) -> torch.Tensor:
     """Batched, CUDA-graph-safe captured-context DSpark draft attention.
 
@@ -797,6 +850,16 @@ def dspark_attention_forward_batched(
             activations quantized per 32 elements and ``wq_a``/``wq_b`` are unused; the output
             projections fall back to BF16 ``wo_a``/``wo_b`` when the grouped GEMM declines (a
             capture before its compile) or the rows exceed ``mxfp8.positions``.
+        lowm_qkv: the fused ``[wq_a; wkv]`` E4M3 weight, its linear UE8M0 scales and the query
+            rank (without ``mxfp8`` and ``qkv_proj``): the small-M kernel then projects the query
+            latent and the block's K/V (exact weights, BF16 activations, FP32 accumulation). The
+            main-KV frame keeps ``wkv``.
+        ring: the paged window's per-slot ring mirror and its slot page tables
+            (:meth:`DSv4DSparkDraftModel.forward_batched`).
+        noise_rows: stage 0's noise-token projections (``x`` holds a bonus row and then noise
+            rows per block): the BF16 projections then run on the bonus rows only.
+        main_kv_written: the paged window already holds each request's main-KV frame (the
+            back-fill wrote it); the fused paged path then skips its projection and write.
 
     Returns:
         ``[G, block, dim]`` attention output (residual stream contribution).
@@ -804,6 +867,8 @@ def dspark_attention_forward_batched(
     g, block, _ = x.shape
     if block_tables is not None and (capacities is None or valid_len is None):
         raise ValueError("Paged DSpark attention requires capacities and valid lengths")
+    if ring is not None and block_tables is None:
+        raise ValueError("A DSpark ring mirror requires the paged window it mirrors")
     if block_tables is None and kv_cache.shape[1] != window_size:
         raise ValueError(
             f"kv_cache window extent {kv_cache.shape[1]} does not match window_size {window_size}"
@@ -829,6 +894,23 @@ def dspark_attention_forward_batched(
     main = torch.cuda.current_stream() if on_gpu else None
     side = private_stream(x.device.index, "dspark_attn_kv") if on_gpu else None
     rows = g * block
+    skip_main_kv = (
+        main_kv_written
+        and block_tables is not None
+        and on_gpu
+        and IS_CUTLASS_DSL_AVAILABLE
+        and _get_dspark_arch_str() is not None
+    )
+    noise = None
+    if (
+        noise_rows is not None
+        and on_gpu
+        and mxfp8 is None
+        and lowm_qkv is None
+        and qkv_proj is None
+        and not callable(wq_b)
+    ):
+        noise = noise_rows.buffers(x, wq_a, q_norm_w, wq_b, wkv, eps, main_freqs)
     if mxfp8 is not None:
         from ..attention.backends.sparse.csa2.projection import mxfp8_quantize_rows, rms_norm_mxfp8
 
@@ -839,13 +921,48 @@ def dspark_attention_forward_batched(
         with torch.cuda.stream(side):
             # Keep the two GEMM outputs live until dispatch so their RMSNorm/RoPE
             # kernels store directly into attention's physical inputs.
-            main_act = mxfp8_quantize_rows(main_x.reshape(g, -1))
-            main_kv_input = _mxfp8_gemm(main_act, mxfp8.wkv).view(g, 1, -1)
+            main_kv_input = None
+            if not skip_main_kv:
+                main_act = mxfp8_quantize_rows(main_x.reshape(g, -1))
+                main_kv_input = _mxfp8_gemm(main_act, mxfp8.wkv).view(g, 1, -1)
             block_kv_input = _mxfp8_gemm(x_act, mxfp8.wkv).view(g, block, -1)
         for tensor in x_act:
             tensor.record_stream(side)
         _, *q_act = rms_norm_mxfp8(_mxfp8_gemm(x_act, mxfp8.wq_a), q_norm_w, eps, normalized=False)
         q = _mxfp8_gemm(q_act, mxfp8.wq_b).view(g, block, n_heads, head_dim)
+    elif lowm_qkv is not None:
+        from ..modules.low_m_gemm import lowm_tiles, mxfp8_lowm_linear
+
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            main_kv_input = None if skip_main_kv else F.linear(main_x, wkv)
+        qkv_weight, qkv_scale, q_rank = lowm_qkv
+        q_latent, block_kv_input = mxfp8_lowm_linear(
+            x.reshape(rows, -1),
+            qkv_weight,
+            qkv_scale,
+            split_n=q_rank,
+            n_tiles=lowm_tiles(qkv_weight.shape[0], rows),
+        )
+        q_latent = q_latent.view(g, block, -1)
+        block_kv_input = block_kv_input.view(g, block, -1)
+        side.wait_stream(main)
+    elif noise is not None:
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            main_kv_input = None if skip_main_kv else F.linear(main_x, wkv)
+            block_kv_input = noise[1][:g]
+            torch.mm(x[:, 0], wkv.t(), out=block_kv_input[:, 0])
+        q_latent = F.linear(x[:, 0], wq_a)
+    elif qkv_proj is None:
+        if on_gpu:
+            side.wait_stream(main)
+        with torch.cuda.stream(side) if on_gpu else nullcontext():
+            # Keep the two GEMM outputs live until dispatch so their RMSNorm/RoPE
+            # kernels store directly into attention's physical inputs.
+            main_kv_input = None if skip_main_kv else F.linear(main_x, wkv)
+            block_kv_input = F.linear(x, wkv)
+        q_latent = F.linear(x, wq_a)
     else:
         if qkv_proj is None:
             if side is not None:
@@ -869,6 +986,13 @@ def dspark_attention_forward_batched(
             if side is not None:
                 side.wait_stream(main)
 
+    # Query: low-rank + per-head RMS + RoPE.
+    if noise is not None:
+        q = noise[0][:g]
+        q_normed = _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, main_freqs)
+        _bf16_gemm(q_normed, wq_b, q[:, 0])
+        q = q.unflatten(-1, (n_heads, head_dim))
+    elif mxfp8 is None:
         q = _q_projection(
             q_latent,
             q_norm_w,
@@ -878,8 +1002,12 @@ def dspark_attention_forward_batched(
             batched_freqs_cis=blk_freqs,
         ).unflatten(-1, (n_heads, head_dim))  # [G, block, h, head_dim]
     # Without the per-head norm only the RoPE tails change: rotate them in place (the same
-    # kernel arithmetic) instead of copying all of q.
-    if q_b_norm_enabled or not _mla_rope_into(q, blk_freqs, q, n_heads, rd, head_dim - rd):
+    # kernel arithmetic) instead of copying all of q; the noise rows' buffer keeps its q.
+    if (
+        noise is not None
+        or q_b_norm_enabled
+        or not _mla_rope_into(q, blk_freqs, q, n_heads, rd, head_dim - rd)
+    ):
         q = _rmsnorm_rope_batched(
             q,
             None,
@@ -934,7 +1062,7 @@ def dspark_attention_forward_batched(
                     start_pos,
                     eps,
                 )
-            else:
+            elif not skip_main_kv:
                 cute_dsl_dspark_rmsnorm_rope_page_write(
                     main_kv_input.contiguous(),
                     kv_norm_w,
@@ -944,6 +1072,8 @@ def dspark_attention_forward_batched(
                     start_pos,
                     capacities,
                     eps,
+                    ring=None if ring is None else ring[0],
+                    slots=None if ring is None else slots,
                 )
             draft_block = cute_dsl_dspark_rmsnorm_rope_draft_block(
                 block_kv_input.contiguous(),
@@ -979,6 +1109,9 @@ def dspark_attention_forward_batched(
                 valid_len,
                 capacities,
             )
+        history = write_target
+        if ring is not None:
+            history, tables = ring
         attention = (
             fused_dsv4_dspark_attention
             if block_tables is None
@@ -987,7 +1120,7 @@ def dspark_attention_forward_batched(
         o = attention(
             q,
             draft_block,
-            write_target,
+            history,
             tables,
             positions,
             valid_lengths,
@@ -1002,8 +1135,13 @@ def dspark_attention_forward_batched(
             for tensor in (main_x, x):
                 tensor.record_stream(side)
             for tensor in (main_kv_input, block_kv_input):
-                tensor.record_stream(main)
-        main_kv = _rmsnorm_rope_batched(main_kv_input, kv_norm_w, eps, rd, main_freqs)
+                if tensor is not None:
+                    tensor.record_stream(main)
+        main_kv = (
+            None
+            if main_kv_input is None
+            else _rmsnorm_rope_batched(main_kv_input, kv_norm_w, eps, rd, main_freqs)
+        )
         kv = _rmsnorm_rope_batched(block_kv_input, kv_norm_w, eps, rd, blk_freqs)
         if block_tables is None:
             write_target[slots, start_pos % window_size] = main_kv.squeeze(1).to(write_target.dtype)
@@ -1011,14 +1149,15 @@ def dspark_attention_forward_batched(
             topk = get_dspark_topk_idxs_batched(window_size, block, start_pos, valid_len)
             o = dspark_sparse_attn(q, kv_full, attn_sink, topk, softmax_scale)
         else:
-            write_dspark_context(
-                main_kv,
-                start_pos[:, None],
-                torch.ones_like(start_pos[:, None], dtype=torch.bool),
-                write_target,
-                block_tables.contiguous(),
-                capacities.contiguous(),
-            )
+            if main_kv is not None:
+                write_dspark_context(
+                    main_kv,
+                    start_pos[:, None],
+                    torch.ones_like(start_pos[:, None], dtype=torch.bool),
+                    write_target,
+                    block_tables.contiguous(),
+                    capacities.contiguous(),
+                )
             positions = (
                 start_pos[:, None] - window_size + torch.arange(window_size, device=x.device)
             )
@@ -1084,8 +1223,17 @@ def dspark_attention_forward_batched(
 
 # Row cap of the small-M kernels the TP path uses (one row per draft position).
 _TP_ATTN_ROW_LIMIT = 64
+# Back-fill rows from which SM107 projects one GEMM over a contiguous copy instead of a strided-batched problem
+# per request, each re-reading the packed weight (below it the copy costs about what it saves).
+_BACKFILL_CONTIG_MIN_ROWS = 64
 # "0" skips the stage-0 token table, freeing its device memory (stage 0 runs its projections).
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
+# Rows up to which the draft's wo_b can run inside the all-reduce boundary.
+_OB_BOUNDARY_MAX_ROWS = 16
+
+
+def _draft_ob_boundary(rows: int) -> bool:
+    return 0 < rows <= _OB_BOUNDARY_MAX_ROWS and is_sm_100f()
 
 
 def _ue8m0_row_scales(scale: torch.Tensor, rows: int, block: int) -> Optional[torch.Tensor]:
@@ -1190,7 +1338,7 @@ def _moe_finalizes_in_boundary(mlp: nn.Module) -> bool:
     experts = getattr(mlp, "experts", None)
     backend = getattr(experts, "backend", experts)
     return (
-        is_blackwell_datacenter()
+        is_sm_100f()
         and getattr(mlp, "shared_experts", None) is not None
         and backend is not None
         and backend.supports_unfinalized_output()
@@ -1225,8 +1373,9 @@ def _dspark_tp_query_input(
     q_a: torch.Tensor, q_norm_w: torch.Tensor, eps: float, block_freqs: torch.Tensor
 ) -> tuple[torch.Tensor, Optional[tuple[torch.Tensor, float]]]:
     """``wq_b``'s input rows and ``rms_norm`` argument for the query latent ``q_a [G*block, rank]``
-    (``block_freqs [G, block, R / 2]``): SM100/SM103 normalize inside the Q-B GEMM, others first."""
-    if is_blackwell_datacenter():
+    (``block_freqs [G, block, R / 2]``): the SM100 family normalizes inside the Q-B GEMM, others
+    first."""
+    if is_sm_100f():
         return q_a, (q_norm_w, eps)
     g, block = block_freqs.shape[:2]
     normalized = _rmsnorm_rope_batched(q_a.view(g, block, -1), q_norm_w, eps, 0, block_freqs)
@@ -1281,20 +1430,29 @@ def dspark_attention_forward_tp(
     capacities: Optional[torch.Tensor] = None,
     main_kv_written: bool = False,
     stage0: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
-) -> torch.Tensor:
+    ring: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+):
     """Captured-context draft attention on this rank's head shard; returns the TP partial sum.
 
     Same math as :func:`dspark_attention_forward_batched` for the V4.1 draft (no per-head query
     norm), on the draft stage's CSA2 attention module ``attn``, whose tensor-parallel native FP8
     weights the checkpoint loader already prepared: ``[wq_a; wkv]`` (``qkv``: fused weight,
     linear UE8M0 scales, query rank) in one small-M GEMM (replicated), ``wq_b`` with the query
-    norm on its input (SM100/SM103) and the query RoPE in its epilogue (this rank's heads), the
-    fused window attention over this rank's heads, the grouped ``wo_a`` and the row-parallel
-    ``wo_b``. The caller reduces the returned ``[G, block, hidden]`` partial across the TP group.
-    ``block_tables`` and ``capacities`` describe managed pages. For a rolling window,
-    ``ring_attention_metadata`` maps the window to the same paged operator.
-    ``stage0`` supplies precomputed ``(q, draft_block)`` in place of projecting ``x``.
-    When ``main_kv_written`` is true, the caller has already synchronized the history write.
+    norm on its input (SM100 family) and the query RoPE in its epilogue (this rank's heads), the
+    fused window attention over this rank's heads, the grouped ``wo_a`` (this rank's groups;
+    ``wo_a_scale``: 128x128-block FP32 or linear UE8M0 scales) and the row-parallel ``wo_b``.
+    The small-M GEMMs dequantize the E4M3 weights exactly in registers (BF16 activations, FP32
+    accumulation). Each request's main-KV frame is written as in the replicated path (``wkv`` is
+    the stage's BF16 copy). The caller reduces the returned ``[G, block, hidden]`` partial across
+    the TP group. ``ring_attention_metadata`` maps the rolling windows to the paged kernel's
+    inputs (:func:`_dspark_ring_attention_metadata`); ``block_tables``/``capacities`` address
+    managed draft-KV pages instead. ``stage0``: the stage-0 table's ``(q, draft_block)``,
+    replacing ``x``'s projections; ``main_kv``: ``(slots, start_pos)`` int32 when the window
+    already holds the main-KV frame, whose write is then skipped; ``main_kv_written`` marks
+    main-KV frames already written by the caller, whose writes must precede this call on the
+    attention stream; ``defer_ob``: may return ``ObUnprojected`` instead; ``ring``: the paged
+    window's per-slot ring mirror and its slot page tables
+    (:meth:`DSv4DSparkDraftModel.forward_batched`).
     """
     from ..modules.low_m_gemm import fp8_grouped_lowm, mxfp8_linear_scale, mxfp8_lowm_linear
 
@@ -1333,6 +1491,8 @@ def dspark_attention_forward_tp(
                     start_pos,
                     capacities,
                     eps,
+                    ring=None if ring is None else ring[0],
+                    slots=None if ring is None else slots,
                 )
                 side_inputs = (main_x, block_tables, start_pos, capacities, step.main_rope_freqs)
     head_dim = attn.qk_head_dim
@@ -1371,6 +1531,17 @@ def dspark_attention_forward_tp(
         block_tables, positions, valid_lengths, capacities = ring_attention_metadata
     else:
         positions, valid_lengths = start_pos, valid_len
+        if ring is not None:
+            kv_window, block_tables = ring
+    # Inputs whose producers completed before the launch's predecessor started: a later stage's
+    # window (back-filled before the step's draft) and draft block (joined from the side stream
+    # after the QKV-A projection completed). Stage 0's table rows are read after the wait: their
+    # gather releases its dependents at entry and may still be writing them.
+    if stage0 is not None:
+        early = EARLY_NONE
+    else:
+        written = main_kv_written
+        early = EARLY_WINDOW if written and side_inputs else EARLY_NONE
     o = fused_dsv4_dspark_attention(
         q.view(g, block, attn.num_heads_tp, head_dim),
         draft_block,
@@ -1383,6 +1554,7 @@ def dspark_attention_forward_tp(
         step.inverse_rope_freqs,
         softmax_scale,
         pdl=True,
+        early=early,
     )
     groups, o_rank, group_k = attn.o_a_proj.shape
     o_lora = fp8_grouped_lowm(
@@ -1543,6 +1715,8 @@ class CompactTPArgmax:
         self.group = None
         # ``[B, K + 1]`` int32 ``[bonus, tokens]`` of the last ``next_tokens`` fused chain, or None.
         self.next_new_tokens: torch.Tensor | None = None
+        # Sorted row counts of the MXFP8 head GEMM that a tuning pass profiled on this rank.
+        self._tuned_head_rows: list[int] = []
 
     @staticmethod
     def supports_head(head: LMHead) -> bool:
@@ -1583,7 +1757,7 @@ class CompactTPArgmax:
                 values, scales = quantize_mxfp8_rows(weight.detach())
                 self._head_fp8 = (head_key, values, torch.ops.trtllm.block_scale_interleave(scales))
                 self._head_fp8_linear_scales = (
-                    scales if _vocab_split(head)[1] > 1 and is_blackwell_datacenter() else None
+                    scales if _vocab_split(head)[1] > 1 and is_sm_100f() else None
                 )
         w1, w2 = markov.markov_w1.weight, markov.markov_w2.weight
         rank, ranks = _vocab_split(head)
@@ -1761,13 +1935,16 @@ class CompactTPArgmax:
         On SM100/SM103 a vocabulary shard at decode rows (``_HEAD_STREAM_MAX_ROWS``) streams the
         copy against the BF16 activations (``mxfp8_head_gemv``: exact products, FP32 sums).
         Otherwise the activations are quantized to MXFP8 for the tuned MXFP8 GEMM
-        (``mxfp8_gemm_autotuned``), whose tactic the engine's MXFP8 warmup picks once, agrees across
-        ranks and keeps in the autotuner cache; every candidate accumulates K in one pass, so the
-        logits do not depend on the pick.
+        (``mxfp8_gemm_autotuned``), whose tactic is cached before capture. SM107 profiles each shape
+        in the decode-graph warmup, including when the model's Linear modules use native backends;
+        other SM107 steps pad their rows to the next tuned row count and never profile. Every
+        candidate accumulates K in one pass; SM107's native tile (a candidate there) differs from
+        the others only in summation order.
         """
         prepared = self._head_fp8
         if prepared is None or head.bias is not None:
             return None
+        from ..custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
         from ..custom_ops.torch_custom_ops import mxfp8_gemm_autotuned
         from ..modules import mxfp8_draft_head
 
@@ -1790,11 +1967,28 @@ class CompactTPArgmax:
                 use_pdl=get_env_enable_pdl(),
             )
             return logits.view(*normalized.shape[:-1], values.shape[0])
-        act, act_scale = torch.ops.trtllm.mxfp8_quantize(
-            normalized.reshape(-1, normalized.shape[-1]), True
+        flat = normalized.reshape(rows, normalized.shape[-1])
+        tune = None
+        backends = MXFP8_DEFAULT_BACKENDS
+        if get_sm_version() == 107:
+            backends = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107")
+            # Native MXFP8 Linear backends skip the FlashInfer tuning pass, so the decode-graph
+            # warmup tunes this head; profiling between serving steps can stall them for seconds.
+            tune = not torch.cuda.is_current_stream_capturing() and (
+                flashinfer_mxfp8_decode_graph_capture_active() or flashinfer_mxfp8_autotune_active()
+            )
+            tuned = self._tuned_head_rows
+            index = bisect.bisect_left(tuned, rows)
+            if tune and (index == len(tuned) or tuned[index] != rows):
+                tuned.insert(index, rows)
+            elif not tune and index < len(tuned) and tuned[index] > rows:
+                # Rows are independent, so the padded rows leave the logits of the others unchanged.
+                flat = F.pad(flat, (0, 0, 0, tuned[index] - rows))
+        act, act_scale = torch.ops.trtllm.mxfp8_quantize(flat, True)
+        logits = mxfp8_gemm_autotuned(
+            act, act_scale, values, swizzled, torch.bfloat16, backends, tune=tune
         )
-        logits = mxfp8_gemm_autotuned(act, act_scale, values, swizzled, torch.bfloat16)
-        return logits.view(*normalized.shape[:-1], values.shape[0])
+        return logits[:rows].view(*normalized.shape[:-1], values.shape[0])
 
 
 # ----------------------------------------------------------------------------
@@ -2246,6 +2440,8 @@ class DSv4DSparkDraftModel(nn.Module):
     confidence_uses_normalized_hidden = True
     # Set by _prepare_tp_attention once every stage can run dspark_attention_forward_tp.
     _tp_attention_ready = False
+    # Set by _prepare_lowm_qkv once every stage holds its small-M QKV-A operands.
+    _lowm_qkv_ready = False
     # The engine's CUDA-graph setting, which the drafter's own ModelConfig does not carry.
     captures_cuda_graphs = False
     # Native FP8 copies for the captured-row projections (set by _cache_fp8_prep_weights).
@@ -2436,6 +2632,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 # now rather than during graph capture.
                 stage._mhc_fused_allreduce()
         self._prepare_tp_attention()
+        self._prepare_lowm_qkv()
         if weights is None:
             return
         if self._use_bf16_linear:
@@ -2512,7 +2709,7 @@ class DSv4DSparkDraftModel(nn.Module):
             and not self._stage0_disabled_for_refit
             and has_fused_allreduce
             and os.environ.get(_STAGE0_TABLE_ENV, "1") == "1"
-            and get_sm_version() in (100, 103)
+            and is_sm_100f()
             # It serves only captured steps, whose stage 0 needs the coefficient stream.
             and self.captures_cuda_graphs
             and self.mtp_layers[0]._mhc_coeff_stream is not None
@@ -2545,6 +2742,34 @@ class DSv4DSparkDraftModel(nn.Module):
             retire_graphs()
         self._stage0_disabled_for_refit = True
         self._stage0_table, self._stage0_ready = None, False
+
+    def _prepare_lowm_qkv(self) -> None:
+        """Bind each stage's fused ``[wq_a; wkv]`` (its CSA2 module's native FP8 weight) to the small-M
+        QKV-A projection of :func:`dspark_attention_forward_batched` under attention DP (load time)."""
+        from ..modules.low_m_gemm import lowm_fp8_mma_fits, lowm_fp8_supported, mxfp8_linear_scale
+
+        self._lowm_qkv_ready = False
+        if (
+            not self.uses_lagged_pre
+            or not self._use_bf16_linear
+            or not self.model_config.mapping.enable_attention_dp
+            or not IS_CUTLASS_DSL_AVAILABLE
+            or not lowm_fp8_supported()
+        ):
+            return
+        for stage in self.mtp_layers:
+            weight = getattr(stage.self_attn, "_fused_qkv_weight", None)
+            if (
+                weight is None
+                or weight.dtype != torch.float8_e4m3fn
+                or not lowm_fp8_mma_fits(_TP_ATTN_ROW_LIMIT, *weight.shape)
+            ):
+                return
+        for stage in self.mtp_layers:
+            attn = stage.self_attn
+            scale = torch.cat((mxfp8_linear_scale(attn.wq_a), mxfp8_linear_scale(attn.wkv)))
+            stage._dspark_lowm_qkv = (attn._fused_qkv_weight, scale, attn.wq_a.weight.shape[0])
+        self._lowm_qkv_ready = True
 
     def _tp_attention_step(
         self,
@@ -2593,6 +2818,14 @@ class DSv4DSparkDraftModel(nn.Module):
             coefficients=stage.hc_attn.lagged_coefficients,
         )
 
+    def _stage0_noise_rows(self) -> DSparkNoiseRows:
+        """Stage 0's noise-token projections for the batched attention-DP draft."""
+        rows = getattr(self, "_noise_rows", None)
+        if rows is None:
+            max_gens = getattr(self.model_config, "max_batch_size", None) or 1
+            rows = self._noise_rows = DSparkNoiseRows(max_gens)
+        return rows
+
     def _stage0_table_for(self, gens: int, rows: int):
         """The stage-0 token table when it serves a one-request attention-TP step of ``rows`` rows,
         else None; the first eager step that would take it fills and checks it."""
@@ -2600,7 +2833,7 @@ class DSv4DSparkDraftModel(nn.Module):
             gens != 1
             or not self._tp_attention_ready
             or os.environ.get(_STAGE0_TABLE_ENV, "1") != "1"
-            or get_sm_version() not in (100, 103)
+            or not is_sm_100f()
             or not self._fuses_moe_boundary(rows)
             or self.embed_tokens is None
             or self.embed_tokens.tp_size != 1
@@ -2800,21 +3033,29 @@ class DSv4DSparkDraftModel(nn.Module):
         captured: torch.Tensor,
         row_index: torch.Tensor,
         all_reduce: Optional[nn.Module] = None,
+        in_order: bool = False,
     ) -> torch.Tensor:
         """``project_captured(captured[row_index])`` for ``row_index`` ``[G, rows]``.
 
         With this rank's ``main_proj`` K-slice (plain TP) only that slice of the rows is gathered
         and projected (native FP8 small-M GEMM), and the partial sums are all-reduced with
         ``main_norm`` fused into the all-reduce (``all_reduce``, by default stage 0's). Under
-        attention DP the checkpoint's FP8 ``main_proj`` runs as an MXFP8 GEMM.
+        attention DP the checkpoint's FP8 ``main_proj`` runs as an MXFP8 GEMM. ``in_order``:
+        ``row_index`` is ``captured``'s first rows in order, read without a gather (attention DP).
         """
         shard = self._main_proj_shard
         rows = row_index.numel()
+        in_order = in_order and shard is None
         if self._main_proj_mxfp8 is not None and rows > 0 and captured.dtype == torch.bfloat16:
-            gathered = captured.index_select(0, row_index.reshape(-1))
+            if in_order:
+                gathered = captured[:rows]
+            else:
+                gathered = captured.index_select(0, row_index.reshape(-1))
             act = torch.ops.trtllm.mxfp8_quantize(gathered, True)
             out = self.mtp_layers[0].main_norm(_mxfp8_gemm(act, self._main_proj_mxfp8))
             return out.view(*row_index.shape, out.shape[-1])
+        if in_order:
+            return self.project_captured(captured[:rows].view(*row_index.shape, -1))
         if shard is None or not 0 < rows <= _TP_ATTN_ROW_LIMIT or captured.dtype != torch.bfloat16:
             return self.project_captured(captured[row_index])
         from ..modules.low_m_gemm import mxfp8_lowm_linear
@@ -2848,18 +3089,36 @@ class DSv4DSparkDraftModel(nn.Module):
             and 0 < num_gens * width <= _TP_ATTN_ROW_LIMIT
         )
 
+    def forks_backfill_dp(self, captured: torch.Tensor) -> bool:
+        """Whether the attention-DP projection of every verified row may run on a side stream: each
+        rank projects its own rows, so the fork has no collective."""
+        return (
+            self._main_proj_shard is None
+            and self.model_config.mapping.enable_attention_dp
+            and captured.dtype == torch.bfloat16
+        )
+
     def project_backfill_rows(
-        self, captured: torch.Tensor, rows: torch.Tensor, all_rows: bool = False
+        self,
+        captured: torch.Tensor,
+        rows: torch.Tensor,
+        all_rows: bool = False,
+        in_order: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The forked projection of ``captured[rows]`` (``rows`` ``[G, W]``) on the fork's
         all-reduce, and the back-fill ``wkv`` of each request's first ``W - 1`` rows (its
         intermediate rows; :meth:`write_context_windows_batched` takes it as ``kv``), or of all
-        ``W`` rows with ``all_rows``."""
+        ``W`` rows with ``all_rows``. Without a ``main_proj`` K-slice (attention DP) the same
+        projections as the unforked back-fill, with no collective; ``in_order``: ``rows`` are
+        ``captured``'s first rows in order, projected without a gather."""
         from ..modules.low_m_gemm import mxfp8_lowm_linear
 
-        main_x = self.project_captured_rows(captured, rows, all_reduce=self.prep_fork_allreduce)
         gens, width = rows.shape
         width -= 0 if all_rows else 1
+        if self._main_proj_shard is None:
+            main_x = self.project_captured_rows(captured, rows, in_order=in_order)
+            return main_x, self._project_backfill_kv(main_x[:, :width])
+        main_x = self.project_captured_rows(captured, rows, all_reduce=self.prep_fork_allreduce)
         weight, scale = self._backfill_wkv_fp8
         interim = main_x[:, :width].reshape(gens * width, -1)
         kv = mxfp8_lowm_linear(interim, weight, scale).view(gens, width, -1)
@@ -2998,25 +3257,31 @@ class DSv4DSparkDraftModel(nn.Module):
     @staticmethod
     def _draft_load_balancer_config(model_config):
         """The draft stages' own balancer config when the target learns its placement in warmup:
-        one slot per draft expert and no assignments, so the warmup learns a one-copy draft
-        placement. Else None: the draft shares the target's slots, which replicate its experts."""
+        one slot per draft expert plus the target's extra slots per rank, and no assignments, so
+        the warmup learns the draft placement (copies included). Else None: the draft shares the
+        target's slots, which replicate its experts."""
         lb_config = getattr(model_config, "moe_load_balancer", None)
         if lb_config is None or not _draft_learns_placement():
             return None
-        num_experts = int(model_config.pretrained_config.n_routed_experts)
+        config = model_config.pretrained_config
+        num_experts = int(config.n_routed_experts)
+        extra_slots = lb_config.num_slots - int(
+            getattr(config, "target_n_routed_experts", num_experts)
+        )
         ep_size = int(model_config.mapping.moe_ep_size)
-        if num_experts % ep_size:
+        if num_experts % ep_size or extra_slots % ep_size or extra_slots < 0:
             raise ValueError(
-                f"DSpark: the draft's {num_experts} experts must split evenly over EP{ep_size} "
-                "for its learned one-copy placement"
+                f"DSpark: the draft's {num_experts} experts and the target's {extra_slots} extra "
+                f"slots must split evenly over EP{ep_size} for its learned placement"
             )
         draft_lb = lb_config.model_copy(
-            update={"num_slots": num_experts, "initial_global_assignments": None}
+            update={"num_slots": num_experts + extra_slots, "initial_global_assignments": None}
         )
         draft_lb.setup(ep_rank=int(model_config.mapping.moe_ep_rank), ep_size=ep_size)
         logger.info(
-            f"DSpark: draft MoE stages hold one slot per expert ({num_experts // ep_size} per "
-            "rank), placed by the warmup placement with the target's layers"
+            f"DSpark: draft MoE stages hold {num_experts // ep_size} experts and "
+            f"{extra_slots // ep_size} extra slots per rank, placed by the warmup placement with "
+            "the target's layers"
         )
         return draft_lb
 
@@ -3141,8 +3406,7 @@ class DSv4DSparkDraftModel(nn.Module):
         eps = float(self._attn_params["eps"])
         positions = positions.to(main_hidden.device).long()
         # main_x is stage-invariant (stage 0's projection), matching forward_embed.
-        stage0 = self.mtp_layers[0]
-        main_x = stage0.main_norm(stage0.main_proj(main_hidden))  # [M, hidden]
+        main_x = self.project_captured(main_hidden)  # [M, hidden]
         freqs = self._dspark_freqs_table(main_x.device)[positions]
         slots = positions % win  # [M]
         mx = main_x.unsqueeze(0)  # [1, M, hidden] for the per-position RoPE layout
@@ -3164,24 +3428,22 @@ class DSv4DSparkDraftModel(nn.Module):
         capacities: torch.Tensor,
         main_x: Optional[torch.Tensor] = None,
         kv: Optional[torch.Tensor] = None,
+        rings: Optional[torch.Tensor] = None,
+        slots: Optional[torch.Tensor] = None,
+        ends: Optional[torch.Tensor] = None,
     ) -> None:
         """Project captured context and store only valid tokens in managed pages.
 
         Inputs have fixed [batch, tokens] leading dimensions. Positions are RoPE
-        frames (logical token position + 1), including for chunked prefill.
+        frames (logical token position + 1), including for chunked prefill. ``rings``
+        (``[slots, stages, 128, head_dim]``) also receive the rows below each request's
+        attention end ``ends`` through ``slots``.
         """
         if positions.numel() == 0 or getattr(self.mtp_layers[0], "_dspark_attn", None) is None:
             return
         rd = int(self._attn_params["rope_head_dim"])
         eps = float(self._attn_params["eps"])
-        if (
-            IS_CUTLASS_DSL_AVAILABLE
-            and _get_dspark_arch_str() is not None
-            and self._attn_params["head_dim"] == 512
-            and rd == 64
-            and pools[0].shape[-2] in (128, 256)
-            and self._backfill_kv_norm_weight is not None
-        ):
+        if self.fused_page_writes() and pools[0].shape[-2] in (128, 256):
             if kv is None:
                 if main_x is None:
                     main_x = self.project_captured(main_hidden)
@@ -3196,8 +3458,13 @@ class DSv4DSparkDraftModel(nn.Module):
                 capacities,
                 [pool[:, 0, 0] for pool in pools],
                 eps,
+                rings=rings,
+                slots=slots,
+                ends=ends,
             )
             return
+        if rings is not None:
+            raise ValueError("DSpark ring mirrors need the fused page writes")
         safe_positions = torch.where(mask, positions, torch.zeros_like(positions))
         freqs = self._dspark_freqs_table(positions.device)[safe_positions]
         if main_x is None and kv is None:
@@ -3213,10 +3480,36 @@ class DSv4DSparkDraftModel(nn.Module):
             values = _rope_last_dims_batched(_rmsnorm(projected, a["kv_norm_w"], eps), rd, freqs)
             write_dspark_context(values, positions, mask, pool[:, 0, 0], block_tables, capacities)
 
+    def fused_page_writes(self) -> bool:
+        """Whether 128-token managed-page writes run the fused kernels (which can mirror rings)."""
+        return (
+            IS_CUTLASS_DSL_AVAILABLE
+            and _get_dspark_arch_str() is not None
+            and self._attn_params["head_dim"] == 512
+            and int(self._attn_params["rope_head_dim"]) == 64
+            and self._backfill_kv_norm_weight is not None
+        )
+
     def project_captured(self, main_hidden: torch.Tensor) -> torch.Tensor:
         """``main_norm(main_proj(main_hidden))``: the stage-0 projection of captured rows."""
         stage0 = self.mtp_layers[0]
-        return stage0.main_norm(stage0.main_proj(main_hidden))
+        proj = stage0.main_proj
+        # Only where Linear.forward would run its plain BF16 GEMM.
+        if (
+            get_sm_version() == 107
+            and isinstance(proj, Linear)
+            and proj.bias is None
+            and proj.tp_size == 1
+            and getattr(proj, "lora", None) is None
+            and getattr(proj, "_locality_domain_weight_shards", None) is None
+            and proj.weight.dtype == main_hidden.dtype == torch.bfloat16
+            and main_hidden.is_cuda
+            and not getattr(proj, "use_cute_dsl_bf16_gemm", False)
+            and not getattr(proj, "use_custom_cublas_mm", False)
+            and not _should_apply_low_m_gemm(main_hidden, proj)
+        ):
+            return stage0.main_norm(_bf16_gemm(main_hidden, proj.weight))
+        return stage0.main_norm(proj(main_hidden))
 
     def _project_backfill_kv(self, main_x: torch.Tensor) -> torch.Tensor:
         """Project all draft stages together, retaining the small-M FP8 path."""
@@ -3402,6 +3695,9 @@ class DSv4DSparkDraftModel(nn.Module):
         windows_ready: Optional[torch.cuda.Event] = None,
         main_kv_written: bool = False,
         stage0: Optional[tuple] = None,
+        lowm_qkv: bool = False,
+        page_ring: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        noise_rows: Optional[DSparkNoiseRows] = None,
     ) -> (
         torch.Tensor
         | tuple[torch.Tensor, torch.Tensor]
@@ -3437,7 +3733,10 @@ class DSv4DSparkDraftModel(nn.Module):
         of all-reducing and post-mapping it here; both need split boundaries.
 
         ``stage0``: stage 0's ``(q, draft_block, coeffs)`` from the stage-0 token table (``coeffs``
-        None: computed here); ``main_kv_written``: see :meth:`forward_batched`.
+        None: computed here); ``main_kv``: see :meth:`forward_batched`; ``lowm_qkv``: the batched
+        attention projects QKV-A on the small-M kernel; ``page_ring``: this stage's ring mirror of
+        the paged window and its slot page tables (:meth:`forward_batched`); ``noise_rows``: see
+        :func:`dspark_attention_forward_batched` (stage 0 only).
         """
         T, block, _, hidden = h.shape
 
@@ -3535,6 +3834,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 capacities=page_capacities,
                 main_kv_written=main_kv_written,
                 stage0=None if stage0 is None else stage0[:2],
+                ring=page_ring,
             )
             if split:
                 attn_allreduce = stage._mhc_fused_allreduce()
@@ -3544,6 +3844,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 )
         elif page_tables is not None or slots is not None:
             assert main_x is not None
+            mxfp8 = getattr(stage, "_dspark_attn_mxfp8", None)
             # Batched, CUDA-graph-safe path (start_pos is a [G] tensor; window is
             # written/read through ``slots``).
             attn = dspark_attention_forward_batched(
@@ -3559,7 +3860,11 @@ class DSv4DSparkDraftModel(nn.Module):
                 block_tables=page_tables,
                 capacities=page_capacities,
                 rope_metadata=rope_metadata,
-                mxfp8=getattr(stage, "_dspark_attn_mxfp8", None),
+                mxfp8=mxfp8,
+                lowm_qkv=stage._dspark_lowm_qkv if lowm_qkv and mxfp8 is None else None,
+                ring=page_ring,
+                noise_rows=noise_rows,
+                main_kv_written=main_kv_written,
                 **stage._dspark_attn,
                 **self._attn_params,
             )
@@ -3784,6 +4089,152 @@ class DSv4DSparkDraftModel(nn.Module):
             pre_mix=pre_mix,
         )
 
+    def first_stage_inputs(
+        self,
+        bonus_token_ids: torch.Tensor,
+        start_pos: torch.Tensor,
+        valid_len: Optional[torch.Tensor],
+    ) -> tuple:
+        """The block inputs and stage-0 gather of :meth:`forward_batched`, which read only the bonus
+        tokens and positions: ``(block_inputs, stage0, rope_table)``, None where it builds them otherwise."""
+        block_inputs = stage0 = rope_table = None
+        if (
+            bonus_token_ids.is_cuda
+            and IS_CUTLASS_DSL_AVAILABLE
+            and _get_dspark_arch_str() is not None
+            and self.embed_tokens.tp_size == 1
+        ):
+            block_inputs = dspark_draft_block_inputs(
+                bonus_token_ids,
+                start_pos,
+                self.embed_tokens.weight,
+                self._dspark_freqs_table(bonus_token_ids.device),
+                block_size=self.block_size,
+                noise_token_id=self.noise_token_id,
+                hc_mult=self.hc_mult,
+                pre_mix=self.uses_lagged_pre,
+            )
+        if block_inputs is None:
+            return None, None, None
+        gens = block_inputs[0].shape[0]
+        rows = gens * self.block_size
+        if self._tp_attention_ready and valid_len is not None and 0 < rows <= _TP_ATTN_ROW_LIMIT:
+            table = self._stage0_table_for(gens, rows)
+            if table is not None:
+                from .dspark_stage0_table import stage0_gather
+
+                blk_freqs = torch.view_as_real(block_inputs[2][1]).reshape(rows, -1, 2)
+                q0, block0, rope_table, coeffs = stage0_gather(
+                    table, bonus_token_ids, blk_freqs, self.noise_token_id, self.block_size
+                )
+                stage0 = (q0, block0, coeffs)
+        return block_inputs, stage0, rope_table
+
+    def first_stage_after_accept_ready(
+        self, gens: int, pools: tuple[torch.Tensor, ...], rings: Optional[torch.Tensor]
+    ) -> bool:
+        """Whether :meth:`first_stage_after_accept` serves a step of ``gens`` requests over these
+        page pools and rings (host checks only)."""
+        rows = gens * self.block_size
+        embed = self.embed_tokens.weight
+        half = int(self._attn_params["rope_head_dim"]) // 2
+        pages = [pool[:, 0, 0] for pool in pools]
+        if (
+            rings is None
+            or not IS_CUTLASS_DSL_AVAILABLE
+            or _get_dspark_arch_str() is None
+            or self.embed_tokens.tp_size != 1
+            or not 0 < rows <= _TP_ATTN_ROW_LIMIT
+            or embed.dtype != torch.bfloat16
+            or embed.shape[1] % 1024
+            or (2 * half) % 4
+            or 2 * half // 4 > 32
+            or self.hc_mult > 32
+            or not 0 < len(pages) <= 4
+            or any(
+                p.stride(2) != 1 or p.stride(1) != p.shape[2] or p.stride(0) != pages[0].stride(0)
+                for p in pages
+            )
+            or not rings.is_contiguous()
+            or not self._stage0_boundary_reads_after_wait(rows)
+        ):
+            return False
+        table = self._stage0_table_for(gens, rows)
+        return table is not None and table.modes is not None
+
+    def _stage0_boundary_reads_after_wait(self, rows: int) -> bool:
+        """Whether stage 0's FFN boundary is the o_b-fused one. The gather releases its dependents
+        before it writes the block inputs, and only that boundary loads the residual after its
+        PDL wait."""
+        from ..modules.low_m_gemm import mxfp8_linear_scale
+        from ..modules.mhc.mhc_lowm import ob_projection_deferrable
+
+        stage = self.mtp_layers[0]
+        fused_allreduce = getattr(stage, "_mhc_fused_allreduce", None)
+        o_b = getattr(getattr(stage, "self_attn", None), "o_b_proj", None)
+        return (
+            fused_allreduce is not None
+            and o_b is not None
+            and fused_allreduce() is not None
+            and _draft_ob_boundary(rows)
+            and ob_projection_deferrable(rows, o_b.weight, mxfp8_linear_scale(o_b))
+        )
+
+    def first_stage_after_accept(
+        self,
+        bonus_token_ids: torch.Tensor,
+        start_pos: torch.Tensor,
+        valid_len: Optional[torch.Tensor],
+        num_accepted: torch.Tensor,
+        main_rows: torch.Tensor,
+        slots: torch.Tensor,
+        main_x: torch.Tensor,
+        block_tables: torch.Tensor,
+        capacities: torch.Tensor,
+        pools: tuple[torch.Tensor, ...],
+        rings: torch.Tensor,
+        width: int,
+    ) -> Optional[tuple]:
+        """:meth:`first_stage_inputs` with the stage-0 table, the ring mirror of each accepted row
+        (``pools`` already hold all ``width`` verified rows) and the bonus rows ``main_x[main_rows]``
+        in one launch: ``(first_stage, bonus_x, (slots, start_pos) int32)``, None where it does not
+        apply."""
+        gens = bonus_token_ids.shape[0]
+        if (
+            not bonus_token_ids.is_cuda
+            or valid_len is None
+            or bonus_token_ids.dtype != torch.int64
+            or start_pos.dtype != torch.int64
+            or not self.first_stage_after_accept_ready(gens, pools, rings)
+        ):
+            return None
+        table = self._stage0_table_for(gens, gens * self.block_size)
+        embed = self.embed_tokens.weight
+        pages = [pool[:, 0, 0] for pool in pools]
+        from .dspark_stage0_table import first_stage_gather
+
+        block_inputs, stage0, rope_table, bonus_x, main_kv = first_stage_gather(
+            table,
+            embed,
+            torch.view_as_real(self._dspark_freqs_table(bonus_token_ids.device)),
+            bonus_token_ids,
+            start_pos,
+            num_accepted,
+            main_rows,
+            slots,
+            main_x,
+            block_tables,
+            capacities,
+            pages,
+            rings,
+            noise_id=self.noise_token_id,
+            block=self.block_size,
+            hc_mult=self.hc_mult,
+            pre_mix=self.uses_lagged_pre,
+            width=width,
+        )
+        return (block_inputs, stage0, rope_table), bonus_x, main_kv
+
     def forward_batched(
         self,
         main_hidden: Optional[torch.Tensor],
@@ -3805,6 +4256,9 @@ class DSv4DSparkDraftModel(nn.Module):
         windows_ready: Optional[torch.cuda.Event] = None,
         main_kv_written: bool = False,
         main_x_rows: Optional[torch.Tensor] = None,
+        kv_rings: Optional[torch.Tensor] = None,
+        ring_tables: Optional[torch.Tensor] = None,
+        first_stage: Optional[tuple] = None,
     ) -> tuple:
         """CUDA-graph-safe batched block-draft forward (all gen requests at once).
 
@@ -3830,9 +4284,18 @@ class DSv4DSparkDraftModel(nn.Module):
                 (``main_hidden`` is then unused).
             next_tokens: A fused Markov chain also writes the next step's input tokens
                 (:meth:`take_next_new_tokens`).
-            windows_ready: Event after a side stream writes the history; the first stage waits.
-            main_kv_written: Marks prewritten main-KV frames for the TP attention path.
+            windows_ready: marks another stream's ``kv_windows`` (or managed history) writes
+                done; only the first stage's attention waits on it.
+            main_kv: ``(slots, start_pos)`` int32 when those writes hold each stage's main-KV frame.
+            main_kv_written: Marks main-KV frames the caller already wrote; the attention then
+                skips their projection and write.
             main_x_rows: Optional bonus-row indices into the projected context in main_x.
+            kv_rings: ``[N, num_stages, 128, head_dim]`` per-slot copies of the paged windows (row
+                ``position % 128``), written with the pages; attention reads them through
+                ``ring_tables`` (``[G, width]`` int32, every entry the request's slot) with the
+                paged positions, valid lengths and capacities, so whole 64-row tiles load at once.
+            first_stage: :meth:`first_stage_inputs` of these bonus tokens and positions when the caller
+                ran it (on another stream, joined).
         Returns:
             ``(draft_tokens [G, block], confidence [G, block] or None)``.
         """
@@ -3842,23 +4305,9 @@ class DSv4DSparkDraftModel(nn.Module):
                 "load_weights(weights) before running the drafter."
             )
         freqs_cis = self._dspark_freqs_table(bonus_token_ids.device)
-        block_inputs = None
-        if (
-            bonus_token_ids.is_cuda
-            and IS_CUTLASS_DSL_AVAILABLE
-            and _get_dspark_arch_str() is not None
-            and self.embed_tokens.tp_size == 1
-        ):
-            block_inputs = dspark_draft_block_inputs(
-                bonus_token_ids,
-                start_pos,
-                self.embed_tokens.weight,
-                freqs_cis,
-                block_size=self.block_size,
-                noise_token_id=self.noise_token_id,
-                hc_mult=self.hc_mult,
-                pre_mix=self.uses_lagged_pre,
-            )
+        if first_stage is None:
+            first_stage = self.first_stage_inputs(bonus_token_ids, start_pos, valid_len)
+        block_inputs, stage0, rope_table = first_stage
         use_tp_attention = (
             self._tp_attention_ready
             and valid_len is not None
@@ -3881,20 +4330,11 @@ class DSv4DSparkDraftModel(nn.Module):
         if main_x is not None:
             main_x = main_x.unsqueeze(1)  # [G, 1, hidden] for the MQA K/V projection
         moe_input_ids = draft_ids.reshape(-1)
-        tp_step = stage0 = None
+        tp_step = None
         rows = x.shape[0] * self.block_size
         if use_tp_attention:
-            table = self._stage0_table_for(x.shape[0], rows) if block_inputs is not None else None
-            rope_table = None
-            if table is not None:
-                from .dspark_stage0_table import stage0_gather
-
-                blk_freqs = torch.view_as_real(rope_metadata[1]).reshape(rows, -1, 2)
-                q0, block0, rope_table, coeffs = stage0_gather(
-                    table, bonus_token_ids, blk_freqs, self.noise_token_id, self.block_size
-                )
-                stage0 = (q0, block0, coeffs)
             tp_step = self._tp_attention_step(rope_metadata, rope_table)
+        lowm_qkv = self._lowm_qkv_ready and 0 < rows <= _TP_ATTN_ROW_LIMIT
         defer = self._fuses_moe_boundary(x.shape[0] * self.block_size) and not return_confidence
 
         ring_attention_metadata = (
@@ -3910,6 +4350,7 @@ class DSv4DSparkDraftModel(nn.Module):
             stage_window = (
                 kv_pages[s][:, 0, 0] if kv_pages is not None else kv_windows[:, s]
             )  # [N, window_size, head_dim]
+            page_ring = None if kv_rings is None else (kv_rings[:, s], ring_tables)
             h = self._forward_stage(
                 stage,
                 h,
@@ -3932,6 +4373,9 @@ class DSv4DSparkDraftModel(nn.Module):
                 windows_ready=windows_ready if s == 0 else None,
                 main_kv_written=main_kv_written,
                 stage0=stage0 if s == 0 else None,
+                lowm_qkv=lowm_qkv,
+                page_ring=page_ring,
+                noise_rows=self._stage0_noise_rows() if s == 0 and tp_step is None else None,
             )
             if defer:
                 h, pre_mix, deferred = h
@@ -4359,6 +4803,15 @@ class DSv4DSparkForCausalLM(nn.Module):
         """CUDA-graph-safe batched draft forward (delegates to the draft model)."""
         return self.dspark_model.forward_batched(main_hidden, bonus_token_ids, start_pos, **kwargs)
 
+    def first_stage_inputs(self, bonus_token_ids, start_pos, valid_len):
+        return self.dspark_model.first_stage_inputs(bonus_token_ids, start_pos, valid_len)
+
+    def first_stage_after_accept(self, *args, **kwargs):
+        return self.dspark_model.first_stage_after_accept(*args, **kwargs)
+
+    def first_stage_after_accept_ready(self, gens, pools, rings):
+        return self.dspark_model.first_stage_after_accept_ready(gens, pools, rings)
+
     def take_next_new_tokens(self) -> Optional[torch.Tensor]:
         return self.dspark_model.take_next_new_tokens()
 
@@ -4379,8 +4832,11 @@ class DSv4DSparkForCausalLM(nn.Module):
     def forks_backfill(self, captured, num_gens, width):
         return self.dspark_model.forks_backfill(captured, num_gens, width)
 
-    def project_backfill_rows(self, captured, rows, all_rows=False):
-        return self.dspark_model.project_backfill_rows(captured, rows, all_rows)
+    def forks_backfill_dp(self, captured):
+        return self.dspark_model.forks_backfill_dp(captured)
+
+    def project_backfill_rows(self, captured, rows, all_rows=False, in_order=False):
+        return self.dspark_model.project_backfill_rows(captured, rows, all_rows, in_order)
 
     def write_context_windows_batched(
         self, main_hidden, positions, slots, mask, kv_windows, main_x=None, kv=None
@@ -4452,10 +4908,23 @@ class DSv4DSparkForCausalLM(nn.Module):
         *,
         main_x: Optional[torch.Tensor] = None,
         kv: Optional[torch.Tensor] = None,
+        rings: Optional[torch.Tensor] = None,
+        slots: Optional[torch.Tensor] = None,
+        ends: Optional[torch.Tensor] = None,
     ) -> None:
         """Write captured context into manager-owned draft pages."""
         self.dspark_model.write_context_pages(
-            main_hidden, positions, mask, pools, block_tables, capacities, main_x=main_x, kv=kv
+            main_hidden,
+            positions,
+            mask,
+            pools,
+            block_tables,
+            capacities,
+            main_x=main_x,
+            kv=kv,
+            rings=rings,
+            slots=slots,
+            ends=ends,
         )
 
 
@@ -6421,6 +6890,31 @@ def _linear_projection(
     return F.linear(x, weight_or_projection)
 
 
+def _bf16_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """``x @ weight.T`` into ``out`` (new when None; a 2-D ``out`` may be row-strided): BF16 on SM107 takes the
+    tuned cuBLASLt GEMM, everything else torch's."""
+    rows = x.reshape(-1, x.shape[-1])
+    if not (
+        get_sm_version() == 107
+        and rows.is_cuda
+        and weight.is_cuda
+        and rows.numel() > 0
+        and rows.dtype == weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and rows.stride(-1) == weight.stride(-1) == 1
+        and (out is None or (out.is_cuda and out.dim() == 2 and out.stride(-1) == 1))
+        # cuBLASLt's algo lists assume 256-byte aligned operands.
+        and all(t is None or t.data_ptr() % 256 == 0 for t in (rows, weight, out))
+    ):
+        return F.linear(x, weight) if out is None else torch.mm(x, weight.t(), out=out)
+    if out is None:
+        out = x.new_empty((*x.shape[:-1], weight.shape[0]))
+    torch.ops.trtllm.cublaslt_bf16_gemm(rows, weight, out.view(-1, weight.shape[0]))
+    return out
+
+
 def _can_use_fused_fp8_input_projection(
     projection: torch.Tensor | Callable[[torch.Tensor], torch.Tensor],
     in_features: int,
@@ -6521,12 +7015,10 @@ def _q_projection(
         return q.view(*q_latent.shape[:-1], q.shape[-1])
 
     if batched_freqs_cis is not None:
-        return _linear_projection(
-            _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, batched_freqs_cis),
-            wq_b,
-        )
-    q = _rmsnorm(q_latent, q_norm_w, eps)
-    return _linear_projection(q, wq_b)
+        q = _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, batched_freqs_cis)
+    else:
+        q = _rmsnorm(q_latent, q_norm_w, eps)
+    return _linear_projection(q, wq_b) if callable(wq_b) else _bf16_gemm(q, wq_b)
 
 
 def _output_projection(

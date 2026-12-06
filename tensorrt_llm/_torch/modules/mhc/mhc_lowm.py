@@ -7,12 +7,14 @@ lagged boundary's new residual stream and the normalized input of the next subla
 boundary's coefficients (``pre`` / ``post`` / ``comb`` for the *next* boundary) are computed
 separately from the new residual and can run off the critical path.
 
-The split boundary runs for at most 64 tokens, or on SM100/SM103 for up to 4096 (from 1024 rows
-attention entries with a post update keep DeepGEMM's ``mega_mhc``), where the coefficients are one
-CuTe DSL launch (``mHC.lagged_coefficients``): a tcgen05 kernel from 512 tokens, an mma.sync one
-below. ``mhc_allreduce_post_collapse_norm`` also all-reduces the previous sublayer's
-tensor-parallel partial output in the same launch: over the IPC workspace when the group is inside
-one tray, or over the MNNVL fabric-memory workspace when it spans trays.
+The split boundary runs for at most 64 tokens, for up to 1024 on SM107, or on SM100/SM103 for up to
+4096 (from 1024 rows attention entries with a post update keep DeepGEMM's ``mega_mhc``). Above 64
+tokens the coefficients come from the CuTe DSL coefficient kernels (``mHC.lagged_coefficients``): on
+SM100/SM103 one tcgen05 launch from 512 tokens and one mma.sync launch below, on SM107 two mma.sync
+launches (mixer, finalizer) at every row count. ``mhc_allreduce_post_collapse_norm`` also
+all-reduces the previous sublayer's tensor-parallel partial output in the same launch: over the IPC
+workspace when the group is inside one tray, or over the MNNVL fabric-memory workspace when it spans
+trays.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.math_utils import pad_up
 
 from ...cute_dsl_utils import graph_safe_from_dlpack
@@ -39,19 +41,23 @@ def _device_supported() -> bool:
     )
 
 
-# Split boundaries of more rows than this need the one-launch CuTe DSL coefficient half.
+# Split boundaries of more rows than this need a CuTe DSL coefficient half.
 LOWM_MAX_TOKENS = 64
-# The mma.sync coefficient kernel's largest batch (``mHC`` takes the tcgen05 one from fewer rows).
+# The mma.sync coefficient kernel's largest batch on SM100/SM103 (``mHC`` takes the tcgen05 one
+# from fewer rows there).
 MMA_SYNC_MAX_TOKENS = 1023
 _SPLIT_MAX_TOKENS = 4096
+# On SM107 split boundaries pay off through DEP decode batches: their coefficient half hides next to the sublayer.
+_SM107_SPLIT_MAX_TOKENS = 1024  # 1K
 
 
 @functools.lru_cache(maxsize=None)
 def split_max_tokens(mega_mhc: bool = True) -> int:
     """Rows up to which boundaries split on SM100/SM103: 1023 for boundaries that keep ``mega_mhc``
-    from 1024 rows, 4096 for the others. Elsewhere ``LOWM_MAX_TOKENS``."""
+    from 1024 rows, 4096 for the others. ``_SM107_SPLIT_MAX_TOKENS`` on SM107, elsewhere
+    ``LOWM_MAX_TOKENS``."""
     if not is_blackwell_datacenter():
-        return LOWM_MAX_TOKENS
+        return _SM107_SPLIT_MAX_TOKENS if get_sm_version() == 107 else LOWM_MAX_TOKENS
     return MMA_SYNC_MAX_TOKENS if mega_mhc else _SPLIT_MAX_TOKENS
 
 
@@ -75,11 +81,25 @@ def _sm_count() -> int:
     return torch.cuda.get_device_properties().multi_processor_count
 
 
-def _vectors(m: int, hidden: int) -> int:
+def _staged(m: int, hidden: int) -> bool:
+    """SM107 batches above one wave of SMs, up to three tokens per SM, stage the critical half's
+    residual in shared memory: 2 vectors per thread then fit 3 CTAs per SM."""
+    sms = _sm_count()
+    return (
+        get_sm_version() == 107
+        and sms < m <= 3 * sms
+        and 4 * hidden * 2 <= 46 * 1024
+        and hidden % (32 * 8 * 2) == 0
+    )
+
+
+def _vectors(m: int, hidden: int, staged: bool = False) -> int:
     """8-wide vectors per thread of the critical half: one token per CTA fills an SM's registers,
     so batches above one wave of SMs give each thread several vectors and fit more tokens per SM."""
     if m <= _sm_count() or hidden % (32 * 8 * 4):
         return 1
+    if staged:
+        return 2
     return 2 if m <= 2 * _sm_count() else 4
 
 
@@ -94,6 +114,9 @@ def _compiled_post_collapse_norm(
     vectors: int = 1,
     residual_after_wait: bool = False,
     moe_rows: int = 0,
+    staged: bool = False,
+    moe_cells: tuple[int, int] | None = None,
+    fp8_1x128: bool = False,
 ):
     import cutlass
     import cutlass.cute as cute
@@ -112,6 +135,9 @@ def _compiled_post_collapse_norm(
         vectors=vectors,
         residual_after_wait=residual_after_wait,
         moe_rows=moe_rows,
+        staged=staged,
+        moe_cells=moe_cells,
+        fp8_1x128=fp8_1x128,
     )
     m = cute.sym_int()
     bf16, f32 = cutlass.BFloat16, cutlass.Float32
@@ -129,6 +155,10 @@ def _compiled_post_collapse_norm(
         cutlass.Int64(0),
         cutlass.Int64(0),
         cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -282,6 +312,147 @@ class MoeUnfinalized:
         return (routed + self.shared.float()).to(self.shared.dtype)
 
 
+# Rows up to which the attention's o_b runs inside the all-reduce boundary: one MMA row tile.
+_OB_BOUNDARY_MAX_ROWS = 16
+
+
+@dataclass
+class ObUnprojected:
+    """A TP rank's attention output before its row-parallel small-M MXFP8 ``o_b`` projection; the
+    all-reduce boundary that follows projects, all-reduces and finishes it in one launch."""
+
+    o_lat: torch.Tensor
+    weight: torch.Tensor
+    scale_lin: torch.Tensor
+    k_warps: int
+
+    @property
+    def shape(self):
+        return torch.Size((self.o_lat.shape[0], self.weight.shape[0]))
+
+
+def ob_boundary_enabled(rows: int) -> bool:
+    """Whether a decode boundary of ``rows`` rows takes the attention's ``o_b`` into its launch."""
+    return 0 < rows <= _OB_BOUNDARY_MAX_ROWS and is_sm_100f()
+
+
+def ob_projection_deferrable(
+    rows: int, weight: torch.Tensor, scale_lin: torch.Tensor | None
+) -> bool:
+    """Whether :func:`defer_ob_projection` defers a ``rows``-row BF16 projection by ``weight`` with
+    its linear [N, K/32] UE8M0 scales ``scale_lin``."""
+    if (
+        scale_lin is None
+        or weight.dtype != torch.float8_e4m3fn
+        or scale_lin.dtype != torch.uint8
+        or scale_lin.shape != (weight.shape[0], weight.shape[1] // 32)
+        or not scale_lin.is_contiguous()
+    ):
+        return False
+    return 0 < rows <= _OB_BOUNDARY_MAX_ROWS and ob_boundary_fits(weight)
+
+
+def defer_ob_projection(
+    o_lat: torch.Tensor, weight: torch.Tensor, scale_lin: torch.Tensor | None
+) -> ObUnprojected | None:
+    """``mxfp8_lowm_linear(o_lat, weight, scale)`` deferred to the boundary, or None where the fused
+    launch cannot reproduce it. ``scale_lin`` is the linear [N, K/32] UE8M0 layout
+    (``mxfp8_linear_scale``), not the swizzled one the small-M GEMM reads."""
+    from ..low_m_gemm import default_k_warps
+
+    rows, k = o_lat.shape
+    if (
+        o_lat.dtype != torch.bfloat16
+        or weight.shape[1] != k
+        or not ob_projection_deferrable(rows, weight, scale_lin)
+    ):
+        return None
+    return ObUnprojected(o_lat.contiguous(), weight, scale_lin, default_k_warps(k))
+
+
+def ob_boundary_fits(weight: torch.Tensor) -> bool:
+    """Whether the fused launch tiles an ``o_b`` shard of ``weight``'s shape."""
+    from ..low_m_gemm import default_k_warps
+
+    n, k = weight.shape
+    k_warps = default_k_warps(k)
+    return k_warps in (2, 4) and _ob_tiles(n, k, k_warps)
+
+
+@functools.lru_cache(maxsize=None)
+def _ob_tiles(hidden: int, k: int, k_warps: int) -> bool:
+    from ...kernels.blackwell.mhc.mhc_ob_boundary import ob_boundary_tiles
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return ob_boundary_tiles(hidden, k, k_warps, props.shared_memory_per_block_optin)
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_ob_boundary(
+    m: int,
+    hidden: int,
+    k: int,
+    k_warps: int,
+    norm_eps: float,
+    nranks: int,
+    use_pdl: bool,
+    mnnvl: bool,
+    quant: str | None,
+    mbar_exchange: bool,
+    bf16_dequant: bool,
+):
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from ...kernels.blackwell.mhc.mhc_ob_boundary import ObAllReduceBoundaryKernel
+
+    kernel = ObAllReduceBoundaryKernel(
+        hidden=hidden,
+        k_extent=k,
+        num_rows=m,
+        k_warps=k_warps,
+        norm_eps=norm_eps,
+        nranks=nranks,
+        use_pdl=use_pdl,
+        mnnvl=mnnvl,
+        quant=quant,
+        mbar_exchange=mbar_exchange,
+        bf16_dequant=bf16_dequant,
+    )
+    dev = torch.device("cuda")
+    a = torch.empty((m, k), dtype=torch.bfloat16, device=dev)
+    b = torch.empty((hidden, k), dtype=torch.uint8, device=dev)
+    s = torch.empty((hidden, k // 32), dtype=torch.uint8, device=dev)
+    res = torch.empty((m, 4 * hidden), dtype=torch.bfloat16, device=dev)
+    post = torch.empty((m, 4), dtype=torch.float32, device=dev)
+    comb = torch.empty((m, 16), dtype=torch.float32, device=dev)
+    pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
+    w = torch.empty((1, hidden), dtype=torch.bfloat16, device=dev)
+    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)
+    table = torch.empty((3 if mnnvl else nranks + 2,), dtype=torch.int64, device=dev)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute.compile(
+        kernel,
+        graph_safe_from_dlpack(a),
+        graph_safe_from_dlpack(b),
+        graph_safe_from_dlpack(s),
+        graph_safe_from_dlpack(res),
+        graph_safe_from_dlpack(post),
+        graph_safe_from_dlpack(comb),
+        graph_safe_from_dlpack(pre),
+        graph_safe_from_dlpack(w),
+        graph_safe_from_dlpack(res),
+        graph_safe_from_dlpack(out),
+        graph_safe_from_dlpack(table),
+        cutlass.Int32(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        stream,
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _placeholder_moe_operands(hidden: int, device_index: int):
     dev = torch.device("cuda", device_index)
@@ -299,12 +470,7 @@ _EARLY_CLEAR_LOGGED: set = set()
 def _early_clear(x_partial, allreduce, use_pdl: bool, m: int) -> bool:
     """Whether the MNNVL MoE-finalize boundary clears before its wait: only right behind a captured
     CuTe FC2, which starts it after its own wait."""
-    if not (
-        use_pdl
-        and allreduce.mnnvl
-        and isinstance(x_partial, MoeUnfinalized)
-        and is_blackwell_datacenter()
-    ):
+    if not (use_pdl and allreduce.mnnvl and isinstance(x_partial, MoeUnfinalized) and is_sm_100f()):
         return False
     from ...moe.fused_moe.trtllm_gen import decode_moe
 
@@ -420,7 +586,8 @@ def mhc_allreduce_post_collapse_norm(
     """:func:`mhc_post_collapse_norm` of the TP sum of ``x_partial`` (one-shot all-reduce in-kernel).
 
     The sum is the library one-shot all-reduce's (FP32 accumulation in rank order, BF16 result),
-    so the outputs equal ``mhc_post_collapse_norm(allreduce(x_partial), ...)`` bit for bit. A
+    so the outputs equal ``mhc_post_collapse_norm(allreduce(x_partial), ...)`` up to the post
+    update's FP32 summation order. A
     :class:`MoeUnfinalized` partial is finalized in the same launch (``x_partial.finalize()``,
     up to the FP32 summation order). ``mxfp8`` / ``nvfp4_scale`` add a quantized copy of the
     normalized output as :func:`mhc_post_collapse_norm` does. Up to two contiguous
@@ -476,11 +643,11 @@ def mhc_allreduce_post_collapse_norm(
         4 if m <= 12 and hidden % (4 * 32 * 8) == 0 else 1,
         mnnvl=allreduce.mnnvl,
         quant=quant,
-        mbar_exchange=is_blackwell_datacenter(),
-        early_moe_rows=is_blackwell_datacenter(),
+        mbar_exchange=is_sm_100f(),
+        early_moe_rows=is_sm_100f(),
         early_clear=_early_clear(x_partial, allreduce, use_pdl, m),
-        own_slot=is_blackwell_datacenter(),
-        handover_warp=is_blackwell_datacenter(),
+        own_slot=is_sm_100f(),
+        handover_warp=is_sm_100f(),
         l2_prefetch=bool(l2_prefetch),
     )
     regions = [(t.data_ptr(), t.numel() * t.element_size()) for t in l2_prefetch] + [(0, 0)] * 2
@@ -517,6 +684,72 @@ def mhc_allreduce_post_collapse_norm(
     return res_out.view(m, mult, hidden), out
 
 
+def _ob_allreduce_post_collapse_norm(
+    x_partial: ObUnprojected,
+    res_flat: torch.Tensor,
+    post_mix_prev: torch.Tensor,
+    comb_mix_prev: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    allreduce: "LamportAllReduce | MnnvlLamportAllReduce",
+    mxfp8: bool,
+    nvfp4_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, ...]:
+    """``mhc_allreduce_post_collapse_norm`` of ``o_b(o_lat)``, the projection in the same launch."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+
+    from ..low_m_gemm import lowm_mma_options
+
+    m, k = x_partial.o_lat.shape
+    hidden = x_partial.weight.shape[0]
+    mult = res_flat.shape[1] // hidden
+    pre = pre_mix.reshape(m, mult).to(torch.float32).contiguous()
+    post = post_mix_prev.reshape(m, mult).to(torch.float32).contiguous()
+    comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
+    weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
+    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=res_flat.device)
+    res_out = torch.empty_like(res_flat)
+    quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
+    table = allreduce.prepare(allreduce.nranks * m * hidden * res_flat.element_size())
+    fn = _compiled_ob_boundary(
+        m,
+        hidden,
+        k,
+        x_partial.k_warps,
+        float(norm_eps),
+        allreduce.nranks,
+        get_env_enable_pdl(),
+        allreduce.mnnvl,
+        quant,
+        is_sm_100f(),
+        lowm_mma_options()[0],
+    )
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    fn(
+        graph_safe_from_dlpack(x_partial.o_lat),
+        graph_safe_from_dlpack(x_partial.weight.view(torch.uint8)),
+        graph_safe_from_dlpack(x_partial.scale_lin),
+        graph_safe_from_dlpack(res_flat),
+        graph_safe_from_dlpack(post),
+        graph_safe_from_dlpack(comb),
+        graph_safe_from_dlpack(pre),
+        graph_safe_from_dlpack(weight),
+        graph_safe_from_dlpack(res_out),
+        graph_safe_from_dlpack(out),
+        graph_safe_from_dlpack(table),
+        cutlass.Int32(allreduce.rank),
+        cutlass.Int64(quantized[0].data_ptr() if quant else 0),
+        cutlass.Int64(quantized[1].data_ptr() if quant else 0),
+        cutlass.Int64(scale_addr),
+        stream,
+    )
+    if quant:
+        return res_out.view(m, mult, hidden), out, quantized
+    return res_out.view(m, mult, hidden), out
+
+
 def mhc_post_update(
     x: torch.Tensor,
     residual_prev: torch.Tensor,
@@ -542,7 +775,7 @@ def mhc_post_update(
         vectors=_vectors(m, hidden),
     )
     # pre / weight / out are unused without the collapse.
-    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0)
+    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0, 0, 0, 0, 0)
     return res_out.view(m, mult, hidden)
 
 
@@ -557,6 +790,7 @@ def mhc_post_collapse_norm(
     mxfp8: bool = False,
     nvfp4_scale: torch.Tensor | None = None,
     residual_after_wait: bool = False,
+    fp8_1x128: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Critical half of a lagged mHC boundary.
 
@@ -573,7 +807,10 @@ def mhc_post_collapse_norm(
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
     ``x_prev`` may also be an un-reduced MoE output with ``rows`` ``[M, k, H]`` (contiguous per
-    token) and ``shared`` ``[M, H]`` BF16: the kernel sums it as its ``finalize()`` does.
+    token) and ``shared`` ``[M, H]`` BF16: the kernel sums it as its ``finalize()`` does. With
+    ``cells`` instead (``MegaMoePolledRows``) the kernel also does the top-k reduce that MegaMoE
+    launch left to it, bit for bit as ``finalize()``, and clears the plane. ``fp8_1x128`` (not
+    with ``mxfp8``) appends ``fp8_quantize_1x128_packed_ue8m0(layer_input, False)`` to the outputs.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
@@ -583,12 +820,21 @@ def mhc_post_collapse_norm(
     weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
     out = torch.empty((m, hidden), dtype=torch.bfloat16, device=residual_prev.device)
     rows = getattr(x_prev, "rows", None)
-    if rows is not None and x_prev.shared is None:
-        x_prev, rows = x_prev.finalize(), None
+    cells = getattr(x_prev, "cells", None)
+    ids = None
+    if (rows is not None or cells is not None) and x_prev.shared is None:
+        x_prev, rows, cells = x_prev.finalize(), None, None
     elif rows is not None:
         assert rows.dtype == torch.bfloat16 and rows.shape[0] == m and rows.shape[2] == hidden
         assert rows.stride(2) == 1 and rows.stride(1) == hidden
         assert rows.stride(0) == rows.shape[1] * hidden
+        x_prev = x_prev.shared
+    elif cells is not None:
+        assert cells.dtype == torch.bfloat16 and cells.shape[0] == m and cells.shape[2] == hidden
+        assert cells.is_contiguous() and cells.data_ptr() % 16 == 0
+        ids = x_prev.topk_ids
+        assert ids.dtype == torch.int32 and ids.shape == cells.shape[:2] and ids.is_contiguous()
+        num_experts = x_prev.num_experts
         x_prev = x_prev.shared
     if post_update:
         x = x_prev.reshape(m, hidden).contiguous()
@@ -602,15 +848,27 @@ def mhc_post_collapse_norm(
         comb = pre.new_empty((m, mult * mult))
         res_out = res_flat
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
+    fp8 = None
+    if fp8_1x128 and quant != "mxfp8" and hidden % 512 == 0:
+        rows_padded = (m + 3) // 4 * 4
+        packed = torch.empty(hidden // 512, rows_padded, dtype=torch.int32, device=out.device)
+        if rows_padded > m:
+            packed[:, m:].zero_()
+        fp8 = torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=out.device), packed
+    plane = rows if rows is not None else cells
+    staged = plane is None and _staged(m, hidden)
     fn = _compiled_post_collapse_norm(
         hidden,
         float(norm_eps),
         post_update,
         get_env_enable_pdl(),
         quant,
-        vectors=_vectors(m, hidden),
+        vectors=_vectors(m, hidden, staged),
         residual_after_wait=residual_after_wait,
         moe_rows=0 if rows is None else rows.shape[1],
+        staged=staged,
+        moe_cells=None if cells is None else (cells.shape[1], num_experts),
+        fp8_1x128=fp8 is not None,
     )
     fn(
         x,
@@ -624,8 +882,15 @@ def mhc_post_collapse_norm(
         quantized[0].data_ptr() if quant else 0,
         quantized[1].data_ptr() if quant else 0,
         scale_addr,
-        0 if rows is None else rows.data_ptr(),
+        0 if plane is None else plane.data_ptr(),
+        0 if ids is None else ids.data_ptr(),
+        0 if fp8 is None else fp8[0].data_ptr(),
+        0 if fp8 is None else fp8[1].data_ptr(),
+        0 if fp8 is None else fp8[1].shape[1],
     )
+    if fp8 is not None:
+        extra = (quantized,) if quant else ()
+        return res_out.view(m, mult, hidden), out, *extra, (fp8[0], fp8[1].t()[:m])
     if quant:
         return res_out.view(m, mult, hidden), out, quantized
     return res_out.view(m, mult, hidden), out

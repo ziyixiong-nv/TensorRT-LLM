@@ -211,7 +211,7 @@ def test_rescale_fp8_query_matches_direct_quantization(exponent):
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="SM107 native CSA2 query projection",
 )
-@pytest.mark.parametrize("m", [1024, 1985, 2048])
+@pytest.mark.parametrize("m", [1024, 1985, 2048, 4100])
 @pytest.mark.parametrize("with_amax", [False, True])
 @torch.inference_mode()
 def test_sm107_fp8_query_changed_input_graph_fp32_reference(m, with_amax):

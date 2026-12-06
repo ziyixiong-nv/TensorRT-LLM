@@ -400,7 +400,10 @@ def fp8_query_gemm(
         )
     ):
         raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
-    tile = tile or _fp8_query_tile(m, n)
+    from tensorrt_llm._utils import get_sm_version
+
+    use_sm107_mma = get_sm_version() == 107 and 1024 <= m and n == 32768 and k == 1280
+    tile = tile or ((256, 256) if use_sm107_mma else _fp8_query_tile(m, n))
     cluster = cluster or (tile[0] // 128, 1)
     active = _max_active_clusters(cluster[0] * cluster[1])
     if cluster == (tile[0] // 128, 1) and m <= tile[0]:
@@ -463,6 +466,8 @@ def fp8_query_gemm(
             q_fp8_amax=amax is not None,
             q_fp8_only=True,
             use_sm107_mma=use_sm107_mma,
+            # Store whole 128-byte row segments; the staged TMA store writes 32-byte row strips.
+            q_fp8_direct=use_sm107_mma,
         )
         _COMPILED[key] = cute.compile(
             kernel.wrapper_query_fp8,

@@ -14,8 +14,8 @@ from ._utils import _paged_decode_batch, _replay_paged_decode
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="The block Top-K runs on SM100/SM103",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="The block Top-K runs on the SM100 family",
 )
 @torch.inference_mode()
 def test_consumer_block_topk_matches_radix_topk(monkeypatch):

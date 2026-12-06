@@ -7,6 +7,7 @@ from typing import Optional
 import pytest
 import torch
 
+from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import SpecStepFold
 from tensorrt_llm._torch.pyexecutor.sampler import TorchSampler
@@ -149,8 +150,11 @@ def _step(draft_width: int):
     return scheduled, outputs
 
 
-def _reference_store(before: dict[str, torch.Tensor], outputs: dict) -> dict[str, torch.Tensor]:
-    """What the sampler has always stored: each live row's outputs at its slot, zero-padded."""
+def _reference_store(
+    before: dict[str, torch.Tensor], outputs: dict, slot_scatter: bool = True
+) -> dict[str, torch.Tensor]:
+    """What the sampler stores: each live row's outputs at its slot, zero-padded (``slot_scatter``: the store
+    update of a sampler without a fold)."""
     expected = {name: tensor.clone() for name, tensor in before.items()}
     count = len(SEQ_SLOTS)
     slots = torch.tensor(SEQ_SLOTS, dtype=torch.long, device="cuda")
@@ -162,9 +166,14 @@ def _reference_store(before: dict[str, torch.Tensor], outputs: dict) -> dict[str
     accepted_width = expected["new_tokens"].shape[0]
     wire_width = expected["next_new_tokens"].shape[0]
     draft_width = expected["next_draft_tokens"].shape[1]
-    expected["new_tokens"].squeeze(-1).T.index_copy_(
-        0, slots, padded(outputs["new_tokens"], accepted_width)
-    )
+    new_tokens = padded(outputs["new_tokens"], accepted_width)
+    if slot_scatter and spec_step_copies.is_supported():
+        # The sampler's SlotScatter stores a row's new tokens past its length as zeros.
+        columns = torch.arange(accepted_width, device="cuda")
+        new_tokens = torch.where(
+            columns[None, :] < outputs["new_tokens_lens"][:count, None], new_tokens, 0
+        )
+    expected["new_tokens"].squeeze(-1).T.index_copy_(0, slots, new_tokens)
     expected["next_new_tokens"].squeeze(-1).T.index_copy_(
         0, slots, padded(outputs["next_new_tokens"], wire_width)
     )
@@ -251,7 +260,7 @@ def test_a_fold_that_declines_leaves_the_sampler_store_path(draft_width):
 
     assert fold.rows_stored_calls == [(0, SEQ_SLOTS)]
     assert len(fold.scatter_calls) == 1
-    _assert_store_equals(sampler, _reference_store(before, outputs))
+    _assert_store_equals(sampler, _reference_store(before, outputs, slot_scatter=False))
 
 
 def _host_outputs(state) -> dict[str, torch.Tensor]:

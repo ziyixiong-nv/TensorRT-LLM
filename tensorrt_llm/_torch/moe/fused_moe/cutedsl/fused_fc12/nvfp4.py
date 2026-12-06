@@ -26,6 +26,8 @@ Uses the grouped-GEMM NVFP4 weight layout (``NVFP4CuteDslFusedMoEMethod``),
 locality-domain (uGPU) support.
 """
 
+import functools
+
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantAlgo
@@ -257,9 +259,16 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
     def _supports_load_balancer(self) -> bool:
         return True
 
+    def on_expert_placement_changed(self, global_assignments: list[int]) -> None:
+        """The warmup placement moved experts between slots in place: nothing to rewrite. FC12 runs on
+        the slots the balancer's table routes to and keeps no expert-indexed state."""
+
     def supports_moe_output_in_alltoall_workspace(self) -> bool:
         # The fused op finalizes straight into moe_output, which may be the
         # all-to-all combine workspace.
+        return True
+
+    def accepts_zeroed_moe_output(self) -> bool:
         return True
 
     def sm_reserve_ceiling(self) -> int:
@@ -315,6 +324,8 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
             enable_alltoall=plan.enable_alltoall,
             weight_view=self._build_local_weight_view(),
             sort_tables=ctx.sort_tables,
+            output_zeroed=plan.moe_output_zeroed,
+            fc2_row_map=plan.fc2_row_map,
         )
 
     # Fused-kernel dispatch, with its own autotuner key and outer runner so
@@ -329,6 +340,8 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
         enable_alltoall: bool = False,
         weight_view: NvFp4WeightView | None = None,
         sort_tables: MoESortTables | None = None,
+        output_zeroed: bool = False,
+        fc2_row_map: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self.has_nvfp4
         assert weight_view is not None
@@ -349,8 +362,15 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
 
         effective_top_k = token_selected_experts.size(-1)
         tuner = AutoTuner.get()
+        forward_impl = (
+            functools.partial(
+                self.run_moe_nvfp4_impl, output_zeroed=output_zeroed, fc2_row_map=fc2_row_map
+            )
+            if output_zeroed or fc2_row_map is not None
+            else self.run_moe_nvfp4_impl
+        )
         runner = CuteDslFc12FusedMoENvfp4Runner(
-            forward_impl=self.run_moe_nvfp4_impl,
+            forward_impl=forward_impl,
             num_experts=self.num_slots,
             top_k=effective_top_k,
             num_local_experts=weight_view.expert_size_per_partition,
@@ -373,7 +393,7 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
         # Tables the routing produced (``try_route_with_sort``) replace
         # ``moe_sort`` when they are at the tuned tile.
         if sort_tables is not None and runner.tile_size_of(best_tactic) == sort_tables.tile_size:
-            return self.run_moe_nvfp4_impl(
+            return forward_impl(
                 *inputs,
                 enable_alltoall=enable_alltoall,
                 tile_size=sort_tables.tile_size,
@@ -409,10 +429,13 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
         deep_ep_expert_capacity: int | None = None,
         use_count_native_expert_metadata: bool = False,
         sort_tables: MoESortTables | None = None,
+        output_zeroed: bool = False,
+        fc2_row_map: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Single fused FC1+FC2 op.
 
-        ``sort_tables`` (at ``tile_size``) replace this rank's ``moe_sort``.
+        ``sort_tables`` (at ``tile_size``) replace this rank's ``moe_sort``; ``output_zeroed``: skip the
+        op's zeroing of ``moe_output``; ``fc2_row_map``: the ``moe_output`` row of each receive row.
         """
         # The shared CuteDslFusedMoENvfp4Runner.forward always forwards the
         # DeepEP direct-metadata knobs. This backend never enables that path
@@ -491,5 +514,7 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             reserved_sms=self._concurrent_sm_reserve,
+            output_zeroed=output_zeroed,
+            fc2_row_map=fc2_row_map,
         )
         return moe_output

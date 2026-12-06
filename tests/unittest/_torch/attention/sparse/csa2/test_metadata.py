@@ -31,7 +31,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -638,7 +638,7 @@ def test_retained_metadata_buffers_and_workspace_accounting(manager_requests):
     # masked-page copy), contexts, visible lengths, request contexts, page validity, radix
     # scratch and one schedule. Index rows are read from the owner's cache pages in place,
     # so no page copies are retained.
-    table_bytes = 8 if is_blackwell_datacenter() else 4
+    table_bytes = 8 if is_sm_100f() else 4
     expected = 4 * (1 * (table_bytes + 1) + 12 + 80 * 32) + (148 + 1) * 8
     assert metadata.workspace_reservation_bytes(2, 4, 64, 32, 148) == expected
 
@@ -913,7 +913,10 @@ def test_graph_workspace_is_independent_of_context_gather_cap(manager_requests, 
     metadata.prepare_indexer(3)
     arenas = list(metadata._csa2_indexer_workspaces.values())
     assert len(arenas) == 1
-    assert arenas[0]["block_table"].shape[0] == metadata.max_num_requests
+    # One descriptor set per owner compression ratio (layers 1 and 3: ratios 2 and 1).
+    sets = arenas[0]["descriptors"]
+    assert sorted(sets) == [1, 2]
+    assert all(s["block_table"].shape[0] == metadata.max_num_requests for s in sets.values())
     expected = metadata._workspace_storage_bytes(arenas)
     assert expected > 0
     from tensorrt_llm._torch.pyexecutor._util import (

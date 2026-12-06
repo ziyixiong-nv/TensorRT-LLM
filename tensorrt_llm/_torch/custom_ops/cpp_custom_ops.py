@@ -949,6 +949,9 @@ def _register_fake():
         enable_rank_mask: bool = False,
         active_rank_mask: Optional[torch.Tensor] = None,
         use_sentinel: bool = False,
+        zero_region: Optional[torch.Tensor] = None,
+        zero_state: Optional[torch.Tensor] = None,
+        zero_index: int = 0,
     ) -> Tuple[List[torch.Tensor], int, torch.Tensor]:
         recv_tensors: List[torch.Tensor] = []
         for payload in input_payloads:

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Callable, Iterator, Optional, Sequence
 
 import torch
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from ..autotuner import AutoTuner
@@ -49,12 +50,20 @@ if TYPE_CHECKING:
 
 # Token buckets of the encoder pass. A replay pads every rank to its bucket, and padding rows cost
 # MoE work or EP traffic, so a step with more padding on a rank than ENCODER_MAX_PAD runs eagerly
-# unless the graph pads freely (``max_pad=None``).
-ENCODER_BUCKETS = (2048, 4096, 8192, 12288, 16384, 20480, 24576, 26624, 28672, 30720, 32768)
+# unless the graph pads freely (``max_pad=None``). 1K steps up to 12K and 2K steps above keep the
+# dense work on padding rows of partly filled passes small.
+ENCODER_BUCKETS = (
+    *range(2048, 12288, 1024),
+    *range(12288, 32768, 2048),
+    32768,
+)
 ENCODER_MAX_PAD = 2048
 # Decoder passes above this many rows run eagerly: they are rare, and capturing them grows the
 # shared graph pool.
 DECODER_MAX_ROWS = 8064  # 63 x 128
+# Replay windows up to which every multiple of the window has its own decoder-pass bucket on SM107
+# (four elsewhere): the padding-free replays outweigh the extra captures there.
+_DECODER_DENSE_WINDOWS = 20
 
 
 @dataclass
@@ -70,6 +79,10 @@ class PassRows:
     engram_events: Optional[dict] = None
     launch_engram: Optional[Callable[[int], None]] = None
     spec_metadata: Optional["DSparkSpecMetadata"] = None
+    # With ``masks_o_a``, the pass's live row count on the device, which the captured O-A input
+    # quantization reads at each replay, and its value (the largest bucket at capture).
+    bound: Optional[torch.Tensor] = None
+    bound_rows: int = 0
 
     def clear(self) -> None:
         """Nothing is live between replays."""
@@ -90,12 +103,13 @@ class PassRows:
             metadata.all_rank_num_tokens = saved
 
 
-def decoder_pass_buckets(window: int, max_rows: int) -> tuple[int, ...]:
-    """Multiples of the replay window at most 1.5x apart, up to ``max_rows``."""
+def decoder_pass_buckets(window: int, max_rows: int, dense: int = 0) -> tuple[int, ...]:
+    """Multiples of the replay window: every one up to ``max(4, dense)`` windows, then at most 1.5x
+    apart, up to ``max_rows``."""
     buckets, units = [], 1
     while units * window < max_rows:
         buckets.append(units * window)
-        units = units + 1 if units < 4 else units * 3 // 2
+        units = units + 1 if units < max(4, dense) else units * 3 // 2
     return (*buckets, max_rows)
 
 
@@ -144,8 +158,13 @@ class _PassGraph:
 
     # Captures keep the eager shared-expert fork, as a fork / join inside the graph.
     forks_in_capture = False
+    # Captures fork at every row count, not only from the eager overlap threshold.
+    forks_any_size = False
     # The inputs may be views of the previous pass's outputs, in the shared pool.
     inputs_from_pass = False
+    # The decoder pass's O-A input reads only the live rows, so its eager breaks leave padding rows
+    # of the attention output unwritten.
+    masks_o_a = False
 
     def __init__(self, body: Callable[..., HCState], pool: PassGraphPool):
         self._body = body
@@ -167,6 +186,7 @@ class _PassGraph:
         self._graphs.clear()
         self._inputs = None
         self._row_ids = self._live_rows = None
+        self._live.bound, self._live.bound_rows = None, 0
         if self._pool is not None:
             self._pool_source.release()
         self._pool = None
@@ -214,6 +234,7 @@ class _PassGraph:
             static[rows:bucket].zero_()
         self._live_rows.fill_(rows)
         live = self._live
+        live.bound_rows = rows
         live.rows, live.attn_metadata = attn_metadata.num_tokens, attn_metadata
         live.all_rank_num_tokens = attn_metadata.all_rank_num_tokens
         live.engram, live.engram_events, live.launch_engram = engram, engram_events, launch_engram
@@ -239,10 +260,16 @@ class _PassGraph:
         self._row_ids = torch.arange(self.buckets[-1], dtype=torch.int32, device=device)[:, None]
         # Warm runs and captures route every row; each replay sets its own live rows.
         self._live_rows = torch.full((1,), self.buckets[-1], dtype=torch.int32, device=device)
+        if self.masks_o_a:
+            self._live.bound, self._live.bound_rows = self._live_rows, self.buckets[-1]
         if self._stream is None:
             self._stream = self._pool_source.stream(device)
         self._pool = self._pool_source.acquire()
-        forks = eager_forks_in_capture() if self.forks_in_capture else no_eager_forks()
+        forks = (
+            eager_forks_in_capture(self.forks_any_size)
+            if self.forks_in_capture
+            else no_eager_forks()
+        )
         current = torch.cuda.current_stream()
         self._stream.wait_stream(current)
         try:
@@ -316,6 +343,12 @@ class DecoderPassGraph(_PassGraph):
     def __init__(self, body: Callable[..., HCState], window: int, pool: PassGraphPool):
         super().__init__(body, pool)
         self._window = window
+        # SM107 only, where each is faster: the shared expert runs beside the routed path at every
+        # row count, buckets are dense up to _DECODER_DENSE_WINDOWS and O-A reads the live rows.
+        sm107 = get_sm_version() == 107
+        self.forks_in_capture = self.forks_any_size = sm107
+        self._dense_windows = _DECODER_DENSE_WINDOWS if sm107 else 0
+        self.masks_o_a = sm107
 
     def select(self, attn_metadata: "CSA2TrtllmMetadata") -> Optional[int]:
         """The row bucket this forward replays, or ``None`` to run the layers eagerly.
@@ -331,6 +364,7 @@ class DecoderPassGraph(_PassGraph):
                     attn_metadata.max_num_requests * self._window,
                     DECODER_MAX_ROWS,
                 ),
+                self._dense_windows,
             )
             # The graphs' native MXFP8 GEMMs run at exactly these row counts.
             MXFP8GemmRunner.tune_exact_rows(self.buckets)

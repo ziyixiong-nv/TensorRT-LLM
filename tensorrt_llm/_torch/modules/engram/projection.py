@@ -16,11 +16,22 @@
 
 import torch
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ...cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ...kernels.blackwell.engram.packed_projection import engram_packed_projection
 from ..linear import Linear, MXFP8LinearMethod
+
+# SM107 K64 MXFP8 GEMM tactics of the context-batch WKV, in order of preference: the fastest
+# measured on [32K, 6144] x [25600, 6144]^T, then the prefill tile with the static scheduler.
+_K64_TACTICS = (
+    ("base", (512, 256, 128), (256, 256, 64), (4, 2), False, True, "clc_dynamic", "n", 1),
+    ("base", (512, 256, 128), (256, 256, 64), (4, 2), False, True, "static", "m", 1),
+)
+# Tactic validity does not depend on the row count here (K-major A, N-major output).
+_k64_tactics: dict = {}
 
 
 def expand_engram_scales(scale: torch.Tensor, out_features: int, in_features: int) -> torch.Tensor:
@@ -98,6 +109,52 @@ class EngramFp8Projection(Linear):
         return engram_packed_projection(
             packed, self.weight, self.weight_scale, self._mxfp8_alpha, out=out
         )
+
+    def supports_mxfp8_k64(self) -> bool:
+        """Whether ``forward_mxfp8_k64`` runs here: SM107's K64 MXFP8 GEMM on the native weight."""
+        method = self.quant_method
+        if not (
+            IS_CUTLASS_DSL_RUBIN_AVAILABLE
+            and get_sm_version() == 107
+            and isinstance(method, MXFP8LinearMethod)
+            and method.use_cutlass
+            and self.in_features % 128 == 0
+        ):
+            return False
+        # The runner offers its unswapped tiles from 256 rows; they also run fewer rows.
+        rows, device = 1024, self.weight.device
+        act = torch.zeros((rows, self.in_features), dtype=torch.float8_e4m3fn, device=device)
+        scale = torch.zeros(rows * self.in_features // 32, dtype=torch.uint8, device=device)
+        out = torch.empty((rows, self.out_features), dtype=torch.bfloat16, device=device)
+        return self._k64_tactic(act, scale, out)[2] is not None
+
+    def _k64_tactic(self, act: torch.Tensor, act_scale: torch.Tensor, out: torch.Tensor):
+        """The SM107 MXFP8 runner and its inputs and tactic for this projection (None if none)."""
+        from ...custom_ops.cute_dsl_custom_ops import CuteDSLMXFP8InplaceRubinLinear
+
+        runner = CuteDSLMXFP8InplaceRubinLinear(output_dtype=torch.bfloat16)
+        inputs = [
+            act,
+            self.weight,
+            act_scale.view(torch.uint8),
+            self.weight_scale.view(torch.uint8),
+            self._mxfp8_alpha,
+            out,
+        ]
+        key = (self.out_features, self.in_features, act.device)
+        if key not in _k64_tactics:
+            valid = runner.get_valid_tactics(inputs, None)
+            _k64_tactics[key] = next((t for t in _K64_TACTICS if t in valid), None)
+        return runner, inputs, _k64_tactics[key]
+
+    def forward_mxfp8_k64(
+        self, act: torch.Tensor, act_scale: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        """Project E4M3 ``act [rows, in_features]`` with R128c4 UE8M0 ``act_scale`` into the BF16
+        ``out [rows, out_features]`` on SM107's K64 MXFP8 GEMM (``supports_mxfp8_k64``)."""
+        runner, inputs, tactic = self._k64_tactic(act, act_scale, out)
+        runner(inputs, tactic=tactic)
+        return out
 
     def load_weights(self, weights: list[dict]) -> None:
         """Load one replicated ``weight`` and checkpoint ``scale`` pair."""

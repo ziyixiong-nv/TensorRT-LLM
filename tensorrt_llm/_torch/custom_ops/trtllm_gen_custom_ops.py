@@ -26,6 +26,7 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
                                        get_last_power_of_2_num_tokens_buckets,
                                        last_positive_power_of_2,
                                        next_positive_power_of_2)
+from tensorrt_llm._utils import get_sm_version
 
 from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
                          DynamicTensorSpec, OptimizationProfile, TunableRunner,
@@ -475,6 +476,16 @@ class FP4BlockScaleMoEInputs:
     topk_ids: Optional[torch.Tensor] = None
 
 
+# On SM107, calls of fewer tokens tune over tile-8 tactics only: the tuner's dummy routing favors bigger
+# tiles that real decode routing (about one row per expert) makes up to 2x slower; every tile gives the
+# same rows.
+DECODE_TILE8_TOKENS = 64
+
+
+def _decode_tile8() -> bool:
+    return get_sm_version() == 107
+
+
 class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
 
     runner_dict = dict()
@@ -539,7 +550,10 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                self.act_type)
         # Without decode tuning the key is the base tuple. With it, finalized and un-finalized calls run
         # different kernels (decode_moe.select), so they are tuned apart.
-        return key + (True, self.do_finalize) if self.decode_tuning else key
+        if self.decode_tuning:
+            key += (True, self.do_finalize)
+        # Cached choices among every tile are not reused where decode calls take tile 8 only.
+        return key + ("decode_tile8", ) if _decode_tile8() else key
 
     def get_runner(self):
         instance_key = (self.act_type, )
@@ -671,11 +685,14 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                 fc1 = getattr(kernel_runner, entry + "_fc1")
                 fc1_outputs = fc1(*decode_moe.fc1_only_args(run_args),
                                   *table_args)
-                return decode_moe.run_cute_fc2(fc1_outputs,
-                                               args,
-                                               lamport_out,
-                                               cubin_tile_k=tile_k,
-                                               record=True)
+                return decode_moe.run_cute_fc2(
+                    fc1_outputs,
+                    args,
+                    lamport_out,
+                    cubin_tile_k=tile_k,
+                    record=True,
+                    cubin_mma_k=decode_moe.fc2_cubin_mma_k(
+                        kernel_runner, self.act_type, tactic))
         # Every other call: the runner's own kernels; a Lamport buffer only
         # goes to ENGINE / CUTE_FC2.
         return run(*run_args, *table_args)
@@ -750,8 +767,12 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             cubin_tile_k = decode_moe.fc2_cubin_tile_k(kernel_runner,
                                                        self.act_type, tactic)
             return decode_moe.run_cute_fc2(
-                fc1(*decode_moe.fc1_only_args(run_args)), args, lamport_out,
-                cubin_tile_k)
+                fc1(*decode_moe.fc1_only_args(run_args)),
+                args,
+                lamport_out,
+                cubin_tile_k,
+                cubin_mma_k=decode_moe.fc2_cubin_mma_k(kernel_runner,
+                                                       self.act_type, tactic))
         return run(*run_args)
 
     def get_valid_tactics(self, inputs: List[torch.Tensor],
@@ -775,6 +796,10 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.local_num_experts,
             num_tokens,
         )
+        if num_tokens < DECODE_TILE8_TOKENS and _decode_tile8():
+            tile8 = [tactic for tactic in tactics if tactic[0] == 8]
+            if tile8:
+                return tile8
 
         return tactics
 

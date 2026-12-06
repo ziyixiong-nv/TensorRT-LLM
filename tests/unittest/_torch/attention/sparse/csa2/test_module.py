@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """CSA2 module, configuration, checkpoint projections and native compressor contracts."""
 
+import os
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
 from tensorrt_llm._torch.attention.backends.sparse.csa2.weights import load_attention_weights
 from tensorrt_llm._torch.attention.backends.sparse.registry import get_sparse_attn_kv_cache_manager
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, SparseAttentionConfig
 
 skip_pre_blackwell = pytest.mark.skipif(
@@ -564,6 +567,7 @@ def _native_model(
     layer_idx=0,
     max_positions=32,
     hidden_size=128,
+    o_lora_rank=128,
 ):
     from tensorrt_llm._torch.attention.backends.interface import (
         PositionalEmbeddingParams,
@@ -590,7 +594,7 @@ def _native_model(
             hidden_size=hidden_size,
             num_heads=attention_heads,
             q_lora_rank=q_lora_rank,
-            o_lora_rank=128,
+            o_lora_rank=o_lora_rank,
             num_groups=num_groups,
             index_heads=32,
             mapping=mapping,
@@ -769,12 +773,12 @@ def test_native_mxfp8_projection_checkpoint_and_atomic_load(monkeypatch, q_lora_
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("lowm_qkv", [False, True])
-@pytest.mark.parametrize("rows", [6])
+@pytest.mark.parametrize("rows,heads", [(6, 8), (12, 16)])
 @torch.inference_mode()
-def test_decode_graph_query_projections_match_unfused(monkeypatch, rows, lowm_qkv):
+def test_decode_graph_query_projections_match_unfused(monkeypatch, rows, heads, lowm_qkv):
     """Decode-graph query/SWA, Q and index-Q projections (index Q with its RoPE) on the small-M
     kernel, with and without the fused Q-A and KV projection on it, match the plain path at the
-    model's shapes (hidden 5120, 8 heads, 32 index heads)."""
+    model's shapes (hidden 5120, 32 index heads; 8 heads, or attention TP4's 16 with a 10 MiB Q-B)."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_module
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.modules import low_m_gemm
@@ -789,11 +793,11 @@ def test_decode_graph_query_projections_match_unfused(monkeypatch, rows, lowm_qk
         csa2_module.DeepseekV41Attention, "_packs_index_q", lambda self, rows, positions: False
     )
     torch.manual_seed(946)
-    model, _ = _native_model(q_lora_rank=1280, hidden_size=5120)
+    model, _ = _native_model(q_lora_rank=1280, hidden_size=5120, attention_heads=heads)
     model._lowm_qkv_projection = lowm_qkv
     with flashinfer_mxfp8_decode_graph_capture():
         if not model._lowm_projects(model.wq_b, rows):
-            pytest.skip("The small-M kernel runs on SM100/SM103")
+            pytest.skip("This Q-B is not on the small-M kernel on this device")
         assert model._lowm_projects(model.index_wq_b, rows)
         assert model._lowm_projects_qkv(rows) == lowm_qkv
     x = torch.randn(rows, 5120, dtype=torch.bfloat16, device="cuda")
@@ -936,7 +940,9 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         model._o_a_mxfp8_scale = None
     # Without a TP reduction O-B takes the latent quantized by the O-A epilogue.
     model.o_b_proj.reduce_output = path != "mxfp8_latent"
-    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", "cute_dsl_fp8_bmm_blackwell")
+    # The O-A FP8 BMM runs as this SM's CuTe DSL op (mla._cute_dsl_fp8_bmm_out).
+    fp8_bmm = "cute_dsl_fp8_bmm_rubin" if get_sm_version() == 107 else "cute_dsl_fp8_bmm_blackwell"
+    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", fp8_bmm)
     calls = []
     for name in names:
         original = getattr(torch.ops.trtllm, name)
@@ -952,10 +958,10 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         model._project_output(values.clone(), positions)
     if path in ("small_m", "mxfp8", "mxfp8_latent"):
         assert "fused_inv_rope_fp8_quant_vllm_port" not in calls
-        assert "cute_dsl_fp8_bmm_blackwell" not in calls
+        assert fp8_bmm not in calls
     elif block == 128:
         assert "fused_inv_rope_fp8_quant_vllm_port" in calls
-        assert "cute_dsl_fp8_bmm_blackwell" in calls
+        assert fp8_bmm in calls
         # The fused context kernel's FP8 projection input replaces the separate quantizer exactly.
         prequantized = torch.ops.trtllm.fused_inv_rope_fp8_quant_vllm_port(
             values,
@@ -1169,9 +1175,39 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
         flashinfer_mxfp8_decode_graph_capture,
     )
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("The packing projection runs on SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("The packing projection runs on SM100/SM103/SM107")
     torch.manual_seed(951)
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import quantization
+    from tensorrt_llm._torch.modules import low_m_gemm
+
+    # The kernel against the cache write's packing of the BF16 projection.
+    kernel_model, _ = _native_model(q_lora_rank=1280)
+    linear = kernel_model.index_wq_b
+    cos_sin = kernel_model.rotary_emb.rotary_cos_sin.view(-1, 2, 32)
+    gamma = (1 + 0.1 * torch.randn(1280, device="cuda")).bfloat16()
+    for rows in (1, 6, 12, 16):
+        qr = torch.randn(rows, 1280, device="cuda", dtype=torch.bfloat16)
+        for row, scale in zip(range(1, rows), (0.0, 1e-30, 1e30, float("nan"), float("inf"))):
+            qr[row] *= scale
+        positions = torch.randint(0, cos_sin.shape[0], (rows,), device="cuda", dtype=torch.int32)
+        # Also with the Q-A latent's RMS norm folded into the projection.
+        for rms_norm in (None, (gamma, 1e-6)):
+            query = low_m_gemm.mxfp8_lowm_linear(
+                qr,
+                linear.weight,
+                linear.weight_scale,
+                rope=(positions, cos_sin, 128),
+                scale_swizzled=True,
+                rms_norm=rms_norm,
+            )
+            expected = quantization.pack_index_queries_split(query.view(rows, 32, 128))
+            actual = low_m_gemm.mxfp8_lowm_index_query(
+                qr, linear.weight, linear.weight_scale, positions, cos_sin, rms_norm=rms_norm
+            )
+            for got, want in zip(actual, expected):
+                assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), (rows, rms_norm)
+
     manager, request = module_cache
     model, _ = _native_model(
         aux_stream=torch.cuda.Stream(), layout=manager.layout, kv_cache_dtype="fp8"
@@ -1229,6 +1265,17 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
         torch.cuda.synchronize()
         return [output.clone(), metadata.csa2_indices[0].clone(), *(p.clone() for p in pools)]
 
+    def assert_same(actual, expected):
+        # The packed arm folds the q-norm into the Q GEMMs: the output agrees to that fold's rounding.
+        torch.testing.assert_close(
+            actual[0].float(),
+            expected[0].float(),
+            rtol=0,
+            atol=5e-2 * expected[0].abs().max().item(),
+        )
+        for got, want in zip(actual[1:], expected[1:]):
+            assert torch.equal(got, want)
+
     with flashinfer_mxfp8_decode_graph_capture():
         with flashinfer_mxfp8_autotune():
             run(True)
@@ -1242,8 +1289,7 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
             packed_queries.clear()
             actual = observe(run(True))
             assert packed_queries == [False] and 4 in side_streams
-            for got, want in zip(actual, expected):
-                assert torch.equal(got, want)
+            assert_same(actual, expected)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = run(True)
@@ -1254,8 +1300,7 @@ def test_index_query_pack_publishes_rows_beside_index_chain(monkeypatch, module_
             graph.replay()
             actual = observe(captured)
             expected = observe(run(False))
-            for got, want in zip(actual, expected):
-                assert torch.equal(got, want)
+            assert_same(actual, expected)
     torch.cuda.synchronize()
 
 
@@ -1539,6 +1584,485 @@ def test_native_module_fixed_context_graph(monkeypatch, module_cache, overlap):
     torch.cuda.synchronize()
 
 
+_V41_RELEASE_CHECKPOINT = (
+    Path(os.environ.get("LLM_MODELS_ROOT", "/code/llm-models")) / "DeepSeek-V4.1-Flash"
+)
+
+
+def _release_attention_weights(layer):
+    """Release attention ``layer``'s tensors as the model's checkpoint remap passes them on."""
+    import json
+
+    from safetensors import safe_open
+
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _requantize_dense_stem
+
+    prefix = f"layers.{layer}.attn."
+    index = json.loads((_V41_RELEASE_CHECKPOINT / "model.safetensors.index.json").read_text())
+    raw = {}
+    for file in sorted({f for k, f in index["weight_map"].items() if k.startswith(prefix)}):
+        with safe_open(str(_V41_RELEASE_CHECKPOINT / file), "pt") as handle:
+            raw.update(
+                {
+                    k[len(prefix) :]: handle.get_tensor(k)
+                    for k in handle.keys()
+                    if k.startswith(prefix)
+                }
+            )
+    weights = {}
+    for key, value in raw.items():
+        stem = key.removesuffix(".weight")
+        if key == "wo_a.weight":
+            value, weights["wo_a.weight_scale_inv"] = _requantize_dense_stem(
+                value, raw["wo_a.scale"]
+            )
+        elif key.endswith(".scale"):
+            continue
+        elif f"{stem}.scale" in raw:
+            weights[f"{stem}.weight_scale_inv"] = raw[f"{stem}.scale"]
+        weights[key] = value
+    if "compressor.wgate.weight" in weights:
+        weights["compressor.wkv_gate.weight"] = torch.cat(
+            (weights.pop("compressor.wkv.weight"), weights.pop("compressor.wgate.weight"))
+        )
+    return {key: value.cuda() for key, value in weights.items()}
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(
+    not (_V41_RELEASE_CHECKPOINT / "model.safetensors.index.json").is_file(),
+    reason=f"release checkpoint not present at {_V41_RELEASE_CHECKPOINT}",
+)
+@pytest.mark.parametrize("layer", [0, 2])
+@torch.inference_mode()
+def test_mega_attention_decode_step_on_release_weights(monkeypatch, layer):
+    """A decode step of a release attention on MegaAttention lands nearer the BF16-staged decode than the
+    FP8-staged one does, eager and in a graph."""
+    import json
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import mega_attention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("MegaAttention serves SM107")
+    if mega_attention.mega_op() is None:
+        pytest.skip("This build has no FlashMLA MegaAttention op")
+    monkeypatch.setattr(CSA2TrtllmAttention, "direct_decode_serves", lambda *args: False)
+    # The step's 24 rows sit below MegaAttention's floor.
+    monkeypatch.setattr(mega_attention, "MEGA_MIN_ROWS", 1)
+    launches = []
+    decode = mega_attention.mega_decode
+    monkeypatch.setattr(
+        mega_attention, "mega_decode", lambda *args: launches.append(1) or decode(*args)
+    )
+    torch.manual_seed(953)
+    text = json.loads((_V41_RELEASE_CHECKPOINT / "config.json").read_text())["text_config"]
+    ratio = text["compress_ratios"][layer]
+    sources = [0] if ratio else []
+    # The layer alone, owning its caches and selections.
+    text.update(
+        compress_ratios=[ratio],
+        kv_source_layer_ids=sources,
+        index_source_layer_ids=sources,
+        candidate_source_layer_id=None,
+        max_position_embeddings=4096,
+    )
+    layout = CSA2Layout.from_hf_config(text)
+    weights = _release_attention_weights(layer)
+
+    def release_module(fp8_staging):
+        # Built on the host: the compressed layers' YaRN RoPE tables are made with numpy.
+        model = DeepseekV41Attention.from_hf_config(
+            SimpleNamespace(**text),
+            0,
+            sparse_params=CSA2Params(layout=layout, use_fp8_staging=fp8_staging),
+            projection_quantization="mxfp8",
+            kv_cache_dtype="fp8",
+        ).cuda()
+        model.load_hf_weights(weights)
+        return model
+
+    fp8, bf16 = release_module(True), release_module(False)
+    assert fp8._mega_ready and bf16.backend.staging_dtype == torch.bfloat16
+    # More decode rows than the small-M kernels take, over contexts from a partial SWA window
+    # to more selectable rows than the top-k.
+    prompts = [100 + 61 * i for i in range(24)]
+    manager = CSA2CacheManager(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=1 << 30, dtype="fp8"),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        tokens_per_block=128,
+        max_seq_len=2048,
+        max_batch_size=len(prompts),
+        max_num_tokens=2048,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=text["vocab_size"],
+        layout=layout,
+    )
+    requests = [
+        LlmRequest(
+            request_id=i,
+            max_new_tokens=4,
+            input_tokens=list(range(prompt)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        for i, prompt in enumerate(prompts)
+    ]
+    try:
+        context = CSA2TrtllmMetadata(
+            max_num_requests=1, max_num_tokens=2048, kv_cache_manager=manager
+        )
+        for request, prompt in zip(requests, prompts):
+            assert manager.prepare_context(request)
+            assert manager.resize_context(request, request.context_chunk_size)
+            context.request_ids = [request.py_request_id]
+            context.num_contexts = 1
+            context.seq_lens = torch.tensor([prompt], dtype=torch.int32)
+            context.prompt_lens = [prompt]
+            context.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+            context.prepare()
+            states = torch.randn(prompt, text["hidden_size"], device="cuda", dtype=torch.bfloat16)
+            fp8(states, context.csa2_positions, context)
+            batch = ScheduledRequests()
+            batch.context_requests_last_chunk = [request]
+            request.move_to_next_context_chunk()
+            manager.update_context_resources(batch)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            request.add_new_token(1, 0)
+            assert manager.try_allocate_generation(request)
+        assert not launches
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=len(prompts), max_num_tokens=len(prompts), kv_cache_manager=manager
+        )
+        metadata.request_ids = [request.py_request_id for request in requests]
+        metadata.num_contexts = 0
+        metadata.seq_lens = torch.ones(len(prompts), dtype=torch.int32)
+        metadata.prompt_lens = prompts
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=prompts)
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        positions = metadata.csa2_positions
+        hidden = torch.randn(len(prompts), text["hidden_size"], device="cuda", dtype=torch.bfloat16)
+
+        serves = mega_attention.mega_serves
+        # Only the FP8-staged module's decode runs MegaAttention.
+        assert fp8._mega_serves(len(prompts), metadata)
+        assert not bf16._mega_serves(len(prompts), metadata)
+
+        def run(model, mega):
+            monkeypatch.setattr(
+                mega_attention, "mega_serves", serves if mega else lambda rows: False
+            )
+            metadata.reset_routing()
+            return model(hidden, positions, metadata)
+
+        def errors(actual, expected):
+            actual, expected = actual.float(), expected.float()
+            return (actual - expected).norm(dim=-1) / expected.norm(dim=-1)
+
+        # The BF16- and FP8-staged decodes, not the fused decode kernel that otherwise takes these rows.
+        monkeypatch.setattr(bf16.backend, "fused_decode", False)
+        monkeypatch.setattr(fp8.backend, "fused_decode", False)
+        reference = run(bf16, False)
+        staged = errors(run(fp8, False), reference)
+        assert not launches
+        mega = errors(run(fp8, True), reference)
+        assert len(launches) == 1
+        # Per-row relative L2 errors: about half the FP8-staged decode's on these layers.
+        assert mega.max() < 0.05 and mega.mean() < staged.mean() and mega.max() < staged.max()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(fp8, True)
+        for sign in (-1.0, 1.0):
+            hidden.mul_(sign)
+            graph.replay()
+            replayed = captured.clone()
+            assert torch.equal(replayed, run(fp8, True))
+        assert len(launches) == 4
+    finally:
+        for request in requests:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_mega_attention_block_ready_o_a_matches_sequential(monkeypatch):
+    """A 528-row decode on MegaAttention whose O-A starts in MegaAttention's last wave
+    (rotated rows, two O-A launches) gives the sequential decode's bits, eager and in graph
+    replays, and leaves the block counters zeroed."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import mega_attention, projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("MegaAttention serves SM107")
+    if mega_attention.mega_op() is None:
+        pytest.skip("This build has no FlashMLA MegaAttention op")
+    rows = 528
+    split = projection.block_ready_split(rows, 8, 1024, torch.device("cuda"))
+    if split is None or not split[1]:
+        pytest.skip(f"{rows} rows take no rotated block-ready O-A on this GPU")
+    monkeypatch.setattr(CSA2TrtllmAttention, "direct_decode_serves", lambda *args: False)
+    readies = []
+    decode = mega_attention.mega_decode
+    monkeypatch.setattr(
+        mega_attention,
+        "mega_decode",
+        lambda *args, ready=None: readies.append(ready) or decode(*args, ready=ready),
+    )
+    torch.manual_seed(1301)
+    layout = CSA2Layout((1,), (0,), (0,))
+    (layer,), _ = _native_context_layers(layout, o_lora_rank=1024)
+    assert layer._mega_ready
+    prompts = [64 + 37 * i % 200 for i in range(rows)]
+    manager = CSA2CacheManager(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=1 << 30, dtype="fp8"),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        tokens_per_block=128,
+        max_seq_len=512,
+        max_batch_size=rows,
+        max_num_tokens=2048,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=1024,
+        layout=layout,
+    )
+    requests = [
+        LlmRequest(
+            request_id=i,
+            max_new_tokens=4,
+            input_tokens=list(range(prompt)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        for i, prompt in enumerate(prompts)
+    ]
+    hidden_size = layer.wq_a.in_features
+    try:
+        context = CSA2TrtllmMetadata(
+            max_num_requests=1, max_num_tokens=2048, kv_cache_manager=manager
+        )
+        for request, prompt in zip(requests, prompts):
+            assert manager.prepare_context(request)
+            assert manager.resize_context(request, request.context_chunk_size)
+            context.request_ids = [request.py_request_id]
+            context.num_contexts = 1
+            context.seq_lens = torch.tensor([prompt], dtype=torch.int32)
+            context.prompt_lens = [prompt]
+            context.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+            context.prepare()
+            context.reset_routing()
+            states = torch.randn(prompt, hidden_size, device="cuda", dtype=torch.bfloat16)
+            layer(states, context.csa2_positions, context)
+            batch = ScheduledRequests()
+            batch.context_requests_last_chunk = [request]
+            request.move_to_next_context_chunk()
+            manager.update_context_resources(batch)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            request.add_new_token(1, 0)
+            assert manager.try_allocate_generation(request)
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=rows, max_num_tokens=rows, kv_cache_manager=manager
+        )
+        metadata.request_ids = [request.py_request_id for request in requests]
+        metadata.num_contexts = 0
+        metadata.seq_lens = torch.ones(rows, dtype=torch.int32)
+        metadata.prompt_lens = prompts
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=prompts)
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        hidden = torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16)
+        assert layer._mega_serves(rows, metadata)
+
+        def run(block_ready):
+            with monkeypatch.context() as patches:
+                if not block_ready:
+                    patches.setattr(projection, "block_ready_split", lambda *args: None)
+                metadata.reset_routing()
+                return layer(hidden, metadata.csa2_positions, metadata).clone()
+
+        sequential = run(False)
+        assert readies.pop() is None
+        assert run(True).equal(sequential)
+        ready = readies.pop()
+        assert (ready.early_blocks, ready.rotation) == split and not ready.counters.any()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(True)
+        for _ in range(2):
+            hidden.copy_(torch.randn_like(hidden))
+            graph.replay()
+            replayed = captured.clone()
+            assert replayed.equal(run(False)) and not ready.counters.any()
+    finally:
+        for request in requests:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_candidate_schedule_deferred_past_mega_attention(monkeypatch):
+    """A schedule deferred past the source's MegaAttention leaves both layers' outputs equal to a
+    build at publication's."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import mega_attention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("MegaAttention serves SM107")
+    if mega_attention.mega_op() is None:
+        pytest.skip("This build has no FlashMLA MegaAttention op")
+    monkeypatch.setattr(CSA2TrtllmAttention, "direct_decode_serves", lambda *args: False)
+    monkeypatch.setattr(mega_attention, "MEGA_MIN_ROWS", 1)
+    events = []
+    decode = mega_attention.mega_decode
+    monkeypatch.setattr(
+        mega_attention, "mega_decode", lambda *args: events.append("mega") or decode(*args)
+    )
+    build = CSA2TrtllmMetadata.prebuild_sparse_schedule
+    monkeypatch.setattr(
+        CSA2TrtllmMetadata,
+        "prebuild_sparse_schedule",
+        lambda self, *args: events.append("build") or build(self, *args),
+    )
+    # The reference builds at publication: a deferral request builds at once.
+    prebuild = CSA2TrtllmMetadata.prebuild_sparse_schedule
+    torch.manual_seed(1201)
+    # Layer 0 owns the cache and publishes candidates; layer 1 rescores them (Reindex).
+    layout = CSA2Layout((1, 1), (0,), (0, 1), 0)
+    layers, _ = _native_context_layers(layout)
+    assert [layer.layer.mode for layer in layers] == [CSA2Mode.FULL, CSA2Mode.REINDEX]
+    assert all(layer._mega_ready for layer in layers)
+    # More decode rows than the fused Reindex select takes, so the consumer reads the schedule.
+    prompts = [100 + 61 * i for i in range(24)]
+    manager = CSA2CacheManager(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=1 << 30, dtype="fp8"),
+        CacheType.SELFKONLY,
+        num_layers=2,
+        tokens_per_block=128,
+        max_seq_len=2048,
+        max_batch_size=len(prompts),
+        max_num_tokens=2048,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=1024,
+        layout=layout,
+    )
+    requests = [
+        LlmRequest(
+            request_id=i,
+            max_new_tokens=4,
+            input_tokens=list(range(prompt)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        for i, prompt in enumerate(prompts)
+    ]
+    hidden_size = layers[0].wq_a.in_features
+    try:
+        context = CSA2TrtllmMetadata(
+            max_num_requests=1, max_num_tokens=2048, kv_cache_manager=manager
+        )
+        for request, prompt in zip(requests, prompts):
+            assert manager.prepare_context(request)
+            assert manager.resize_context(request, request.context_chunk_size)
+            context.request_ids = [request.py_request_id]
+            context.num_contexts = 1
+            context.seq_lens = torch.tensor([prompt], dtype=torch.int32)
+            context.prompt_lens = [prompt]
+            context.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+            context.prepare()
+            context.reset_routing()
+            states = torch.randn(prompt, hidden_size, device="cuda", dtype=torch.bfloat16)
+            for layer in layers:
+                layer(states, context.csa2_positions, context)
+            batch = ScheduledRequests()
+            batch.context_requests_last_chunk = [request]
+            request.move_to_next_context_chunk()
+            manager.update_context_resources(batch)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            request.add_new_token(1, 0)
+            assert manager.try_allocate_generation(request)
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=len(prompts), max_num_tokens=len(prompts), kv_cache_manager=manager
+        )
+        metadata.request_ids = [request.py_request_id for request in requests]
+        metadata.num_contexts = 0
+        metadata.seq_lens = torch.ones(len(prompts), dtype=torch.int32)
+        metadata.prompt_lens = prompts
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=prompts)
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        positions = metadata.csa2_positions
+        hidden = torch.randn(len(prompts), hidden_size, device="cuda", dtype=torch.bfloat16)
+        assert all(layer._mega_serves(len(prompts), metadata) for layer in layers)
+
+        def run():
+            metadata.reset_routing()
+            outputs = []
+            for layer in layers:
+                outputs.append(layer(hidden, positions, metadata).clone())
+                events.append(f"end {layer.layer.layer_idx}")
+            return outputs
+
+        defer = CSA2TrtllmMetadata.defer_sparse_schedule
+        monkeypatch.setattr(CSA2TrtllmMetadata, "defer_sparse_schedule", prebuild)
+        reference = run()
+        assert all(again.equal(want) for again, want in zip(run(), reference, strict=True))
+        assert events == ["build", "mega", "end 0", "mega", "end 1"] * 2
+        monkeypatch.setattr(CSA2TrtllmMetadata, "defer_sparse_schedule", defer)
+        events.clear()
+        deferred = run()
+        # The build follows the source's attention core.
+        assert events == ["mega", "build", "end 0", "mega", "end 1"]
+        for actual, expected in zip(deferred, reference, strict=True):
+            assert actual.equal(expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        for _ in range(2):
+            hidden.copy_(torch.randn_like(hidden))
+            graph.replay()
+            replayed = [output.clone() for output in captured]
+            monkeypatch.setattr(CSA2TrtllmMetadata, "defer_sparse_schedule", prebuild)
+            expected = run()
+            monkeypatch.setattr(CSA2TrtllmMetadata, "defer_sparse_schedule", defer)
+            for actual, want in zip(replayed, expected, strict=True):
+                assert actual.equal(want)
+    finally:
+        for request in requests:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("tokens", [17, 64])
@@ -1735,6 +2259,73 @@ def test_rms_norm_native_single_rounding(monkeypatch, width):
             blocks = torch.arange(width // 32, device="cuda")[None, :]
             offsets = blocks // 4 * 512 + rows * 16 + blocks % 4
             torch.testing.assert_close(scales[offsets], ref_scales[offsets], atol=0, rtol=0)
+
+
+def _q_latent(rows):
+    """A Q-A latent slice of the fused QKV-A output (row stride 1792) and its norm weight."""
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    combined = (torch.randn(rows, 1792, device="cuda", generator=gen) * 3).to(torch.bfloat16)
+    gamma = (torch.rand(1280, device="cuda", generator=gen) + 0.5).to(torch.bfloat16)
+    return combined[:, :1280], gamma
+
+
+def _assert_matches_triton_norm(projection, monkeypatch, latent, gamma):
+    """``rms_norm_mxfp8`` on SM107 writes the Triton kernel's outputs up to the sum-of-squares order:
+    normalized within one BF16 step, quantized as ``mxfp8_quantize`` of its own normalized rows."""
+    normalized, quantized, scales = projection.rms_norm_mxfp8(latent, gamma, 1e-6)
+    unstored = projection.rms_norm_mxfp8(latent, gamma, 1e-6, normalized=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "get_sm_version", lambda: 100)
+        reference = projection.rms_norm_mxfp8(latent, gamma, 1e-6)
+    steps = (normalized.view(torch.int16).int() - reference[0].view(torch.int16).int()).abs()
+    assert int(steps.max()) <= 1
+    ref_quantized, ref_scales = torch.ops.trtllm.mxfp8_quantize(normalized, True)
+    assert torch.equal(quantized.view(torch.uint8), ref_quantized.view(torch.uint8))
+    assert torch.equal(scales, ref_scales.view(torch.uint8).reshape(-1))
+    assert unstored[0] is None
+    assert torch.equal(unstored[1].view(torch.uint8), quantized.view(torch.uint8))
+    assert torch.equal(unstored[2], scales)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 decode q-norm",
+)
+# 704 rows: the high DEP decode step.
+@pytest.mark.parametrize("rows", [704])
+@torch.inference_mode()
+def test_decode_rms_norm_mxfp8_warp_matches_triton(monkeypatch, rows):
+    """A decode step's q-norm runs a warp per row."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection, warp_norm
+
+    latent, gamma = _q_latent(rows)
+    warp = []
+    original = warp_norm.rms_norm_mxfp8_warp
+    monkeypatch.setattr(
+        warp_norm, "rms_norm_mxfp8_warp", lambda *a, **k: warp.append(original(*a, **k)) or warp[-1]
+    )
+    _assert_matches_triton_norm(projection, monkeypatch, latent, gamma)
+    assert len(warp) == 2 and all(result is not None for result in warp)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 prefill q-norm",
+)
+@pytest.mark.parametrize("rows", [4100])
+@torch.inference_mode()
+def test_prefill_rms_norm_mxfp8_row_program_matches_triton(monkeypatch, rows):
+    """A prefill-sized q-norm runs one row per single-warp program."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+
+    latent, gamma = _q_latent(rows)
+    tiles = []
+    original = projection._row_program_blocks
+    monkeypatch.setattr(
+        projection, "_row_program_blocks", lambda width: tiles.append(original(width)) or tiles[-1]
+    )
+    _assert_matches_triton_norm(projection, monkeypatch, latent, gamma)
+    assert tiles == [(32, 8), (32, 8)]
 
 
 @skip_pre_blackwell
@@ -3029,7 +3620,7 @@ def test_ratio2_compression_of_a_long_chunk(long_chunk_cache):
     assert not latent[length // 2 :].any()
 
 
-def _native_context_layers(layout, kv_cache_dtype="fp8", weights=None):
+def _native_context_layers(layout, kv_cache_dtype="fp8", weights=None, o_lora_rank=128):
     """Native MXFP8 layers with 64 heads and grouped 128-block O-A, one per layout layer.
 
     Returns the layers and their checkpoint weights; ``weights`` loads given ones instead.
@@ -3045,6 +3636,7 @@ def _native_context_layers(layout, kv_cache_dtype="fp8", weights=None):
             kv_cache_dtype=kv_cache_dtype,
             max_positions=4096,
             hidden_size=256,
+            o_lora_rank=o_lora_rank,
         )
         if weights is not None:
             checkpoint = weights[layer_idx]
@@ -3054,7 +3646,34 @@ def _native_context_layers(layout, kv_cache_dtype="fp8", weights=None):
     return layers, checkpoints
 
 
-def _prefill_outputs(layers, manager, requests, hidden):
+def _pin_index_selection(monkeypatch):
+    """Records the indexer's top-k selections; the returned function makes later forwards replay them, as the
+    top-k may keep either of two equal index scores at the k-th place."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+
+    select = CSA2Indexer.select_prepared_scores
+    recorded = []
+
+    def record(self, scores, output_indices, *args, **kwargs):
+        result = select(self, scores, output_indices, *args, **kwargs)
+        recorded.append(output_indices.clone())
+        return result
+
+    monkeypatch.setattr(CSA2Indexer, "select_prepared_scores", record)
+
+    def replay():
+        selections = iter(recorded)
+
+        def replayed(self, scores, output_indices, *args, **kwargs):
+            select(self, scores, output_indices, *args, **kwargs)
+            return output_indices.copy_(next(selections))
+
+        monkeypatch.setattr(CSA2Indexer, "select_prepared_scores", replayed)
+
+    return replay
+
+
+def _prefill_outputs(layers, manager, requests, hidden, **forward_kwargs):
     """One prefill forward through every layer on fresh metadata; returns each layer's output."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.metadata import KVCacheParams
@@ -3069,7 +3688,42 @@ def _prefill_outputs(layers, manager, requests, hidden):
     )
     metadata.prepare()
     metadata.reset_routing()
-    return [model(hidden, metadata.csa2_positions, metadata) for model in layers]
+    return [model(hidden, metadata.csa2_positions, metadata, **forward_kwargs) for model in layers]
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
+def test_context_projection_reads_given_mxfp8_input(monkeypatch, fused_context_cache):
+    """A context forward given the mHC boundary's MXFP8 copy of its input projects the query and
+    SWA rows from it without quantizing them again; the outputs equal the plain forward's."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
+
+    manager, requests = fused_context_cache
+    torch.manual_seed(91)
+    layers, _ = _native_context_layers(manager.layout)
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    assert all(model.takes_prefill_mxfp8_input(hidden.shape[0]) for model in layers)
+    quantize = module.mxfp8_quantize_activation
+    calls = []
+    monkeypatch.setattr(
+        module, "mxfp8_quantize_activation", lambda x: calls.append(x.shape[0]) or quantize(x)
+    )
+    replay_selection = _pin_index_selection(monkeypatch)
+    plain = _prefill_outputs(layers, manager, requests, hidden)
+    assert calls == [hidden.shape[0]] * len(layers)
+    calls.clear()
+    given = MxFp8QuantizedTensor(
+        *torch.ops.trtllm.mxfp8_quantize(hidden, True), is_sf_swizzled=True
+    )
+    replay_selection()
+    prequantized = _prefill_outputs(layers, manager, requests, hidden, hidden_states_mxfp8=given)
+    assert not calls
+    for actual, expected in zip(prequantized, plain, strict=True):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @skip_no_fused_context
@@ -3145,6 +3799,7 @@ def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_contex
             return _original(*args, **kwargs)
 
         monkeypatch.setattr(projection, name, spy)
+    replay_selection = _pin_index_selection(monkeypatch)
     fused = _prefill_outputs(layers, manager, requests, hidden)
     assert calls == [
         ("grouped_output_block128_mxfp8", (8, hidden.shape[0], 8 * 512)),
@@ -3153,6 +3808,20 @@ def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_contex
     calls.clear()
     for model in layers:
         model._fuse_o_a_mxfp8 = False
+    # Below projection._K64_MIN_ROWS rows the fused route's O-B runs the dense K32 GEMM, while the
+    # linear's own GEMM takes SM107's K64 prefill tile (FP32 sums in another order).
+    from tensorrt_llm._torch.modules import linear as linear_module
+
+    k64_gemm = linear_module._mxfp8_prefill_gemm_sm107
+    o_b_weights = {model.o_b_proj.weight.data_ptr() for model in layers}
+
+    def o_b_gemm(act, act_scale, weight, *args, **kwargs):
+        if weight.data_ptr() in o_b_weights and act.shape[0] < projection._K64_MIN_ROWS:
+            return None
+        return k64_gemm(act, act_scale, weight, *args, **kwargs)
+
+    monkeypatch.setattr(linear_module, "_mxfp8_prefill_gemm_sm107", o_b_gemm)
+    replay_selection()
     separate = _prefill_outputs(layers, manager, requests, hidden)
     assert not calls
     for actual, expected in zip(fused, separate, strict=True):
@@ -3164,8 +3833,9 @@ def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_contex
 @pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
 @torch.inference_mode()
 def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_context_cache):
-    """The fused context kernel's O-A input lives in one workspace per device and stream, holding
-    stale bytes of a larger earlier forward; the layer outputs equal those from fresh buffers."""
+    """The fused context kernel's block-128 O-A input lives in one workspace per device and stream,
+    holding stale bytes of a larger earlier forward; the layer outputs equal those from fresh
+    buffers."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
 
     manager, requests = fused_context_cache
@@ -3178,18 +3848,27 @@ def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_co
     data, scale = module._o_a_input_buffers(hidden.device, 8, 2 * hidden.shape[0], 4096)
     data.view(torch.uint8).fill_(0x7F)
     scale.fill_(float("nan"))
+    replay_selection = _pin_index_selection(monkeypatch)
+    buffers, requested = module._o_a_input_buffers, []
+    monkeypatch.setattr(
+        module, "_o_a_input_buffers", lambda *args: requested.append(args) or buffers(*args)
+    )
     shared = _prefill_outputs(layers, manager, requests, hidden)
+    assert len(requested) == len(layers)
     assert len(module._O_A_INPUT_WORKSPACES) == 1
 
     def fresh(device, groups, rows, width):
-        return (
-            torch.full((groups, rows, width), 0x7F, dtype=torch.uint8, device=device).view(
-                torch.float8_e4m3fn
-            ),
-            torch.full((groups, width // 128, (rows + 3) // 4 * 4), float("nan"), device=device),
+        data = torch.full((groups, rows, width), 0x7F, dtype=torch.uint8, device=device)
+        scale = torch.full(
+            (groups, width // 128, (rows + 3) // 4 * 4),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
         )
+        return data.view(torch.float8_e4m3fn), scale
 
     monkeypatch.setattr(module, "_o_a_input_buffers", fresh)
+    replay_selection()
     separate = _prefill_outputs(layers, manager, requests, hidden)
     for actual, expected in zip(shared, separate, strict=True):
         assert torch.isfinite(actual).all()
@@ -3275,9 +3954,12 @@ def _inverse_rope_o_a_reference(output, positions, cos_sin, weight, scale):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("rows,groups,heads,split_k", [(6, 1, 8, None), (16, 2, 4, None)])
+@pytest.mark.parametrize(
+    "rows,groups,heads,split_k,max_rows",
+    [(6, 1, 8, None, 16), (16, 2, 4, None, 16), (36, 2, 4, None, 64)],
+)
 @torch.inference_mode()
-def test_small_m_inverse_rope_o_a_matches_reference(rows, groups, heads, split_k):
+def test_small_m_inverse_rope_o_a_matches_reference(rows, groups, heads, split_k, max_rows):
     """Fused inverse RoPE + block-128 split-K O-A projection against an FP64 reference."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
         inverse_rope_block128_small_m,
@@ -3293,7 +3975,9 @@ def test_small_m_inverse_rope_o_a_matches_reference(rows, groups, heads, split_k
     output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
     positions = torch.randint(0, 512, (rows,), device="cuda", dtype=torch.int32, generator=gen)
     reference = _inverse_rope_o_a_reference(output, positions, cos_sin, weight, scale)
-    kwargs = {} if split_k is None else {"split_k": split_k}
+    kwargs = {"max_rows": max_rows}
+    if split_k is not None:
+        kwargs["split_k"] = split_k
     actual = inverse_rope_block128_small_m(
         output, positions, cos_sin, weight, scale, name="test", **kwargs
     )
@@ -3529,14 +4213,15 @@ def test_decode_graph_output_projection_matches_plain(rows):
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("rows,columns,depth", [(1, 256, 128)])
+@pytest.mark.parametrize("rows,columns,depth", [(1, 256, 128), (1120, 5120, 8192)])
 @torch.inference_mode()
 def test_dense_mxfp8_gemm_matches_native(rows, columns, depth):
-    """The persistent CuTe DSL MXFP8 GEMM equals the native CUTLASS GEMM byte for byte."""
+    """The persistent CuTe DSL MXFP8 GEMM equals the native CUTLASS GEMM byte for byte (on SM107
+    at 1,120 rows with 2x1 clusters)."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import dense_mxfp8_gemm
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103/SM107")
     gen = torch.Generator(device="cuda").manual_seed(rows + columns)
     x = (torch.randn(rows, depth, device="cuda", generator=gen) * 3).to(torch.bfloat16)
     activation, activation_scale = torch.ops.trtllm.mxfp8_quantize(x, True)
@@ -3556,6 +4241,44 @@ def test_dense_mxfp8_gemm_matches_native(rows, columns, depth):
     torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 K64 prefill GEMM",
+)
+@torch.inference_mode()
+def test_prefill_output_projection_k64_matches_dense():
+    """A context-sized O-B on SM107 runs the K64 prefill GEMM into the caller's buffer and matches
+    the K32 GEMM up to accumulation order."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        dense_mxfp8_gemm,
+        dense_or_native_mxfp8_gemm,
+    )
+
+    rows, columns, depth = 4100, 5120, 8192
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = (torch.randn(rows, depth, device="cuda", generator=gen) * 3).to(torch.bfloat16)
+    w = (torch.randn(columns, depth, device="cuda", generator=gen) * 0.02).to(torch.bfloat16)
+    activation, activation_scale = torch.ops.trtllm.mxfp8_quantize(x, True)
+    weight, weight_scale = torch.ops.trtllm.mxfp8_quantize(w, True)
+    alpha = torch.ones(1, device="cuda")
+    linear = SimpleNamespace(
+        weight=weight, weight_scale=weight_scale.view(-1), _mxfp8_alpha=alpha, dtype=torch.bfloat16
+    )
+    out = torch.empty(rows, columns, device="cuda", dtype=torch.bfloat16)
+    projected = dense_or_native_mxfp8_gemm(
+        linear, activation, activation_scale.view(-1), min_rows=1024, out=out
+    )
+    assert projected.data_ptr() == out.data_ptr()
+    expected = dense_mxfp8_gemm(
+        activation, activation_scale.view(-1), weight, weight_scale.view(-1), alpha
+    )
+    torch.testing.assert_close(
+        out.float(), expected.float(), rtol=2**-7, atol=1e-3 * expected.abs().max().item()
+    )
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
@@ -3571,8 +4294,8 @@ def test_grouped_output_block128_mxfp8_matches_bmm_and_reference(rows, groups, h
     )
     from tensorrt_llm._torch.attention.mla import _cute_dsl_fp8_bmm_out
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Blockwise CuTe DSL GEMMs require SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Blockwise CuTe DSL GEMMs require SM100/SM103/SM107")
     gen = torch.Generator(device="cuda").manual_seed(rows * 7 + rank)
     depth = heads * 512
     padded = (rows + 3) // 4 * 4
@@ -3588,6 +4311,7 @@ def test_grouped_output_block128_mxfp8_matches_bmm_and_reference(rows, groups, h
     ).float()
     quantized, quantized_scale = grouped_output_block128_mxfp8(data, scale, weight, weight_scale)
     assert quantized.shape == (rows, groups * rank)
+    outputs = [(quantized, quantized_scale)]
     # A 2x2 cluster also runs tiles past a group's columns when its tile count is odd; the tile
     # order is a schedule only.
     for variant in (
@@ -3596,23 +4320,31 @@ def test_grouped_output_block128_mxfp8_matches_bmm_and_reference(rows, groups, h
         *([dict(n256=True)] if rank % 256 == 0 else []),
     ):
         paired = grouped_output_block128_mxfp8(data, scale, weight, weight_scale, **variant)
+        if variant.get("n256") and get_sm_version() == 107:
+            # SM107's 256x256 kernel sums a 128-deep block in K64 MMA steps, so its FP32 partial
+            # sums may round differently: it is held to the FP64 reference below instead.
+            outputs.append(paired)
+            continue
         for actual, expected in zip(paired, (quantized, quantized_scale)):
             assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), variant
 
-    latent = torch.empty(rows, groups, rank, device="cuda", dtype=torch.bfloat16)
-    _cute_dsl_fp8_bmm_out(data, weight, scale, weight_scale, latent.transpose(0, 1))
-    expected, expected_scale = torch.ops.trtllm.mxfp8_quantize(latent.view(rows, -1), True)
-    torch.testing.assert_close(
-        quantized.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
-    )
     sf_rows = (rows + 127) // 128 * 128
     unswizzle = torch.ops.trtllm.block_scale_interleave_reverse
-    torch.testing.assert_close(
-        unswizzle(quantized_scale.view(sf_rows, -1)),
-        unswizzle(expected_scale.view(sf_rows, -1)),
-        atol=0,
-        rtol=0,
-    )
+    # SM107's FP8 BMM sums K in another order, so its bytes are compared on SM100/SM103 only; the
+    # FP64 reference below holds everywhere.
+    if get_sm_version() != 107:
+        latent = torch.empty(rows, groups, rank, device="cuda", dtype=torch.bfloat16)
+        _cute_dsl_fp8_bmm_out(data, weight, scale, weight_scale, latent.transpose(0, 1))
+        expected, expected_scale = torch.ops.trtllm.mxfp8_quantize(latent.view(rows, -1), True)
+        torch.testing.assert_close(
+            quantized.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            unswizzle(quantized_scale.view(sf_rows, -1)),
+            unswizzle(expected_scale.view(sf_rows, -1)),
+            atol=0,
+            rtol=0,
+        )
 
     activation = data.double() * scale[..., :rows].double().transpose(1, 2).repeat_interleave(
         128, 2
@@ -3621,13 +4353,15 @@ def test_grouped_output_block128_mxfp8_matches_bmm_and_reference(rows, groups, h
         128, 2
     )
     reference = torch.einsum("gmd,grd->mgr", activation, dequant).reshape(rows, -1)
-    exponent = unswizzle(quantized_scale.view(sf_rows, -1))[:rows].double() - 127
-    actual = quantized.double() * torch.exp2(exponent).repeat_interleave(32, 1)
-    # BF16 rounding, then E4M3 rounding under a power-of-two block scale.
-    bound = (
-        reference.abs() * (2**-8 + 2**-4) + torch.exp2(exponent).repeat_interleave(32, 1) * 2**-9
-    )
-    assert ((actual - reference).abs() <= bound + 1e-5 * reference.abs().max()).all()
+    for values, scales in outputs:
+        exponent = unswizzle(scales.view(sf_rows, -1))[:rows].double() - 127
+        actual = values.double() * torch.exp2(exponent).repeat_interleave(32, 1)
+        # BF16 rounding, then E4M3 rounding under a power-of-two block scale.
+        bound = (
+            reference.abs() * (2**-8 + 2**-4)
+            + torch.exp2(exponent).repeat_interleave(32, 1) * 2**-9
+        )
+        assert ((actual - reference).abs() <= bound + 1e-5 * reference.abs().max()).all()
 
 
 @skip_pre_blackwell
@@ -3636,13 +4370,14 @@ def test_grouped_output_block128_mxfp8_matches_bmm_and_reference(rows, groups, h
 @torch.inference_mode()
 def test_grouped_output_n256_matches_block128_at_prefill_rows(rows):
     """The 256x256-tile O-A kernel (the default from 4K rows)
-    writes the 256x128 kernel's bytes, over many persistent waves and a partial last M tile."""
+    writes the 256x128 kernel's bytes, over many persistent waves and a partial last M tile, also
+    from scales stored token-major."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
         grouped_output_block128_mxfp8,
     )
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Blockwise CuTe DSL GEMMs require SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Blockwise CuTe DSL GEMMs require SM100/SM103/SM107")
     gen = torch.Generator(device="cuda").manual_seed(rows)
     groups, rank, depth = 8, 1024, 4096
     data = (torch.randn(groups, rows, depth, device="cuda", generator=gen) * 4).to(
@@ -3656,7 +4391,56 @@ def test_grouped_output_n256_matches_block128_at_prefill_rows(rows):
         torch.randint(-8, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen)
     ).float()
     expected = grouped_output_block128_mxfp8(data, scale * 0.01, weight, weight_scale, n256=False)
-    actual = grouped_output_block128_mxfp8(data, scale * 0.01, weight, weight_scale, n256=True)
+    token_major = (scale * 0.01).transpose(1, 2).contiguous().transpose(1, 2)
+    for n256, sf in ((True, scale * 0.01), (True, token_major), (False, token_major)):
+        actual = grouped_output_block128_mxfp8(data, sf, weight, weight_scale, n256=n256)
+        for got, want in zip(actual, expected):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [4100])
+@torch.inference_mode()
+def test_grouped_output_mxfp8_b_reuse_matches_256x256_tiles(monkeypatch, rows):
+    """SM107's 512x256-tile MXFP8-output O-A (B reuse, MXFP8 epilogue through TMA stores) writes
+    the 256x256-tile kernel's values and scales, over partial last tiles and persistent waves."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("The B-reuse O-A kernel is SM107-only")
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    groups, rank, depth = 8, 1024, 4096
+    weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    exponents = torch.randint(
+        -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+    )
+    weight_scale = projection.mxfp8_weight_scale(torch.exp2(exponents.float()))
+    output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    positions = torch.randint(0, 512, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    cos_sin = (torch.rand(512, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    alpha = torch.ones(1, device="cuda")
+    inputs = projection.inverse_rope_mxfp8(output, positions, cos_sin, groups)
+
+    def project():
+        return projection.grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            prequantized=inputs,
+        )
+
+    monkeypatch.setattr(projection, "_grouped_output_tactic", lambda *_: ((256, 256), (2, 1), True))
+    monkeypatch.setattr(projection, "_B_REUSE_MIN_ROWS", 1)
+    actual = project()
+    monkeypatch.setattr(projection, "_B_REUSE_MIN_ROWS", 1 << 30)
+    expected = project()
     for got, want in zip(actual, expected):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
@@ -3665,7 +4449,8 @@ def test_grouped_output_n256_matches_block128_at_prefill_rows(rows):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "rows,groups,heads,rank",
-    [(1, 1, 8, 1024), (130, 8, 8, 1024)],
+    # 528 rows: SM107's 256x256-tile K64 tactic.
+    [(1, 1, 8, 1024), (130, 8, 8, 1024), (528, 8, 8, 1024)],
 )
 @torch.inference_mode()
 def test_grouped_output_mxfp8_matches_reference(rows, groups, heads, rank):
@@ -3676,8 +4461,8 @@ def test_grouped_output_mxfp8_matches_reference(rows, groups, heads, rank):
         mxfp8_weight_scale,
     )
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103/SM107")
     gen = torch.Generator(device="cuda").manual_seed(rows * 31 + groups)
     depth = heads * 512
     weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
@@ -3759,3 +4544,157 @@ def test_inverse_rope_mxfp8_rows_past_int32_offsets():
         full = unswizzle(scales.view(groups, sf_rows, depth // 32)[group])[rows - 2 : rows]
         alone = unswizzle(tail_scales.view(groups, 128, depth // 32)[group])[:2]
         assert torch.equal(full, alone)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_swa_and_reuse_rows_release_direct_decode_after_wait(monkeypatch):
+    """Decode steps of a SWA, a Full and a Reuse layer whose SWA / Reuse row writes release the decode
+    after their own PDL wait give the cache bytes and outputs of writes released at their end."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.modules.linear import (
+        flashinfer_mxfp8_autotune,
+        flashinfer_mxfp8_decode_graph_capture,
+    )
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("The early release runs on SM100/SM103")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    torch.manual_seed(953)
+    layout = CSA2Layout((0, 2, 2), (1,), (1,), index_topk=2, window_size=4)
+    assert [layout.layer(i).mode for i in range(3)] == [
+        CSA2Mode.SWA,
+        CSA2Mode.FULL,
+        CSA2Mode.REUSE,
+    ]
+    manager = CSA2CacheManager(
+        KvCacheConfig(
+            enable_block_reuse=False,
+            max_gpu_total_bytes=128 << 20,
+            enable_swa_scratch_reuse=True,
+            dtype="fp8",
+        ),
+        CacheType.SELFKONLY,
+        num_layers=3,
+        tokens_per_block=128,
+        max_seq_len=128,
+        max_batch_size=1,
+        max_input_len=4,
+        max_num_tokens=8,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=128,
+        layout=layout,
+    )
+    request = LlmRequest(
+        request_id=43,
+        max_new_tokens=4,
+        input_tokens=[1, 2, 3, 4],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    assert manager.prepare_context(request)
+    assert manager.resize_context(request, request.context_chunk_size)
+    manager._stream.synchronize()
+    try:
+        aux_stream = torch.cuda.Stream()
+        models = [
+            _native_model(
+                aux_stream=aux_stream, layout=layout, kv_cache_dtype="fp8", layer_idx=layer
+            )[0]
+            for layer in range(3)
+        ]
+        for model in models:
+            for linear in (model.wq_a, model.wq_b, model.wkv):
+                linear.quant_method.tune_mxfp8_backends = True
+        monkeypatch.setattr(csa2_module, "do_multi_stream", lambda: True)
+        # Whether each row write's compiled kernel releases its dependent early.
+        releases = []
+        launch = kernel._launch
+        monkeypatch.setattr(
+            kernel,
+            "_launch",
+            lambda key, *args: (key[0] == "quantize" and releases.append(key[4]))
+            or launch(key, *args),
+        )
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=1, max_num_tokens=8, kv_cache_manager=manager
+        )
+        metadata.request_ids = [request.py_request_id]
+        metadata.num_contexts = 1
+        metadata.prompt_lens = [4]
+        metadata.seq_lens = torch.tensor([1], dtype=torch.int32, device="cpu")
+        hidden = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0])
+        metadata.prepare()
+        for model in models:
+            model(hidden, metadata.csa2_positions, metadata)
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[1])
+        metadata.num_contexts = 0
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        positions = metadata.csa2_positions
+        pools = [manager.get_swa_buffer(layer) for layer in range(3)]
+        pools += [manager.get_main_buffer(1), manager.get_index_pages(1)]
+        torch.cuda.synchronize()
+        base = [pool.clone() for pool in pools]
+
+        resolve = csa2_backend.CSA2TrtllmAttention._resolve_sparse_inputs
+
+        def resolve_released_at_end(self, count, forward_args, *, release_after_wait=False):
+            return resolve(self, count, forward_args)
+
+        def run(release):
+            monkeypatch.setattr(
+                csa2_backend.CSA2TrtllmAttention,
+                "_resolve_sparse_inputs",
+                resolve if release else resolve_released_at_end,
+            )
+            for pool, saved in zip(pools, base):
+                pool.copy_(saved)
+            metadata.reset_routing()
+            releases.clear()
+            return [model(hidden, positions, metadata) for model in models]
+
+        def observe(outputs):
+            torch.cuda.synchronize()
+            return [*(output.clone() for output in outputs), *(pool.clone() for pool in pools)]
+
+        with flashinfer_mxfp8_decode_graph_capture():
+            with flashinfer_mxfp8_autotune():
+                run(True)
+            for _ in range(2):
+                hidden.normal_()
+                expected = observe(run(False))
+                assert releases == [False] * 3
+                actual = observe(run(True))
+                # The SWA and Reuse writes release early; the Full layer's releases at its end.
+                assert releases == [True, False, True]
+                for got, want in zip(actual, expected):
+                    assert torch.equal(got, want)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = run(True)
+            for sign in (-1.0, 1.0):
+                hidden.mul_(sign)
+                for pool, saved in zip(pools, base):
+                    pool.copy_(saved)
+                graph.replay()
+                actual = observe(captured)
+                expected = observe(run(False))
+                for got, want in zip(actual, expected):
+                    assert torch.equal(got, want)
+        torch.cuda.synchronize()
+    finally:
+        manager.free_resources(request)
+        manager.shutdown()

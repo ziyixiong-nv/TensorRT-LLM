@@ -15,7 +15,12 @@ from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, maybe_pin_memory
+from tensorrt_llm._utils import (
+    get_sm_version,
+    is_blackwell_datacenter,
+    is_sm_100f,
+    maybe_pin_memory,
+)
 
 try:
     from tensorrt_llm.deep_gemm import (
@@ -81,13 +86,13 @@ _CONSUMER_BLOCK_TOPK_MIN_ROWS = 64
 
 
 def _candidate_fill_on_publish() -> bool:
-    """Whether the candidate source fills its publication only before a partial one (SM100/103)."""
-    return is_blackwell_datacenter()
+    """Whether the candidate source fills its publication only before a partial one (SM100 family)."""
+    return is_sm_100f()
 
 
 def _aligned_candidate_blocks() -> bool:
-    """Whether the candidate block maxima fill whole 8-column vectors (SM100/SM103)."""
-    return is_blackwell_datacenter()
+    """Whether the candidate block maxima fill whole 8-column vectors (SM100 family)."""
+    return is_sm_100f()
 
 
 def _sparse_block(candidate_block_size: int) -> int:
@@ -122,6 +127,34 @@ def candidate_consumer_requirement(
     if not _sparse_block(candidate_block_size):
         return f"a candidate_block_size that is a multiple of 8 (the checkpoint has {candidate_block_size})"
     return None
+
+
+def _candidate_stage_key(metadata, paged: tuple, blocks: torch.Tensor) -> tuple:
+    """The forward and the pages, table, row requests and blocks a staged copy was made from."""
+    pages, table, _, row_requests, _ = paged
+    return (
+        id(metadata.kv_cache_manager),
+        getattr(metadata, "_csa2_forward_serial", 0),
+        metadata.is_cuda_graph,
+        torch.cuda.is_current_stream_capturing(),
+        *((t.data_ptr(), tuple(t.shape), t.stride()) for t in (pages, table, row_requests, blocks)),
+    )
+
+
+def _candidate_stage(
+    metadata, source: int, paged: tuple, blocks: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``source``'s staged copy of exactly these candidate rows in this forward, or None."""
+    entry = metadata.__dict__.get("_csa2_candidate_stages", {}).get(source)
+    if entry is None or entry[0] != _candidate_stage_key(metadata, paged, blocks):
+        return None
+    return entry[1]
+
+
+def _index_share_step(metadata: CSA2TrtllmMetadata, layer_idx: int):
+    """This layer's step of the pass's cross-rank indexer sharing plan, if any."""
+    plan = getattr(metadata, "csa2_index_share", None)
+    return None if plan is None else plan.step(layer_idx)
 
 
 class CSA2Indexer(Indexer):
@@ -675,9 +708,11 @@ class CSA2Indexer(Indexer):
         output_indices: torch.Tensor,
         valid_counts: torch.Tensor,
         paged: tuple[torch.Tensor, ...],
+        stage: Optional[torch.Tensor] = None,
     ) -> bool:
         """``_sparse_candidate_logits`` + ``_select_mapped_logits`` of the decode rows in one launch
-        (``reindex_select.py``) where it reproduces them bit for bit; returns whether it ran."""
+        (``reindex_select.py``) where it reproduces them bit for bit; returns whether it ran. ``stage``: the
+        candidate source's staged copy of these rows."""
         from .reindex_select import reindex_select_
 
         count = q_data.shape[0]
@@ -702,6 +737,7 @@ class CSA2Indexer(Indexer):
             valid_counts,
             logical_positions,
             output_indices,
+            stage=stage,
         )
 
     def _select_mapped_logits(
@@ -758,7 +794,7 @@ class CSA2Indexer(Indexer):
 
     def _consumer_block_topk(self, logits: torch.Tensor, top_k: int) -> bool:
         """Whether this decode batch of candidate logits ranks groups of 8 columns first."""
-        if logits.shape[0] <= _CONSUMER_BLOCK_TOPK_MIN_ROWS or not is_blackwell_datacenter():
+        if logits.shape[0] <= _CONSUMER_BLOCK_TOPK_MIN_ROWS or not is_sm_100f():
             return False
         from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
             sparse_logits_topk_supported,
@@ -886,10 +922,8 @@ class CSA2Indexer(Indexer):
 
     @staticmethod
     def _tp_selection_chain(metadata: CSA2TrtllmMetadata) -> bool:
-        from tensorrt_llm._utils import is_blackwell_datacenter
-
         mapping = getattr(metadata, "mapping", None)
-        return mapping is not None and not mapping.enable_attention_dp and is_blackwell_datacenter()
+        return mapping is not None and not mapping.enable_attention_dp and is_sm_100f()
 
     @staticmethod
     def _sm107_gvr_fold(
@@ -974,6 +1008,11 @@ class CSA2Indexer(Indexer):
             if weights.dtype != torch.float32:
                 self._join_index_ready()  # The FP32 cast reads the side stream's weights.
             weights = weights.float()
+        share = _index_share_step(metadata, self.layer_idx)
+        if share is not None and share.heavy:
+            # Sent before this rank scores its own rows, so the light rank can start early.
+            self._join_index_ready()
+            share.push(metadata, q_data, q_scale, weights)
         logical = self.sparse_attn_indexer(
             metadata,
             state.swa_kv,
@@ -984,6 +1023,8 @@ class CSA2Indexer(Indexer):
             q_scale=q_scale,
         )
         self._join_index_ready()
+        if share is not None and not share.heavy:
+            share.serve(self, q_data, q_scale)
         return logical
 
     def _join_index_ready(self) -> None:
@@ -1030,6 +1071,12 @@ class CSA2Indexer(Indexer):
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
             # Two 32-head queries per 64-head row: one pass over each request's pages.
             rows = next_n * self.n_heads // 64
+            dtype = (
+                torch.bfloat16
+                if block_max is not None
+                and self._bf16_block_select_logits(q_data.shape[0], q_data.device)
+                else torch.float32
+            )
             return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
                 q_data.view(torch.uint8).view(requests, rows, 64, -1),
                 q_scale.view(requests, rows, 64),
@@ -1039,6 +1086,8 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
                 metadata.csa2_indexer_scheduler_metadata,
                 metadata.csa2_indexer_max_seq_len,
+                epi_dtype=dtype,
+                output_dtype=dtype,
                 row_heads=self.n_heads,
                 block_max32_out=block_max,
                 row_visible=(
@@ -1099,8 +1148,8 @@ class CSA2Indexer(Indexer):
         (pages, block table, candidate counts, row -> request map, and the per-forward
         schedule shared by every consumer layer, or None to build one).
         Returns ``[rows, blocks * sparse_block]`` logits in candidate order: the
-        kernel's BF16 for a CuTe DSL decode TopK, which selects over them directly,
-        and FP32 otherwise.
+        kernel's BF16 for a CuTe DSL decode TopK or a self-sampling prefill TopK
+        (``_selects_bf16_prefill``), which select over them directly, and FP32 otherwise.
         """
         count = q_data.shape[0]
         num_blocks = sparse_indices.shape[1]
@@ -1151,9 +1200,27 @@ class CSA2Indexer(Indexer):
             )
             if self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX:
                 return logits
+        if paged is None and self._selects_bf16_prefill(logits):
+            return logits
         # A one-row .float() would keep DeepGEMM's padded row stride without the
         # padding; the self-sampling prefill TopK widens rows to their stride.
         return logits.to(torch.float32, memory_format=torch.contiguous_format)
+
+    def _selects_bf16_prefill(self, logits: torch.Tensor) -> bool:
+        """Whether the self-sampling prefill TopK reads these BF16 logits at their padded stride
+        (``_bf16_prefill_topk``); only the order among tied scores differs from FP32."""
+        if not _bf16_prefill_topk():
+            return False
+        top_k = self.top_k
+        rows, width = logits.shape
+        return (
+            logits.dtype == torch.bfloat16
+            and _reads_bf16_prefill(top_k)
+            and width >= _SELF_SAMPLING_PREFILL_MIN_COLUMNS
+            and top_k._selfsampling_prefill_ok(logits)
+            and logits.untyped_storage().nbytes()
+            >= (logits.storage_offset() + rows * logits.stride(0)) * logits.element_size()
+        )
 
     def sparse_attn_indexer(
         self,
@@ -1398,6 +1465,12 @@ class CSA2Indexer(Indexer):
                 logical[decode_start:],
                 sparse_counts[decode_start:],
                 sparse_descriptors,
+                stage=_candidate_stage(
+                    metadata,
+                    layer.candidate_source,
+                    sparse_descriptors,
+                    sparse_blocks[decode_start:],
+                ),
             ):
                 pass
             elif candidates is not None:
@@ -1430,13 +1503,25 @@ class CSA2Indexer(Indexer):
                     publish,
                     publication,
                 )
+        share = _index_share_step(metadata, self.layer_idx)
+        if share is not None and share.heavy:
+            # The light rank's selections of this rank's cut rows, before anything reads them.
+            share.collect(logical)
         if publish is not None:
             publish.finish()
-        if publish is not None and paged is not None and self._feeds_sparse_consumers():
+        if (
+            publish is not None
+            and paged is not None
+            and self._feeds_sparse_consumers()
+            and not self._sparse_schedule_unused(metadata)
+        ):
             # This forward's candidate consumers share one sparse logits schedule over the
-            # candidates just published: build it on the side stream now, not in the first
-            # consumer's chain.
-            if not self._sparse_schedule_unused(metadata):
+            # candidates just published, built on the side stream rather than in the first
+            # consumer's chain. A MegaAttention decode builds it after its attention core:
+            # beside the core, the build's CTAs hold SMs that MegaAttention needs whole.
+            if metadata._csa2_defer_sparse_schedule:
+                metadata.defer_sparse_schedule(self.layer_idx, self.sparse_block)
+            else:
                 metadata.prebuild_sparse_schedule(self.layer_idx, self.sparse_block)
         if prior is not None:
             metadata.publish_indexer_prior(self.layer_idx, logical)
@@ -1480,6 +1565,7 @@ class CSA2Indexer(Indexer):
             and decode_start == 0
             and count <= _FUSED_SELECT_MAX_ROWS
             and self._tp_selection_chain(metadata)
+            and is_blackwell_datacenter()
             and metadata.csa2_candidate_blocks.get(layer.candidate_source) is not None
             and metadata.csa2_candidate_counts.get(layer.candidate_source) is not None
         )
@@ -1807,6 +1893,7 @@ class CSA2Indexer(Indexer):
                     visible,
                     INDEX_PAGE_ROWS,
                 )
+                self._stage_candidates(metadata)
 
             # Only later consumer layers read the candidates: publish them on the side stream,
             # next to this layer's own TopK. The block maxima score validated, visible columns
@@ -1826,6 +1913,37 @@ class CSA2Indexer(Indexer):
             after_mask=after_mask,
             masked=page_mask,
         )
+
+    def _bf16_block_select_logits(self, rows: int, device: torch.device) -> bool:
+        """Whether the scorer feeding ``block_select_`` writes BF16 logits (opt-in via ``bf16_block_select_logits``)."""
+        return bool(self.options.bf16_block_select_logits)
+
+    def _stage_candidates(self, metadata: CSA2TrtllmMetadata) -> None:
+        """Copy this source's published candidate index rows once for its Reindex consumers, whose fused selects
+        all read them (``reindex_select.stage_candidate_rows_``); they find the copy with
+        ``_candidate_stage``."""
+        from .reindex_select import STAGE_TILE_BYTES, STAGE_TILES, WIDTH, stage_candidate_rows_
+
+        if not (self._feeds_sparse_consumers() and self._sparse_schedule_unused(metadata)):
+            return
+        paged = metadata.prepare_sparse_indexer(self.layer_idx, self.sparse_block, build=False)
+        blocks = metadata.csa2_candidate_blocks.get(self.layer_idx)
+        if paged is None or blocks is None:
+            return
+        pages, table, _, row_requests, _ = paged
+        count = table.shape[0]
+        blocks = blocks[blocks.shape[0] - count :]
+        if blocks.shape[1] * self.sparse_block != WIDTH or pages.dim() != 4:
+            return
+        stage = get_memory_buffers().get_buffer(
+            [count, STAGE_TILES * STAGE_TILE_BYTES],
+            torch.uint8,
+            f"csa2_candidate_stage_{self.layer_idx}",
+            torch.cuda.is_current_stream_capturing(),
+        )
+        stage_candidate_rows_(pages, table, row_requests, blocks, stage)
+        stages = metadata.__dict__.setdefault("_csa2_candidate_stages", {})
+        stages[self.layer_idx] = (_candidate_stage_key(metadata, paged, blocks), stage)
 
     def _publish_on_side_stream(self, metadata, run, tensors) -> None:
         """Run this source's candidate publication on the CSA2 side stream after the calling
@@ -1851,13 +1969,29 @@ class CSA2Indexer(Indexer):
         metadata.publish_candidates_event(self.layer_idx, done)
 
 
+def _bf16_prefill_topk() -> bool:
+    """Whether wide prefill candidate logits reach the TopK in BF16: on SM107, where it is faster."""
+    return get_sm_version() == 107
+
+
+def _reads_bf16_prefill(top_k: TopK) -> bool:
+    """Whether ``top_k``'s prefill engine takes BF16 rows: self-sampling GVR, not deterministic."""
+    return (
+        top_k.prefill_implementation == TopKImplementation.CUTE_DSL_GVR
+        and top_k.gvr_self_sampling
+        and not top_k.gvr_deterministic
+    )
+
+
 def prewarm_prefill_topk(top_ks, max_cols: int = 32768) -> list[int]:
     """Compile the self-sampling GVR prefill Top-K engines of ``top_ks`` ahead of serving.
 
-    ``run_prefill`` compiles one engine per (row tier, Top-K width, width bucket) on first use,
-    so a context pass narrower than every warm-up row would compile inside the forward while
-    its attention-DP peers wait in the MoE all-to-all. Returns the Top-K widths compiled.
+    ``run_prefill`` compiles one engine per (row tier, Top-K width, width bucket, dtype) on first
+    use, so a context pass narrower than every warm-up row would compile inside the forward while
+    its attention-DP peers wait in the MoE all-to-all. Where ``_bf16_prefill_topk`` holds, the
+    BF16 engines compile too. Returns the Top-K widths compiled.
     """
+    top_ks = list(top_ks)
     widths = sorted(
         {
             int(top_k.top_k)
@@ -1866,6 +2000,11 @@ def prewarm_prefill_topk(top_ks, max_cols: int = 32768) -> list[int]:
             and top_k.gvr_self_sampling
         }
     )
+    bf16_widths = (
+        sorted({int(top_k.top_k) for top_k in top_ks if _reads_bf16_prefill(top_k)})
+        if _bf16_prefill_topk()
+        else []
+    )
     if widths:
         from tensorrt_llm._torch.kernels.blackwell.top_k import (
             gvr_topk_decode_self_sampling_host as host,
@@ -1873,6 +2012,8 @@ def prewarm_prefill_topk(top_ks, max_cols: int = 32768) -> list[int]:
 
         for width in widths:
             host.warmup_prefill(width, max_cols)
+        for width in bf16_widths:
+            host.warmup_prefill(width, max_cols, dtype=torch.bfloat16)
     return widths
 
 

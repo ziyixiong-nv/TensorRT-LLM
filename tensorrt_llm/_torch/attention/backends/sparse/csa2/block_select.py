@@ -20,6 +20,13 @@ _BINS = 256
 _COARSE = 128
 _PAGE = 64
 
+#: Publication rows an SM holds at 512 threads; a larger batch that fits one wave of 256-thread rows
+#: (``_PUBLISH_WAVE_ROWS_PER_SM``) publishes on 256 threads.
+_PUBLISH_ROWS_PER_SM = 2
+_PUBLISH_WAVE_ROWS_PER_SM = 3
+#: 256-thread rows an SM holds; larger plain batches cap the registers for a fourth.
+_ROWS_PER_SM = 3
+
 
 def block_select_threads(publish: bool) -> int:
     """Threads per row: 512 for a publication's wider levels, else 256."""
@@ -67,7 +74,8 @@ def _kernel_type():
 
     from .select_ops import (
         asm,
-        count_key,
+        count_key_at,
+        ld_global_bf16x8,
         ld_global_s32,
         ld_global_u8,
         ld_global_v4,
@@ -109,6 +117,8 @@ def _kernel_type():
             threads: int,
             first: tuple,
             use_pdl: bool,
+            bf16: bool,
+            min_blocks: int = 0,
         ):
             self.top_k = top_k
             self.publish_k = publish_k
@@ -117,6 +127,11 @@ def _kernel_type():
             self.first = first
             self.sel_cap = max(top_k, publish_k)
             self.use_pdl = use_pdl
+            # BF16 logits (widened exactly to FP32 keys), else FP32.
+            self.bf16 = bf16
+            self.logit_bytes = 2 if bf16 else 4
+            # Minimum CTAs per SM of the launch (0 = none): caps the registers for wider residency.
+            self.min_blocks = min_blocks
 
         @cute.jit
         def __call__(
@@ -162,6 +177,7 @@ def _kernel_type():
                 block=[self.threads, 1, 1],
                 stream=stream,
                 use_pdl=self.use_pdl,
+                min_blocks_per_mp=self.min_blocks,
             )
 
         # ------------------------------------------------------------------ keys
@@ -252,17 +268,22 @@ def _kernel_type():
                             key = Uint32(0)
                         keys[4 * q + j] = key
 
+        def _logits8(self, row_logits, first):
+            """The logits of columns ``first`` .. ``first + 7`` (``first`` a multiple of 8) as FP32."""
+            if const_expr(self.bf16):
+                return ld_global_bf16x8(row_logits + Int64(first) * 2)
+            a = ld_global_v4(row_logits + Int64(first) * 4)
+            c = ld_global_v4(row_logits + Int64(first + 4) * 4)
+            return (*a, *c)
+
         @cute.jit
         def _key8(self, b, vis, row_logits):
             """Key of visible 8-position block ``b``: the maximum of its visible logits."""
             m = Float32(float("-inf"))
-            a = ld_global_v4(row_logits + Int64(8 * b) * 4)
-            c = ld_global_v4(row_logits + Int64(8 * b + 4) * 4)
-            for i in cutlass.range_constexpr(4):
+            x = self._logits8(row_logits, 8 * b)
+            for i in cutlass.range_constexpr(8):
                 if 8 * b + i < vis:
-                    m = cute.arch.fmax(m, a[i])
-                if 8 * b + 4 + i < vis:
-                    m = cute.arch.fmax(m, c[i])
+                    m = cute.arch.fmax(m, x[i])
             return ordered(m)
 
         @cute.jit
@@ -341,15 +362,14 @@ def _kernel_type():
                     keys[8 * q + j] = Uint32(0)
                 if p < count:
                     first = 8 * parents[p]
-                    for h in cutlass.range_constexpr(2):
-                        x = ld_global_v4(row_logits + Int64(first + 4 * h) * 4)
-                        for j in cutlass.range_constexpr(4):
+                    x = self._logits8(row_logits, first)
+                    for j in cutlass.range_constexpr(8):
+                        key = Uint32(0)
+                        if first + j < vis:
+                            key = ordered(x[j])
+                        if key < floor:
                             key = Uint32(0)
-                            if first + 4 * h + j < vis:
-                                key = ordered(x[j])
-                            if key < floor:
-                                key = Uint32(0)
-                            keys[8 * q + 4 * h + j] = key
+                        keys[8 * q + j] = key
 
         # ---------------------------------------------------------------- select
 
@@ -413,11 +433,14 @@ def _kernel_type():
             thr = Uint32(0)
             ties = Int32(0)
             count = Int32(0)
-            for p in cutlass.range_constexpr(4):
+            # One pass body, not four unrolled copies: the kernel is instruction-fetch bound.
+            for p in cutlass.range(4, unroll=1):
                 if done == Int32(0):
-                    shift = 24 - 8 * p
-                    hist = hist_base + (p % 2) * _BINS * 4
-                    span = span_base + (p % 2) * 8
+                    shift = Int32(24) - Int32(8) * p
+                    parity = p % Int32(2)
+                    hist = hist_base + parity * Int32(_BINS * 4)
+                    span = span_base + parity * Int32(8)
+                    mid = (p > Int32(0)) & (p < Int32(3))
                     low = Uint32(0xFFFFFFFF)
                     high = Uint32(0)
                     # Runs of one digit in a thread's keys reach the histogram as one add.
@@ -432,7 +455,7 @@ def _kernel_type():
                     elif (kmax >= prefix) & (kmin <= (prefix | (prefix_mask ^ Uint32(0xFFFFFFFF)))):
                         # Only threads holding keys of the bucket being refined count.
                         for e in cutlass.range_constexpr(per):
-                            run_digit, run_count, low, high = count_key(
+                            run_digit, run_count, low, high = count_key_at(
                                 keys[e],
                                 prefix_mask,
                                 prefix,
@@ -442,11 +465,10 @@ def _kernel_type():
                                 low,
                                 high,
                                 shift,
-                                0 < p < 3,
                             )
                     if run_count != 0:
                         red_shared_add(hist + run_digit * 4, run_count)
-                    if const_expr(0 < p < 3):
+                    if mid:
                         low = reduce_warp(low, "min")
                         high = reduce_warp(high, "max")
                         if (lane == 0) & (high != Uint32(0)):
@@ -455,23 +477,23 @@ def _kernel_type():
                     cute.arch.sync_threads()
                     # The other buffers were last read in the previous pass, before this barrier.
                     if tidx < _BINS:
-                        sHist[((p + 1) % 2) * _BINS + tidx] = Int32(0)
+                        sHist[(Int32(1) - parity) * _BINS + tidx] = Int32(0)
                     if tidx == 0:
-                        sSpan[((p + 1) % 2) * 2] = Int32(-1)
-                        sSpan[((p + 1) % 2) * 2 + 1] = Int32(0)
+                        sSpan[(Int32(1) - parity) * 2] = Int32(-1)
+                        sSpan[(Int32(1) - parity) * 2 + 1] = Int32(0)
                     if warp == 0:
                         # Lane l sums digits 255 - 8l .. 248 - 8l, top first.
                         counts = cute.make_rmem_tensor(cute.make_layout((8,)), Int32)
                         local = Int32(0)
                         for j in cutlass.range_constexpr(8):
-                            counts[j] = sHist[(p % 2) * _BINS + _BINS - 1 - 8 * lane - j]
+                            counts[j] = sHist[parity * _BINS + _BINS - 1 - 8 * lane - j]
                             local = local + counts[j]
                         inclusive = local
                         for delta in (1, 2, 4, 8, 16):
                             up = shfl_up(inclusive, delta)
                             if lane >= delta:
                                 inclusive = inclusive + up
-                        if const_expr(p == 0):
+                        if p == Int32(0):
                             total = shfl_idx(inclusive, 31)
                             need = cutlass.min(total, Int32(k))
                             if lane == 0:
@@ -486,14 +508,14 @@ def _kernel_type():
                                     sCtl[1] = remaining
                                     sCtl[3] = Int32(remaining == counts[j])
                                 remaining = remaining - counts[j]
-                        if const_expr(0 < p < 3):
-                            lo_key = Uint32(sSpan[(p % 2) * 2])
-                            hi_key = Uint32(sSpan[(p % 2) * 2 + 1])
+                        if mid:
+                            lo_key = Uint32(sSpan[parity * 2])
+                            hi_key = Uint32(sSpan[parity * 2 + 1])
                             if lane == 0:
                                 sCtl[4] = Int32((lo_key == hi_key) & (hi_key != Uint32(0)))
                                 sCtl[5] = Int32(lo_key)
                     cute.arch.sync_threads()
-                    if const_expr(p == 0):
+                    if p == Int32(0):
                         need = sCtl[2]
                         count = need
                         if sCtl[6] != Int32(0):
@@ -504,14 +526,14 @@ def _kernel_type():
                         prefix = prefix | (Uint32(sCtl[0]) << Uint32(shift))
                         prefix_mask = prefix_mask | (Uint32(_BINS - 1) << Uint32(shift))
                         need = sCtl[1]
-                        if const_expr(0 < p < 3):
+                        if mid:
                             if sCtl[4] != Int32(0):
                                 # Every key of the bin being refined is equal: it is the k-th key.
                                 thr = Uint32(sCtl[5])
                                 ties = need_in
                                 done = Int32(1)
                         if done == Int32(0):
-                            if const_expr(p < 3):
+                            if p < Int32(3):
                                 if (sCtl[3] != Int32(0)) & (prefix != Uint32(0)):
                                     # The threshold digit's keys are all taken.
                                     thr = prefix - Uint32(1)
@@ -519,6 +541,19 @@ def _kernel_type():
                             else:
                                 thr = prefix
                                 ties = need
+                        if const_expr(self.bf16):
+                            if (
+                                (p == Int32(1))
+                                & (done == Int32(0))
+                                & ((prefix >> Uint32(16)) != Uint32(0xFFFF))
+                            ):
+                                # BF16 values (and FP32 maxima of them) have zero low 16 bits, so their keys'
+                                # low 16 bits follow the sign: the bin's keys are equal (the pin's bin excepted).
+                                thr = prefix
+                                if (prefix >> Uint32(31)) == Uint32(0):
+                                    thr = prefix | Uint32(0xFFFF)
+                                ties = need
+                                done = Int32(1)
             # A selection stopping after an even pass leaves its counts in the first histogram.
             if tidx < _BINS:
                 sHist[tidx] = Int32(0)
@@ -831,7 +866,7 @@ def _kernel_type():
             n8 = (vis + 7) // 8
             n32 = (vis + 31) // 32
             n128 = (vis + _COARSE - 1) // _COARSE
-            row_logits = Int64(logits.toint()) + Int64(row) * logits_stride * 4
+            row_logits = Int64(logits.toint()) + Int64(row) * logits_stride * self.logit_bytes
             row_bm32 = Int64(bm32.toint()) + Int64(row) * bm32_stride * 4
             row_valid = Int64(valid.toint()) + Int64(row) * valid_stride
             coarse = n32 > self.first[-1] * threads
@@ -1017,10 +1052,10 @@ def _check_publication(publication, rows, width, publish_k):
 
 def _check_logits(logits, rows, columns):
     if (
-        logits.dtype != torch.float32
+        logits.dtype not in (torch.float32, torch.bfloat16)
         or logits.shape[0] != rows
         or logits.stride(1) != 1
-        or logits.stride(0) % 4
+        or logits.stride(0) * logits.element_size() % 16
         or logits.data_ptr() % 16
         or logits.stride(0) < columns
     ):
@@ -1038,6 +1073,16 @@ def _launch(width, top_k, publish_k, tensors, device):
     positions, sparse_ids, counts = publication if publication is not None else (visible,) * 3
     use_pdl = get_env_enable_pdl()
     threads = block_select_threads(publish_k > 0)
+    min_blocks = 0
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    if publish_k > 0:
+        if (
+            _PUBLISH_ROWS_PER_SM * sms < rows <= _PUBLISH_WAVE_ROWS_PER_SM * sms
+            and len(_first_tiers(width, 256)) <= 3
+        ):
+            threads, min_blocks = 256, 3
+    elif rows > _ROWS_PER_SM * sms:
+        min_blocks = 4
     first = _first_tiers(width, threads)
 
     def pointer(tensor, dtype, align):
@@ -1048,8 +1093,9 @@ def _launch(width, top_k, publish_k, tensors, device):
     def stride(tensor):
         return cutlass.Int64(tensor.stride(0) if tensor.dim() > 1 else 0)
 
+    bf16 = logits.dtype == torch.bfloat16
     args = (
-        pointer(logits, cutlass.Float32, 16),
+        pointer(logits, cutlass.BFloat16 if bf16 else cutlass.Float32, 16),
         pointer(bm32, cutlass.Float32, 16),
         pointer(valid, cutlass.Uint8, 1),
         pointer(visible, cutlass.Int32, 4),
@@ -1068,14 +1114,14 @@ def _launch(width, top_k, publish_k, tensors, device):
         cutlass.Int32(positions.shape[1] if publication is not None else 0),
         cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
     )
-    key = (device.index, top_k, publish_k, threads, first, use_pdl)
+    key = (device.index, top_k, publish_k, threads, first, use_pdl, bf16, min_blocks)
     compiled = _COMPILED.get(key)
     if compiled is None:
         import cutlass.cute as cute
 
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up the CSA2 block selection before CUDA Graph capture")
-        kernel = _kernel_type()(top_k, publish_k, threads, first, use_pdl)
+        kernel = _kernel_type()(top_k, publish_k, threads, first, use_pdl, bf16, min_blocks)
         compiled = _COMPILED[key] = cute.compile(kernel, *args)
     compiled(*args)
 
@@ -1089,8 +1135,9 @@ def block_select_(
     publication: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     publish_blocks: int = 0,
 ) -> torch.Tensor:
-    """Per row the ``top_k`` largest visible, backed ``logits`` columns, increasing, then ``-1`` (and with
-    ``publication`` its ``publish_blocks`` largest 8-position blocks), from ``block_max32``'s 32-column maxima."""
+    """Per row the ``top_k`` largest visible, backed ``logits`` (FP32 or BF16) columns, increasing, then ``-1``
+    (and with ``publication`` its ``publish_blocks`` largest 8-position blocks), from ``block_max32``'s FP32
+    32-column maxima."""
     rows, width = logits.shape
     top_k = output.shape[1]
     publish_k = publish_blocks if publication is not None else 0

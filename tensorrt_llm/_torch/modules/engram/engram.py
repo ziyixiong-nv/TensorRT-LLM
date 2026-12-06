@@ -50,7 +50,7 @@ from tensorrt_llm._torch.kernels.blackwell.engram.lookup import (
     compile_engram_lookup,
     packed_row_bytes,
 )
-from tensorrt_llm._utils import CUASSERT, is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import CUASSERT, is_sm_100f, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ._host_memory import (
@@ -115,6 +115,24 @@ class DecodeRefreshPlan:
     shape_key: tuple
     cached: Dict[int, torch.Tensor]
     pending_seeds: tuple[tuple[int, _HistorySeed], ...] = ()
+
+
+@dataclass(frozen=True)
+class SteadyGluePlan:
+    """Buffers of a staging launch that refreshes every row of a captured shape itself: ``moduli``
+    ``[layers, max_ngram - 1, heads]``, ``hashes`` ``[layers, rows, (max_ngram - 1) * heads]``."""
+
+    lookup: torch.Tensor
+    history: torch.Tensor
+    multipliers: torch.Tensor
+    moduli: torch.Tensor
+    hashes: torch.Tensor
+    pad_id: int
+    dead: int
+    n_head: int
+    max_ngram: int
+    shape_key: tuple
+    cached: Dict[int, torch.Tensor]
 
 
 @dataclass
@@ -574,16 +592,38 @@ class EngramHashProvider:
         # Upload the small lookback batch once. The pinned ring retains each
         # source until its DMA completes, including when the host runs ahead.
         fields = [slots, positions, raw]
-        if text_mask:
+        masked = not all(text_mask)
+        if masked:
             fields.append(text_mask)
+        count = len(raw)
+        if count % 2:
+            # An even width keeps each packed row 16-byte aligned: one scatter variant to prewarm.
+            fields = [field + [0] for field in fields]
         packed = self._upload_history_tensor(
             "lookback", torch.tensor(fields, dtype=torch.long, device="cpu")
         )
-        row_ids, position_ids, raw_ids = packed[:3].unbind(0)
+        row_ids, position_ids, raw_ids = packed[:3, :count].unbind(0)
+        mask = packed[3, :count].bool() if masked else None
+        if packed.is_cuda:
+            engram_history_scatter(
+                raw_ids, position_ids, row_ids, mask, self._lookup_table, self._history, self._DEAD
+            )
+            return
         compressed = self._lookup_table[raw_ids]
-        if text_mask:
-            compressed = torch.where(packed[3].bool(), compressed, self._DEAD)
+        if mask is not None:
+            compressed = torch.where(mask, compressed, self._DEAD)
         self._history[row_ids, position_ids] = compressed.to(torch.int32)
+
+    def warmup_kernels(self, device: torch.device) -> None:
+        """Compile the history seed write's scatter, with and without a mask, on ``device``."""
+        self._ensure_on_device(device)
+        # A power-of-two row like the history's and 16-byte aligned rows like _write_history's.
+        history = torch.zeros((1, 16), dtype=torch.int32, device=device)
+        packed = torch.zeros((4, 2), dtype=torch.long, device=device)
+        for mask in (None, packed[3].bool()):
+            engram_history_scatter(
+                packed[2], packed[1], packed[0], mask, self._lookup_table, history, self._DEAD
+            )
 
     def _consume_history_seeds(self, request_ids: list[int], rows: list[int]) -> None:
         if not self._pending_history_seeds:
@@ -782,10 +822,7 @@ class EngramHashProvider:
         if self._decode_row_map is not None and self._decode_row_map[0] == key:
             return self._decode_row_map[1]
         row_map = self._upload_history_tensor(
-            "decode_rows",
-            torch.tensor(rows, dtype=torch.long, device="cpu").repeat_interleave(
-                torch.tensor(lengths)
-            ),
+            "decode_rows", torch.from_numpy(np.repeat(np.asarray(rows, dtype=np.int64), lengths))
         )
         self._decode_row_map = (key, row_map)
         return row_map
@@ -803,7 +840,7 @@ class EngramHashProvider:
         record = self._decode_row_map
         multipliers = self._multiplier_stack
         if (
-            not is_blackwell_datacenter()
+            not is_sm_100f()
             or history is None
             or record is None
             or multipliers is None
@@ -958,13 +995,119 @@ class EngramHashProvider:
             for request_id, row in zip(plan.request_ids, plan.request_rows)
         )
 
-    def adopt_decode_refresh(self, plan: DecodeRefreshPlan) -> None:
-        """Publish the row map and consume the seeds after the caller queues the refresh."""
-        self._decode_row_map = plan.row_record
-        for request_id, seed in plan.pending_seeds:
-            if self._pending_history_seeds.get(request_id) is seed:
-                del self._pending_history_seeds[request_id]
+    def adopt_decode_refresh(self, plan: "DecodeRefreshPlan | SteadyGluePlan") -> None:
+        """Publish a ``DecodeRefreshPlan``'s row map and consume its seeds after the caller queues the
+        refresh; either plan leaves the cached hashes as its refresh writes them."""
+        if isinstance(plan, DecodeRefreshPlan):
+            self._decode_row_map = plan.row_record
+            for request_id, seed in plan.pending_seeds:
+                if self._pending_history_seeds.get(request_id) is seed:
+                    del self._pending_history_seeds[request_id]
         self._cached_hashes = plan.cached
+
+    def _ensure_refresh_stacks(self, device: torch.device) -> None:
+        if self._multiplier_stack is None or self._multiplier_stack.device != device:
+            self._multiplier_stack = torch.stack(
+                [self._multipliers[layer_id] for layer_id in self.config.layer_ids]
+            ).to(device)
+
+    def steady_glue_plan(
+        self, num_tokens: int, max_seq_len: int, device: torch.device
+    ) -> Optional[SteadyGluePlan]:
+        """The buffers a staging launch needs to refresh ``num_tokens`` rows; None unless the shape's hash
+        buffers are retained and the history covers ``max_seq_len`` columns on ``device``."""
+        history = self._history
+        num_heads = (self.config.max_ngram_size - 1) * self.config.n_head_per_ngram
+        shape_key = ((num_tokens, num_heads),) * len(self.config.layer_ids)
+        cached = self._cached_hashes_store.get(shape_key)
+        hashes = self._cached_hash_stacks.get(shape_key)
+        if (
+            history is None
+            or history.device != device
+            or type(max_seq_len) is not int
+            or history.shape[1] < max_seq_len
+            or cached is None
+            or hashes is None
+            or hashes.device != device
+            or self._lookup_table.device != device
+            or self._pad_id is None
+        ):
+            return None
+        self._ensure_refresh_stacks(device)
+        return SteadyGluePlan(
+            lookup=self._lookup_table,
+            history=history,
+            multipliers=self._multiplier_stack,
+            moduli=self._get_decode_refresh_moduli(device),
+            hashes=hashes,
+            pad_id=self._pad_id,
+            dead=self._DEAD,
+            n_head=self.config.n_head_per_ngram,
+            max_ngram=self.config.max_ngram_size,
+            shape_key=shape_key,
+            cached=cached,
+        )
+
+    def steady_glue_plan_current(self, plan: SteadyGluePlan) -> bool:
+        """Whether ``plan`` still holds this provider's history and its shape's hash buffers."""
+        return (
+            self._history is plan.history
+            and self._cached_hash_stacks.get(plan.shape_key) is plan.hashes
+            and self._cached_hashes_store.get(plan.shape_key) is plan.cached
+        )
+
+    def history_rows(self, request_ids) -> Optional[List[int]]:
+        """Each request's history row, or None if one has none."""
+        row_of = self._history_row_of
+        try:
+            return [row_of[request_id] for request_id in request_ids]
+        except KeyError:
+            return None
+
+    def history_row(self, request_id: int) -> int:
+        """The request's history row, or -1."""
+        return self._history_row_of.get(request_id, -1)
+
+    def joining_seeds_ready(self, batch, joining) -> bool:
+        """Whether a steady step that admits ``joining`` (requests of ``batch``, a container of the batch's request
+        ids) can write the pending seeds itself: no other request of the batch has one, each joining seed fits."""
+        pending = self._pending_history_seeds
+        if not pending:
+            return True
+        joining = set(joining)
+        columns = self._history.shape[1]
+        for request_id, (start, token_ids, _) in pending.items():
+            if request_id in joining:
+                if len(token_ids) >= self.config.max_ngram_size or start + len(token_ids) > columns:
+                    return False
+            elif request_id in batch:
+                return False
+        return True
+
+    def take_joining_rows(
+        self, request_ids, max_seq_len: int, device: torch.device
+    ) -> Tuple[List[int], List[tuple]]:
+        """Reserve the rows of requests that join a steady step, in batch order, and take their pending seeds:
+        per request a tuple of (position, clamped raw id, 1 text / 0 masked) cells."""
+        rows = self._reserve_history_rows(list(request_ids), max_seq_len, device)
+        top = self._lookup_table.shape[0] - 1
+        cells = []
+        for request_id in request_ids:
+            seed = self._pending_history_seeds.pop(request_id, None)
+            if seed is None:
+                cells.append(())
+                continue
+            start, token_ids, token_mask = seed
+            if start + len(token_ids) > self._history.shape[1]:
+                raise ValueError("Engram history seed exceeds the configured sequence length")
+            text = token_mask if token_mask is not None else (True,) * len(token_ids)
+            cells.append(
+                tuple(
+                    (start + k, max(0, min(token, top)), int(bool(flag)))
+                    for k, (token, flag) in enumerate(zip(token_ids, text))
+                )
+            )
+        return rows, cells
 
     def _compute_decode_hashes(
         self,
@@ -1029,8 +1172,8 @@ class EngramHashProvider:
         # Repeated IDs (CUDA graph padding) share one row; each distinct ID needs a row of its own.
         unique_ids = len(set(request_ids))
         scatter_first = unique_ids != len(request_ids) or len(request_ids) != input_ids.numel()
-        # Off SM100/SM103 repeated IDs keep the Torch scatter.
-        torch_scatter = unique_ids != len(request_ids) and not is_blackwell_datacenter()
+        # Off the SM100 family repeated IDs keep the Torch scatter.
+        torch_scatter = unique_ids != len(request_ids) and not is_sm_100f()
         rows = self._reserve_history_rows(request_ids, max_seq_len, input_ids.device)
         if len(set(rows)) != unique_ids:
             return None
@@ -1051,15 +1194,12 @@ class EngramHashProvider:
             self._cached_hash_stacks[shape_key] = stack
         stack = self._cached_hash_stacks.get(shape_key)
         if (
-            is_blackwell_datacenter()
+            is_sm_100f()
             and scatter_first
             and stack is not None
             and num_output_tokens <= DECODE_REFRESH_MAX_ROWS
         ):
-            if self._multiplier_stack is None or self._multiplier_stack.device != input_ids.device:
-                self._multiplier_stack = torch.stack(
-                    [self._multipliers[layer_id] for layer_id in self.config.layer_ids]
-                ).to(input_ids.device)
+            self._ensure_refresh_stacks(input_ids.device)
             compile_engram_decode_refresh(
                 self._moduli_stack,
                 self._pad_id,

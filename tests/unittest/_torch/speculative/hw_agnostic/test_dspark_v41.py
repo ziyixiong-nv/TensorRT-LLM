@@ -179,9 +179,9 @@ def test_paged_warmup_prepares_only_the_tp_pdl_variant(monkeypatch, arch):
 
     op.warmup_paged_dspark(torch.device("cuda", 0), 256, 1, 1e-6, 5, {16, 128}, tp_heads={16})
 
-    expected = {(5, heads, 256, arch, False) for heads in (16, 128)}
-    if arch != "sm_107":
-        expected.add((5, 16, 256, arch, True))
+    fold = arch == "sm_107"
+    expected = {(5, heads, 256, arch, False, fold) for heads in (16, 128)}
+    expected.add((5, 16, 256, arch, True, fold))
     assert set(cache) == expected
 
 

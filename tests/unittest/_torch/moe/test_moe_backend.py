@@ -895,11 +895,10 @@ def test_fp4_block_scale_moe_decode_tuning(
         runner = FP4BlockScaleMoERunner(
             512, 10, None, None, 512, 0, 64, None, 1, do_finalize, 0, decode_tuning=decode_tuning
         )
-        assert runner.unique_id() == (
-            (10, 512, 64, 0)
-            + ((True, do_finalize) if decode_tuning else ())
-            + (512, False, 1, None, None, "random")
-        )
+        kernel_key = (10, 512, 64, 0) + ((True, do_finalize) if decode_tuning else ())
+        routing_key = (512, False, 1, None, None, "random")
+        monkeypatch.setattr(trtllm_gen_custom_ops, "get_sm_version", lambda: 100)
+        assert runner.unique_id() == kernel_key + routing_key
 
 
 @pytest.mark.cpu_only
@@ -2033,6 +2032,7 @@ def _onesided_scheduler(*, workspace_tensor=None):
     comm.dispatch_output_is_compact.return_value = False
     backend = MagicMock()
     backend.supports_moe_output_in_alltoall_workspace.return_value = True
+    backend.accepts_zeroed_moe_output.return_value = False
     backend.input_requirement.onesided_workspace_dtype = None
     moe = SimpleNamespace(comm=comm, backend=backend, hidden_size=_HOOK_HIDDEN)
     return ExternalCommMoEScheduler(moe), comm
@@ -2048,7 +2048,7 @@ def test_the_combine_payload_is_not_claimed_to_be_in_the_workspace():
     tensor, which is staged like any other caller-owned payload.
     """
     scheduler, comm = _onesided_scheduler()
-    moe_output, payload_in_workspace = scheduler._plan_onesided_workspace(
+    moe_output, payload_in_workspace, _ = scheduler._plan_onesided_workspace(
         all_rank_num_tokens=[4, 4], output_dtype=torch.bfloat16, do_finalize=False
     )
     assert moe_output is None
@@ -2060,7 +2060,7 @@ def test_a_backend_that_does_finalize_still_gets_the_workspace_payload():
     """The opposite case, so the guard above cannot quietly disable the fast path."""
     sentinel = torch.zeros(8, _HOOK_HIDDEN)
     scheduler, _ = _onesided_scheduler(workspace_tensor=sentinel)
-    moe_output, payload_in_workspace = scheduler._plan_onesided_workspace(
+    moe_output, payload_in_workspace, _ = scheduler._plan_onesided_workspace(
         all_rank_num_tokens=[4, 4], output_dtype=torch.bfloat16, do_finalize=True
     )
     assert moe_output is sentinel
@@ -2545,6 +2545,8 @@ def test_cutedsl_finalize_weights_once_with_the_router_weight_on_the_input(leaf_
         comm_plan=SimpleNamespace(
             moe_output=None,
             enable_alltoall=False,
+            moe_output_zeroed=False,
+            fc2_row_map=None,
             recv_expert_count=None,
             deep_ep_expert_capacity=None,
             use_deep_ep_direct_metadata=False,

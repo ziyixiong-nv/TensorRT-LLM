@@ -15,6 +15,7 @@
 """Quantized DS-V4.1 routed/shared MoE parity with real MPI reductions."""
 
 import os
+import contextlib
 import pickle
 import sys
 from collections.abc import Iterator
@@ -48,14 +49,26 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
 )
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState, mHC
+from tensorrt_llm._torch.modules.mhc.mhc_cuda import (
+    mega_mhc_pulls_x,
+    mhc_fused_hc,
+    mhc_post_mapping_cuda,
+)
+from tensorrt_llm._torch.modules.mhc.mhc_pulled_post import mhc_pulled_post_mapping
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+from tensorrt_llm._torch.moe.fused_moe.communication.pull_combine import (
+    PULL_COMBINE_MIN_TOKENS,
+    PulledMoeOutput,
+)
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_fc12 import CuteDslFc12FusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cutlass import CutlassFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import TrtllmGenFusedMoEBase
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import AuxStreamType, Fp4QuantizedTensor
-from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
+from tensorrt_llm._utils import get_sm_version, mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
@@ -91,6 +104,12 @@ _ROUTED_EXPERTS = {
         quantizer_cls=NVFP4QuantizeUtil,
         weight_kwargs={"x_sf_global": torch.tensor(448.0 * 6.0)},
         backend_cls=TrtllmGenFusedMoEBase,
+    ),
+    "CUTEDSL_FC12": _RoutedExperts(
+        quant_algo=QuantAlgo.NVFP4,
+        quantizer_cls=NVFP4QuantizeUtil,
+        weight_kwargs={"x_sf_global": torch.tensor(448.0 * 6.0)},
+        backend_cls=CuteDslFc12FusedMoE,
     ),
 }
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -234,19 +253,32 @@ def _run_shared_moe(
     ):
         env.setenv("TRTLLM_FORCE_COMM_METHOD", comm_method)
         torch.manual_seed(1701)
-        moe = DeepseekV4MoE(
-            num_experts=parallel_moe._NUM_EXPERTS,
-            top_k=parallel_moe._TOP_K,
-            hidden_size=parallel_moe._HIDDEN_SIZE,
-            intermediate_size=parallel_moe._INTERMEDIATE_SIZE,
-            shared_expert_intermediate_size=parallel_moe._INTERMEDIATE_SIZE,
-            aux_stream_dict={AuxStreamType.MoeShared: torch.cuda.Stream()},
-            dtype=torch.bfloat16,
-            model_config=model_config,
-            override_quant_config=routed_quant_config,
-            layer_idx=0,
+
+        def make_layer(layer_idx: int) -> DeepseekV4MoE:
+            return DeepseekV4MoE(
+                num_experts=parallel_moe._NUM_EXPERTS,
+                top_k=parallel_moe._TOP_K,
+                hidden_size=parallel_moe._HIDDEN_SIZE,
+                intermediate_size=parallel_moe._INTERMEDIATE_SIZE,
+                shared_expert_intermediate_size=parallel_moe._INTERMEDIATE_SIZE,
+                aux_stream_dict={AuxStreamType.MoeShared: torch.cuda.Stream()},
+                dtype=torch.bfloat16,
+                model_config=model_config,
+                override_quant_config=routed_quant_config,
+                layer_idx=layer_idx,
+            )
+
+        moe = make_layer(0)
+        # The next layer: its routed experts write into the combine region this layer's pull zeroes.
+        next_layer = (
+            make_layer(1)
+            if moe_backend == "CUTEDSL_FC12" and num_tokens >= PULL_COMBINE_MIN_TOKENS
+            else None
         )
-        with moe.experts:
+        with contextlib.ExitStack() as layers:
+            layers.enter_context(moe.experts)
+            if next_layer is not None:
+                layers.enter_context(next_layer.experts)
             assert isinstance(moe.experts.backend, routed_experts.backend_cls)
             assert moe.eager_overlap_min_tokens == (
                 _EAGER_SHARED_EXPERT_OVERLAP_MIN_TOKENS if attention_dp else None
@@ -267,6 +299,9 @@ def _run_shared_moe(
             moe.gate.e_score_correction_bias.copy_(
                 torch.randn(parallel_moe._NUM_EXPERTS, dtype=torch.float32) * 0.05
             )
+            if next_layer is not None:
+                next_layer.gate.weight.copy_(moe.gate.weight)
+                next_layer.gate.e_score_correction_bias.copy_(moe.gate.e_score_correction_bias)
             routed_quantizer = routed_experts.quantizer_cls(
                 num_experts=parallel_moe._NUM_EXPERTS,
                 dtype=torch.bfloat16,
@@ -284,6 +319,9 @@ def _run_shared_moe(
             reference_routed.load_weights([routed_weights])
             moe.experts.load_weights([routed_weights])
             moe.experts.post_load_weights()
+            if next_layer is not None:
+                next_layer.experts.load_weights([routed_weights])
+                next_layer.experts.post_load_weights()
             del routed_weights
             if moe_backend == "TRTLLM":
                 # TRTLLM-Gen keeps a 64-row-aligned shard (576 rows at MoE TP4) unpadded.
@@ -323,6 +361,8 @@ def _run_shared_moe(
                     # Distinguish gate/up weights so their swap cannot pass.
                     scales.mul_(2)
             _load_shared_weights(moe.shared_experts, shared_weights)
+            if next_layer is not None:
+                _load_shared_weights(next_layer.shared_experts, shared_weights)
 
             counts = list(range(num_tokens, num_tokens + world_size))
             # Binary rows stay exact under FP8 quantization and distinguish DP slices.
@@ -393,7 +433,9 @@ def _run_shared_moe(
                     mpi_comm().Barrier()
                     # Two ranks above the pull threshold: the combine pulls and adds the shared output.
                     assert comm.pull_combine_applies(max(counts)) == (
-                        ep_size == 2 and moe_backend == "CUTEDSL" and num_tokens >= 4096
+                        ep_size == 2
+                        and moe_backend in ("CUTEDSL", "CUTEDSL_FC12")
+                        and num_tokens >= PULL_COMBINE_MIN_TOKENS
                     )
 
                 # Records the stream that runs the shared expert (or this rank's 1/tp piece of it).
@@ -447,6 +489,51 @@ def _run_shared_moe(
                         # CUTEDSL varies by a bf16 rounding step run to run, also in per-rank partials.
                         scale = actual.abs().max().item()
                         torch.testing.assert_close(forked, actual, rtol=0, atol=2**-5 * scale)
+                if next_layer is not None:
+                    # NaN-filled combine regions: each layer's routed experts must find theirs zeroed,
+                    # by the step's own zeroing, the previous layer's pull or the layer's dispatch.
+                    comm = moe.experts.comm
+                    assert comm.zeroes_combine_payload and comm is not next_layer.experts.comm
+                    # Partials at their dispatched rows, then at their owners' token rows.
+                    for token_rows in (False, True):
+                        for layer in (moe, next_layer):
+                            layer.experts.pull_token_rows = token_rows
+                        torch.cuda.synchronize()
+                        mpi_comm().Barrier()
+                        comm.workspace[comm.ep_rank, offset : offset + size].fill_(0xFF)
+                        comm._pull_regions.region(comm.ep_rank).fill_(0xFF)
+                        comm._pull_regions.invalidate(0)
+                        comm._pull_regions.invalidate(1)
+                        torch.cuda.synchronize()
+                        mpi_comm().Barrier()
+                        for layer in (moe, next_layer, moe, next_layer):
+                            layered = layer(
+                                x, all_rank_num_tokens=all_rank_num_tokens, **routed_input
+                            )
+                            assert torch.isfinite(layered).all()
+                            reference_routed.check_accuracy(layered, expected)
+                    if get_sm_version() == 107 and comm._pull_regions.dispatch_zeroes:
+                        # With this change's C++ (dispatch-side zeroing), SM107's mega mHC sums the
+                        # partials, the peer's over NVLink, in its launch with the pull's bits.
+                        assert mega_mhc_pulls_x()
+                        pulled = moe(
+                            x,
+                            all_rank_num_tokens=all_rank_num_tokens,
+                            pulled_output=True,
+                            **routed_input,
+                        )
+                        assert isinstance(pulled, PulledMoeOutput)
+                        summed = pulled.finalize()
+                        reference_routed.check_accuracy(summed, expected)
+                        _check_pulled_boundary(pulled, summed)
+                        _check_pulled_post_mapping(
+                            (moe, next_layer),
+                            x,
+                            counts,
+                            routed_input,
+                            reference_routed,
+                            expected,
+                        )
                 if moe_backend == "TRTLLM":
                     # The one-launch route (with the runner's routing tables) gives the separate launches' bits.
                     backend = moe.experts.backend
@@ -457,6 +544,129 @@ def _run_shared_moe(
                     finally:
                         backend._fuses_route = True
                     assert torch.equal(separate, actual), "the one-launch route changed the output"
+
+
+def _check_pulled_boundary(pulled: PulledMoeOutput, summed: torch.Tensor) -> None:
+    """The next layer's mHC entry boundary on the pulled partials equals it on their sum."""
+    rows, hidden = summed.shape
+    generator = torch.Generator(device="cuda").manual_seed(1702)
+
+    def rand(*shape):
+        return torch.rand(*shape, device="cuda", generator=generator)
+
+    residual = torch.randn(rows, 4, hidden, device="cuda", generator=generator).bfloat16()
+    fn = torch.randn(24, 4 * hidden, device="cuda", generator=generator) / hidden**0.5
+
+    def boundary(x_prev):
+        return mhc_fused_hc(
+            x_prev,
+            residual,
+            rand(rows, 4) * 2,
+            rand(rows, 4, 4).softmax(-1),
+            fn,
+            torch.tensor([0.5, 0.8, 0.4], device="cuda"),
+            rand(24) * 0.1,
+            4,
+            hidden,
+            1e-6,
+            1e-6,
+            1e-6,
+            2.0,
+            20,
+            norm_weight=(rand(hidden) + 0.5).bfloat16(),
+            norm_eps=1e-6,
+            pre_mix_ext=rand(rows, 4) + 1e-6,
+        )
+
+    class ReadInLaunch(PulledMoeOutput):
+        def finalize(self):
+            raise AssertionError("the boundary summed the partials in a separate pull")
+
+    state = generator.get_state()
+    fused = boundary(ReadInLaunch(pulled.own, pulled.peer, pulled.addend))
+    generator.set_state(state)
+    plain = boundary(summed)
+    for fused_output, plain_output in zip(fused, plain, strict=True):
+        assert torch.equal(fused_output, plain_output)
+
+
+def _check_pulled_post_mapping(layers, x, counts, routed_input, reference_routed, expected) -> None:
+    """The post mapping that materializes a deferred MoE output sums the pull combine's partials in its
+    launch, bit for bit, and leaves their region to the next same-parity dispatch's zeroing: an exit layer
+    of either parity over NaN-filled regions, the token count changing between steps, eager and in a
+    replayed CUDA graph."""
+    comm = layers[0].experts.comm
+    rows, hidden = x.shape
+    generator = torch.Generator(device="cuda").manual_seed(1703)
+    residual = torch.randn(rows, 4, hidden, device="cuda", generator=generator).bfloat16()
+    post = torch.rand(rows, 4, device="cuda", generator=generator) * 2
+    comb = torch.rand(rows, 4, 4, device="cuda", generator=generator).softmax(-1)
+    short = rows - 777
+
+    def forward(layer, step_rows, **kwargs):
+        inputs = dict(routed_input)
+        if inputs and step_rows != rows:
+            inputs["hidden_states_fp4"] = _nvfp4_input(
+                x[:step_rows], layer.experts.backend.fc31_input_scale
+            )
+        step_counts = [c - rows + step_rows for c in counts]
+        return layer(x[:step_rows], all_rank_num_tokens=step_counts, **inputs, **kwargs)
+
+    def exit_step(exit_layer, other, step_rows):
+        """The exit layer's output pulled and post-mapped (also on its sum), then the other layer."""
+        pulled = forward(exit_layer, step_rows, pulled_output=True)
+        assert isinstance(pulled, PulledMoeOutput)
+        mix = (residual[:step_rows], post[:step_rows], comb[:step_rows])
+        fused = mhc_pulled_post_mapping(pulled, *mix)
+        summed = pulled.finalize()
+        plain = mhc_post_mapping_cuda(mix[0], summed, mix[1], mix[2], 4)
+        return fused, plain, summed, forward(other, step_rows)
+
+    def check(outputs, step_rows):
+        fused, plain, summed, following = outputs
+        assert torch.equal(fused, plain), (
+            "the pulled post mapping differs from it on the pull's sum"
+        )
+        for output in (summed, following):
+            assert torch.isfinite(output).all()
+            reference_routed.check_accuracy(output, expected[:step_rows])
+
+    pulled = forward(layers[0], rows, pulled_output=True)
+    first = mhc_pulled_post_mapping(pulled, residual, post, comb)
+    summed = pulled.finalize()
+    assert torch.equal(first, mhc_post_mapping_cuda(residual, summed, post, comb, 4))
+    # The model's path: HCState hands the partials to mHC.post_mapping.
+    hc = mHC(4, hidden, 20).cuda()
+    state = HCState(residual, post, comb, pulled)
+    assert state.post_mapping_x() is pulled
+    assert torch.equal(hc.post_mapping(state.post_mapping_x(), residual, post, comb), first)
+
+    for exit_layer, other in (layers, layers[::-1]):
+        torch.cuda.synchronize()
+        mpi_comm().Barrier()
+        offset = int(comm.moe_a2a_metainfo[comm.COMBINE_INPUT_OFFSET_INDEX])
+        size = int(comm.moe_a2a_metainfo[comm.COMBINE_INPUT_SIZE_INDEX])
+        comm.workspace[comm.ep_rank, offset : offset + size].fill_(0xFF)
+        comm._pull_regions.region(comm.ep_rank).fill_(0xFF)
+        comm._pull_regions.invalidate(0)
+        comm._pull_regions.invalidate(1)
+        torch.cuda.synchronize()
+        mpi_comm().Barrier()
+        for step_rows in (rows, short):
+            check(exit_step(exit_layer, other, step_rows), step_rows)
+        # A captured step, replayed after an eager step with fewer rows.
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        mpi_comm().Barrier()
+        with torch.cuda.graph(graph, capture_error_mode="relaxed"):
+            captured = exit_step(exit_layer, other, rows)
+        check(exit_step(exit_layer, other, short), short)
+        torch.cuda.synchronize()
+        mpi_comm().Barrier()
+        graph.replay()
+        torch.cuda.synchronize()
+        check(captured, rows)
+        del graph
 
 
 @skip_pre_blackwell
@@ -498,6 +708,17 @@ def _run_shared_moe(
             32768,
             True,
             id="tp2-ep2-dp-sharedtp1-cutedsl-nvfp4-pull",
+        ),
+        # The same ctx target on the fused FC1+FC2 kernel, which runs on SM107.
+        pytest.param(
+            (2, (107,)),
+            2,
+            True,
+            "CUTEDSL_FC12",
+            "NVLINK_ONE_SIDED",
+            32768,
+            True,
+            id="tp2-ep2-dp-sharedtp1-fc12-nvfp4-pull",
         ),
         # The ll TP8 decode step (6 rows) on TRTLLM-Gen from the boundary's NVFP4 rows: MoE TP4 (unpadded
         # 576-row shards, the shared expert's 1/tp pieces) and MoE TP2 x EP2 (expert-parallel routing tables).

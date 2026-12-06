@@ -1256,9 +1256,11 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         is_a_mcast: bool,
         is_b_mcast: bool,
         alpha: cute.Tensor,
+        epilogue_args=None,
     ):
         """
         GPU device kernel implementation performing the Persistent batched GEMM computation.
+        ``epilogue_args`` passes a subclass's extra kernel arguments to its ``_epilogue_tile``.
         """
         alpha_value = alpha[0].to(self.c_dtype)
 
@@ -1997,8 +1999,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
                     work_tile = tile_sched.get_current_work()
                 epi_tiles_executed += 1
 
-                acc_consumer_state = utils.gemm.sm100.epilogue_tma_store(
-                    self,
+                acc_consumer_state = self._epilogue_tile(
                     tidx,
                     warp_idx,
                     tma_atom_c,
@@ -2012,6 +2013,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
                     acc_consumer_state,
                     acc_pipeline,
                     c_pipeline,
+                    epilogue_args,
                 )
 
             c_pipeline.producer_tail()
@@ -2043,6 +2045,41 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         if warp_idx < self.mma_warp_id:
             tmem.relinquish_alloc_permit()
             tmem.free(tmem.retrieve_ptr(self.acc_dtype))
+
+    def _epilogue_tile(
+        self,
+        tidx,
+        warp_idx,
+        tma_atom_c,
+        tCtAcc,
+        sC,
+        tCgC,
+        epi_tile,
+        epi_tiles_executed,
+        epilogue_op,
+        mma_tile_coord_mnl,
+        acc_consumer_state,
+        acc_pipeline,
+        c_pipeline,
+        epilogue_args,
+    ):
+        """Epilogue warps' work for one output tile; returns the advanced accumulator state."""
+        return utils.gemm.sm100.epilogue_tma_store(
+            self,
+            tidx,
+            warp_idx,
+            tma_atom_c,
+            tCtAcc,
+            sC,
+            tCgC,
+            epi_tile,
+            epi_tiles_executed,
+            epilogue_op,
+            mma_tile_coord_mnl,
+            acc_consumer_state,
+            acc_pipeline,
+            c_pipeline,
+        )
 
     # GPU device kernel
     @cute.kernel

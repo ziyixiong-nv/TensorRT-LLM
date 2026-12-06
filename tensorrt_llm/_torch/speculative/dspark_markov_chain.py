@@ -22,7 +22,7 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
@@ -172,7 +172,7 @@ def _use_pdl() -> bool:
     """Whether the chain launches as a programmatic dependent of the draft head."""
     from ..flashinfer_utils import get_env_enable_pdl
 
-    return is_blackwell_datacenter() and get_env_enable_pdl()
+    return is_sm_100f() and get_env_enable_pdl()
 
 
 @functools.lru_cache(maxsize=None)
@@ -321,7 +321,7 @@ def markov_chain_fused(
         next_tokens,
         use_pdl,
         _one_cta_smem(base.device.index) if use_pdl else 0,
-        packed=True,
+        packed=is_sm_100f(),
     )
     bonus = bonus.to(torch.int64).contiguous()
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)

@@ -1612,6 +1612,9 @@ def main(*,
     if flash_mla_cuda_architectures:
         install_file(get_binding_lib("flash_mla", "flash_mla_cpp_tllm"),
                      pkg_dir)
+        if {"100", "103"} & set(flash_mla_cuda_architectures.split(";")):
+            install_file(get_binding_lib("flash_mla", "flash_mla_v41_cpp_tllm"),
+                         pkg_dir)
         install_tree(
             build_dir / "tensorrt_llm" / "flash_mla" / "python" / "flash_mla",
             pkg_dir / "flash_mla")

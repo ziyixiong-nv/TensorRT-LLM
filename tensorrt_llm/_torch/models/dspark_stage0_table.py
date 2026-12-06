@@ -326,9 +326,12 @@ def _rope_im(re, im, cos, sin, MODE: tl.constexpr):
 
 
 @triton.jit
-def _stage0_gather_kernel(
-    bonus_ptr,
-    freqs_ptr,
+def _stage0_entry(
+    row,
+    head,
+    bonus,
+    cos,
+    sin,
     q_nope_ptr,
     q_rope_ptr,
     kv_nope_ptr,
@@ -354,24 +357,14 @@ def _stage0_gather_kernel(
     KV_IM: tl.constexpr,
     HC: tl.constexpr,
     COEFF_P2: tl.constexpr,
-    WAIT: tl.constexpr,
 ):
-    """Program ``(row, head)``: the row's query head with RoPE; head ``HEADS``: its draft-block K/V,
+    """Row ``row``'s query head ``head`` with RoPE; head ``HEADS``: its draft-block K/V,
     rotation-table row, entry coefficients (``HC > 0``) and (a request's row 0) the zero padding."""
-    row = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1)
     request = row // BLOCK
     j = row - request * BLOCK
-    if WAIT:
-        # Every read below may be of a predecessor's output.
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-    bonus = tl.load(bonus_ptr + request)
     raw = tl.where(j == 0, bonus, noise_id.to(tl.int64))
     token = tl.where((raw >= 0) & (raw < vocab), raw, vocab)
     pairs = tl.arange(0, HALF)
-    cos = tl.load(freqs_ptr + row * (2 * HALF) + 2 * pairs)
-    sin = tl.load(freqs_ptr + row * (2 * HALF) + 2 * pairs + 1)
     dim: tl.constexpr = NOPE + 2 * HALF
     cols = tl.arange(0, NOPE_P2)
     cmask = cols < NOPE
@@ -412,6 +405,279 @@ def _stage0_gather_kernel(
                 tl.store(zdst + cols, zeros, mask=cols < dim)
                 if NOPE_P2 < dim:
                     tl.store(zdst + NOPE_P2 + cols, zeros, mask=NOPE_P2 + cols < dim)
+
+
+@triton.jit
+def _stage0_gather_kernel(
+    bonus_ptr,
+    freqs_ptr,
+    q_nope_ptr,
+    q_rope_ptr,
+    kv_nope_ptr,
+    kv_rope_ptr,
+    coeff_ptr,
+    q_out_ptr,
+    block_out_ptr,
+    table_out_ptr,
+    pre_out_ptr,
+    post_out_ptr,
+    comb_out_ptr,
+    noise_id,
+    vocab,
+    HEADS: tl.constexpr,
+    NOPE: tl.constexpr,
+    NOPE_P2: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STORAGE: tl.constexpr,
+    Q_RE: tl.constexpr,
+    Q_IM: tl.constexpr,
+    KV_RE: tl.constexpr,
+    KV_IM: tl.constexpr,
+    HC: tl.constexpr,
+    COEFF_P2: tl.constexpr,
+    WAIT: tl.constexpr,
+):
+    """Program ``(row, head)``: :func:`_stage0_entry` with the row's RoPE phase from ``freqs``."""
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    bonus = tl.load(bonus_ptr + row // BLOCK)
+    pairs = tl.arange(0, HALF)
+    cos = tl.load(freqs_ptr + row * (2 * HALF) + 2 * pairs)
+    sin = tl.load(freqs_ptr + row * (2 * HALF) + 2 * pairs + 1)
+    _stage0_entry(
+        row,
+        head,
+        bonus,
+        cos,
+        sin,
+        q_nope_ptr,
+        q_rope_ptr,
+        kv_nope_ptr,
+        kv_rope_ptr,
+        coeff_ptr,
+        q_out_ptr,
+        block_out_ptr,
+        table_out_ptr,
+        pre_out_ptr,
+        post_out_ptr,
+        comb_out_ptr,
+        noise_id,
+        vocab,
+        HEADS,
+        NOPE,
+        NOPE_P2,
+        HALF,
+        BLOCK,
+        STORAGE,
+        Q_RE,
+        Q_IM,
+        KV_RE,
+        KV_IM,
+        HC,
+        COEFF_P2,
+    )
+
+
+@triton.jit
+def _first_stage_gather_kernel(
+    bonus_ptr,
+    start_ptr,
+    count_ptr,
+    main_rows_ptr,
+    slots_ptr,
+    freqs_ptr,
+    embed_ptr,
+    q_nope_ptr,
+    q_rope_ptr,
+    kv_nope_ptr,
+    kv_rope_ptr,
+    coeff_ptr,
+    main_x_ptr,
+    tables_ptr,
+    capacities_ptr,
+    pool0_ptr,
+    pool1_ptr,
+    pool2_ptr,
+    pool3_ptr,
+    rings_ptr,
+    q_out_ptr,
+    block_out_ptr,
+    table_out_ptr,
+    pre_out_ptr,
+    post_out_ptr,
+    comb_out_ptr,
+    x_out_ptr,
+    ids_out_ptr,
+    main_freqs_ptr,
+    block_freqs_ptr,
+    mix_ptr,
+    bonus_x_ptr,
+    slots32_ptr,
+    start32_ptr,
+    noise_id,
+    vocab,
+    embed_vocab,
+    gens,
+    table_width,
+    pool_stride,
+    pool_rows0,
+    pool_rows1,
+    pool_rows2,
+    pool_rows3,
+    HEADS: tl.constexpr,
+    NOPE: tl.constexpr,
+    NOPE_P2: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STORAGE: tl.constexpr,
+    Q_RE: tl.constexpr,
+    Q_IM: tl.constexpr,
+    KV_RE: tl.constexpr,
+    KV_IM: tl.constexpr,
+    HC: tl.constexpr,
+    COEFF_P2: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    HC_X: tl.constexpr,
+    HC_X_P2: tl.constexpr,
+    PRE_MIX: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STAGES: tl.constexpr,
+    PAGE: tl.constexpr,
+    RING: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    CHUNK: tl.constexpr,
+    WAIT: tl.constexpr,
+):
+    """One program per unit, in order: (row, head) stage-0 entries (:func:`_stage0_entry`, the row's
+    RoPE phase read from the table at ``start + 1 + j``); per row the block inputs of
+    ``dspark_draft_block_inputs`` (embedding x ``HC_X``, token id, RoPE phases, entry mix); per
+    (request, verified row, stage) the ring mirror of an accepted row's page row; per request the
+    bonus row of ``main_x`` and the int32 slot and start."""
+    pid = tl.program_id(0).to(tl.int64)
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    rows = gens * BLOCK
+    n_entry = rows * (HEADS + 1)
+    n_inputs = n_entry + rows
+    n_ring = n_inputs + gens * WIDTH * STAGES
+    if pid < n_entry:
+        row = pid // (HEADS + 1)
+        head = pid - row * (HEADS + 1)
+        request = row // BLOCK
+        j = row - request * BLOCK
+        bonus = tl.load(bonus_ptr + request)
+        frame = tl.load(start_ptr + request) + 1 + j
+        pairs = tl.arange(0, HALF)
+        cos = tl.load(freqs_ptr + frame * (2 * HALF) + 2 * pairs)
+        sin = tl.load(freqs_ptr + frame * (2 * HALF) + 2 * pairs + 1)
+        _stage0_entry(
+            row,
+            head,
+            bonus,
+            cos,
+            sin,
+            q_nope_ptr,
+            q_rope_ptr,
+            kv_nope_ptr,
+            kv_rope_ptr,
+            coeff_ptr,
+            q_out_ptr,
+            block_out_ptr,
+            table_out_ptr,
+            pre_out_ptr,
+            post_out_ptr,
+            comb_out_ptr,
+            noise_id,
+            vocab,
+            HEADS,
+            NOPE,
+            NOPE_P2,
+            HALF,
+            BLOCK,
+            STORAGE,
+            Q_RE,
+            Q_IM,
+            KV_RE,
+            KV_IM,
+            HC,
+            COEFF_P2,
+        )
+    elif pid < n_inputs:
+        row = pid - n_entry
+        request = row // BLOCK
+        j = row - request * BLOCK
+        token = tl.where(j == 0, tl.load(bonus_ptr + request), noise_id.to(tl.int64))
+        inside = (token >= 0) & (token < embed_vocab)
+        src = tl.where(inside, token, 0)
+        for c in tl.static_range(0, HIDDEN, CHUNK):
+            cols = c + tl.arange(0, CHUNK)
+            live = cols < HIDDEN
+            value = tl.load(embed_ptr + src * HIDDEN + cols, mask=live & inside, other=0.0)
+            for h in tl.static_range(HC_X):
+                tl.store(x_out_ptr + (row * HC_X + h) * HIDDEN + cols, value, mask=live)
+        tl.store(ids_out_ptr + row, token)
+        start = tl.load(start_ptr + request)
+        idx = tl.arange(0, 2 * HALF)
+        phase = tl.load(freqs_ptr + (start + 1 + j) * (2 * HALF) + idx)
+        tl.store(block_freqs_ptr + row * (2 * HALF) + idx, phase)
+        if j == 0:
+            tl.store(
+                main_freqs_ptr + request * (2 * HALF) + idx,
+                tl.load(freqs_ptr + start * (2 * HALF) + idx),
+            )
+        if PRE_MIX:
+            lanes = tl.arange(0, HC_X_P2)
+            tl.store(
+                mix_ptr + row * HC_X + lanes, tl.where(lanes == 0, 1.0, 0.0), mask=lanes < HC_X
+            )
+    elif pid < n_ring:
+        unit = pid - n_inputs
+        stage = unit % STAGES
+        jj = (unit // STAGES) % WIDTH
+        request = unit // (STAGES * WIDTH)
+        count = tl.load(count_ptr + request).to(tl.int64)
+        position = tl.load(start_ptr + request) - count + jj
+        page = position * 0 - 1
+        if jj < count:
+            if (position >= 0) & (position < tl.load(capacities_ptr + request)):
+                logical = position // PAGE
+                if logical < table_width:
+                    page = tl.load(tables_ptr + request * table_width + logical).to(tl.int64)
+        # Each stage's pool has its own page count.
+        pool_rows = tl.where(
+            stage == 0,
+            pool_rows0,
+            tl.where(stage == 1, pool_rows1, tl.where(stage == 2, pool_rows2, pool_rows3)),
+        )
+        if (page >= 0) & (page < pool_rows):
+            cols = tl.arange(0, HEAD_DIM)
+            offset = page * pool_stride + (position % PAGE) * HEAD_DIM + cols
+            if stage == 0:
+                value = tl.load(pool0_ptr + offset)
+            elif stage == 1:
+                value = tl.load(pool1_ptr + offset)
+            elif stage == 2:
+                value = tl.load(pool2_ptr + offset)
+            else:
+                value = tl.load(pool3_ptr + offset)
+            slot = tl.load(slots_ptr + request).to(tl.int64)
+            ring = rings_ptr + ((slot * STAGES + stage) * RING + position % RING) * HEAD_DIM
+            tl.store(ring + cols, value)
+    else:
+        request = pid - n_ring
+        main_row = tl.load(main_rows_ptr + request)
+        for c in tl.static_range(0, HIDDEN, CHUNK):
+            cols = c + tl.arange(0, CHUNK)
+            live = cols < HIDDEN
+            value = tl.load(main_x_ptr + main_row * HIDDEN + cols, mask=live)
+            tl.store(bonus_x_ptr + request * HIDDEN + cols, value, mask=live)
+        tl.store(slots32_ptr + request, tl.load(slots_ptr + request).to(tl.int32))
+        tl.store(start32_ptr + request, tl.load(start_ptr + request).to(tl.int32))
 
 
 def stage0_gather(
@@ -483,6 +749,139 @@ def stage0_gather(
         launch_pdl=use_pdl,
     )
     return q, draft_block, rope_table, coeffs
+
+
+def first_stage_gather(
+    table: Stage0Table,
+    embed: torch.Tensor,
+    freqs: torch.Tensor,
+    bonus: torch.Tensor,
+    start_pos: torch.Tensor,
+    num_accepted: torch.Tensor,
+    main_rows: torch.Tensor,
+    slots: torch.Tensor,
+    main_x: torch.Tensor,
+    block_tables: torch.Tensor,
+    capacities: torch.Tensor,
+    pools: list,
+    rings: torch.Tensor,
+    *,
+    noise_id: int,
+    block: int,
+    hc_mult: int,
+    pre_mix: bool,
+    width: int,
+) -> tuple:
+    """After the acceptance, in one launch: ``dspark_draft_block_inputs`` and :func:`stage0_gather`
+    of the bonus tokens, the ring mirror of each accepted row (already in ``pools``) and the bonus
+    rows ``main_x[main_rows]`` with int32 ``slots`` / ``start_pos``. ``freqs``: FP32
+    ``[positions, R / 2, 2]`` RoPE table. Returns ``((x, ids, (main_freqs, block_freqs), mix),
+    (q, draft_block, coeffs), rope_table, bonus_x, (slots32, start32))``."""
+    from ..flashinfer_utils import get_env_enable_pdl
+
+    modes = table.modes
+    hc = table.hc_mult if table.coeff_ready and table.coeff is not None else 0
+    g = bonus.shape[0]
+    rows = g * block
+    half = table.rope_dim // 2
+    nope = table.head_dim - table.rope_dim
+    hidden = embed.shape[1]
+    device = bonus.device
+    q = torch.empty((rows, table.heads * table.head_dim), dtype=torch.bfloat16, device=device)
+    draft_block = torch.empty(
+        (g, DRAFT_BLOCK_STORAGE, table.head_dim), dtype=torch.bfloat16, device=device
+    )
+    rope_table = torch.empty((rows, 2, half), dtype=torch.float32, device=device)
+    coeffs = None
+    if hc:
+        coeffs = (
+            torch.empty((rows, hc, 1), dtype=torch.float32, device=device),
+            torch.empty((rows, hc, 1), dtype=torch.float32, device=device),
+            torch.empty((rows, hc, hc), dtype=torch.float32, device=device),
+        )
+    pre_out, post_out, comb_out = coeffs or (rope_table,) * 3
+    x = torch.empty((g, block, hc_mult, hidden), dtype=embed.dtype, device=device)
+    ids = torch.empty((g, block), dtype=torch.int64, device=device)
+    main_freqs = torch.empty((g, 1, half), dtype=torch.complex64, device=device)
+    block_freqs = torch.empty((g, block, half), dtype=torch.complex64, device=device)
+    mix = (
+        torch.empty((g, block, hc_mult, 1), dtype=torch.float32, device=device) if pre_mix else None
+    )
+    bonus_x = torch.empty((g, main_x.shape[-1]), dtype=main_x.dtype, device=device)
+    slots32 = torch.empty(g, dtype=torch.int32, device=device)
+    start32 = torch.empty(g, dtype=torch.int32, device=device)
+    stages = len(pools)
+    page, head_dim = pools[0].shape[1], pools[0].shape[2]
+    padded = list(pools) + [pools[0]] * (4 - stages)
+    use_pdl = get_env_enable_pdl()
+    programs = rows * (table.heads + 1) + rows + g * width * stages + g
+    _first_stage_gather_kernel[(programs,)](
+        bonus,
+        start_pos,
+        num_accepted,
+        main_rows,
+        slots,
+        freqs,
+        embed,
+        table.q_nope,
+        table.q_rope,
+        table.kv_nope,
+        table.kv_rope,
+        table.coeff if hc else rope_table,
+        main_x,
+        block_tables,
+        capacities,
+        *padded,
+        rings,
+        q,
+        draft_block,
+        rope_table,
+        pre_out,
+        post_out,
+        comb_out,
+        x,
+        ids,
+        torch.view_as_real(main_freqs),
+        torch.view_as_real(block_freqs),
+        rope_table if mix is None else mix,
+        bonus_x,
+        slots32,
+        start32,
+        int(noise_id),
+        table.vocab,
+        embed.shape[0],
+        g,
+        block_tables.shape[1],
+        pools[0].stride(0),
+        *(pool.shape[0] for pool in padded),
+        HEADS=table.heads,
+        NOPE=nope,
+        NOPE_P2=triton.next_power_of_2(nope),
+        HALF=half,
+        BLOCK=block,
+        STORAGE=DRAFT_BLOCK_STORAGE,
+        Q_RE=modes["q_re"],
+        Q_IM=modes["q_im"],
+        KV_RE=modes["kv_re"],
+        KV_IM=modes["kv_im"],
+        HC=hc,
+        COEFF_P2=triton.next_power_of_2(max((2 + hc) * hc, 1)),
+        HIDDEN=hidden,
+        HC_X=hc_mult,
+        HC_X_P2=triton.next_power_of_2(hc_mult),
+        PRE_MIX=pre_mix,
+        WIDTH=width,
+        STAGES=stages,
+        PAGE=page,
+        RING=rings.shape[2],
+        HEAD_DIM=head_dim,
+        CHUNK=1024,
+        WAIT=use_pdl,
+        num_warps=2,
+        launch_pdl=use_pdl,
+    )
+    block_inputs = (x, ids, (main_freqs, block_freqs), mix)
+    return block_inputs, (q, draft_block, coeffs), rope_table, bonus_x, (slots32, start32)
 
 
 def _mismatches(table, w, bonus, block_rope_freqs, noise_id, block, modes) -> dict:

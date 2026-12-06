@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek-V4 router GEMM that routes in its own launch (SM107) against the router GEMM and
+``routing_method.apply``."""
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (10, 7)
+    or not IS_CUTLASS_DSL_AVAILABLE,
+    reason="Requires SM107 and the CuTe DSL",
+)
+
+NUM_EXPERTS, TOP_K, HIDDEN, SCALING = 384, 6, 5120, 2.5
+
+
+def _inputs(num_tokens, ties):
+    generator = torch.Generator(device="cuda").manual_seed(num_tokens)
+    x = (torch.randn(num_tokens, HIDDEN, device="cuda", generator=generator) * 2).bfloat16()
+    weight = (
+        torch.randn(NUM_EXPERTS, HIDDEN, device="cuda", generator=generator) * 0.02
+    ).bfloat16()
+    bias = torch.randn(NUM_EXPERTS, device="cuda", generator=generator) * 0.05
+    if ties:
+        # Expert pairs with equal logits and biases: picks tie across lanes and both halves.
+        weight[1::2] = weight[0::2]
+        bias[1::2] = bias[0::2]
+        weight[NUM_EXPERTS // 2 :: 7] = weight[0 : NUM_EXPERTS // 2 : 7]
+        bias[NUM_EXPERTS // 2 :: 7] = bias[0 : NUM_EXPERTS // 2 : 7]
+        # Strong experts tied across the 64-expert borders of the three epilogue groups, in both halves.
+        later, earlier = [64, 128, 256, 320], [63, 127, 255, 319]
+        weight[later] = (weight[later].float() * 3).bfloat16()
+        weight[earlier] = weight[later]
+        bias[earlier] = bias[later]
+    return x, weight, bias
+
+
+# The model routes here from 8K tokens; from ~1K tokens cuBLAS does not split K, so the reference logits sum K in order.
+@pytest.mark.parametrize("num_tokens,ties", [(32768, True)])
+def test_router_gemm_topk_is_bitwise_to_gemm_then_apply(num_tokens, ties):
+    from tensorrt_llm._torch.kernels.rubin.router_gemm_topk import router_gemm_topk
+
+    x, weight, bias = _inputs(num_tokens, ties)
+    routing = DeepSeekV4MoeRoutingMethod(
+        top_k=TOP_K,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=SCALING,
+        callable_e_score_correction_bias=lambda: bias,
+        callable_tid2eid=lambda: None,
+        is_hashed=False,
+    )
+    logits = torch.ops.trtllm.dsv3_router_gemm_op(x, weight.t(), bias=None, out_dtype=torch.float32)
+    expected = routing.apply(logits)
+
+    def filled():
+        return (
+            torch.full((num_tokens, TOP_K), -1, dtype=torch.int32, device="cuda"),
+            torch.full((num_tokens, TOP_K), float("nan"), device="cuda"),
+        )
+
+    eager = filled()
+    router_gemm_topk(x, weight, bias, TOP_K, SCALING, out=eager)
+    graphed = filled()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        router_gemm_topk(x, weight, bias, TOP_K, SCALING, out=graphed)
+    for _ in range(2):
+        graphed[0].fill_(-1)
+        graphed[1].fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        for actual in (eager, graphed):
+            torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
+            torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)

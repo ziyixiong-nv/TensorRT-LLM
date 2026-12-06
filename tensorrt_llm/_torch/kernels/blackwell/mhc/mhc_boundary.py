@@ -12,11 +12,13 @@ its CTAs push their partial mixes and sums of squares to the CTA that owns the t
 distributed shared memory (``MhcBoundaryKernel``). Larger batches stream token groups through
 persistent CTAs that keep their weight slice in shared memory and write the partials to global
 memory for a second kernel (``MhcStreamKernel``, ``MhcFinalizeKernel``). A split boundary computes its
-coefficients alone from the updated residual (``MhcCoefficientKernel``), off the critical path. Every
-reduction runs in a fixed order, so results are deterministic.
+coefficients alone from the updated residual (``MhcCoefficientKernel``; on SM107
+``MhcCoefficientMixKernel`` + ``MhcCoefficientFinalizeKernel``, the same values), off the critical
+path. Every reduction runs in a fixed order, so results are deterministic.
 """
 
 import functools
+from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
@@ -25,6 +27,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
 from ..utils import TRTLLM_ENABLE_PDL
@@ -359,6 +362,11 @@ def mbar_wait(bar, phase, *, scope="cta", loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def mbar_arrive(bar, *, loc=None, ip=None):
+    _asm(None, [Int32(bar)], "mbarrier.arrive.shared::cta.b64 _, [$0];", "r", loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1790,6 +1798,248 @@ class MhcCoefficientKernel(MhcBoundaryKernel):
                 )
 
 
+# ``MhcCoefficientMixKernel``: warps per CTA, token groups per warp (one A-fragment load serves
+# both), weight chunks in flight per CTA, residual chunks in flight per group.
+MIX_WARPS, MIX_GROUPS, MIX_SLOTS, MIX_LOAD_DEPTH = 4, 2, 4, 4
+# ``MhcCoefficientFinalizeKernel``: warps (one token group each) per CTA.
+FIN_WARPS = 2
+
+
+class MhcCoefficientMixKernel(MhcCoefficientKernel):
+    """``MhcCoefficientKernel``'s slice partials alone, two token groups per A-fragment load.
+
+    CTA ``(r, p)`` takes groups ``p + u * ctas`` (``u < MIX_WARPS * MIX_GROUPS``) of slice ``r``; warp
+    ``w`` runs ``u = 2w, 2w + 1``, each with ``MhcCoefficientKernel``'s MMA and sum-of-squares order,
+    so the partials are bit for bit its own. The slice's weight streams through ``MIX_SLOTS`` chunk
+    slots (bulk copies, full / empty mbarriers) instead of staying resident, so a CTA fits beside
+    the GEMMs it overlaps. ``MhcCoefficientFinalizeKernel`` reduces the partials.
+    """
+
+    def __init__(self, hidden: int, sinkhorn_iters: int):
+        super().__init__(hidden, sinkhorn_iters)
+        # The kernel body runs two groups per warp and fills every ring slot from the slice's chunks.
+        assert MIX_GROUPS == 2
+        assert self.stream.chunks >= max(MIX_SLOTS, MIX_LOAD_DEPTH)
+
+    @cute.jit
+    def __call__(self, residual, weight, partials, ctas: Int32, stream):
+        self.kernel(residual, weight, partials, ctas).launch(
+            grid=[CLUSTER * ctas, 1, 1],
+            block=[MIX_WARPS * 32, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(self, residual, weight, partials, ctas: Int32):
+        tid = cute.arch.thread_idx()[0]
+        bid = cute.arch.block_idx()[0]
+        r = bid % CLUSTER
+        p = bid // CLUSTER
+        M = residual.shape[0]
+        n_groups = (M + 7) // 8
+        CH = self.stream.chunks
+        CB = self.w_bytes // CH
+        S = MIX_SLOTS
+        D = MIX_LOAD_DEPTH
+        # Warps with a group (warp w's first is p + 2 w ctas); every lane of those releases the slots.
+        active = cutlass.min((n_groups - p + 2 * ctas - 1) // (2 * ctas), MIX_WARPS)
+
+        smem = SmemAllocator()
+        s_w = smem.allocate(S * CB + 2 * S * 8, 128)
+        s_w = s_w.toint()
+        full = s_w + S * CB
+        empty = full + S * 8
+        w_src = weight.iterator.toint() + Int64(r) * self.w_bytes
+        if tid == 0:
+            for s in cutlass.range_constexpr(S):
+                mbar_init(full + s * 8, 1)
+                mbar_init(empty + s * 8, active * 32)
+            mbar_fence_init()
+            for s in cutlass.range_constexpr(S):
+                mbar_expect_tx(full + s * 8, CB)
+                bulk_g2s(s_w + s * CB, w_src + s * CB, CB, full + s * 8)
+        cute.arch.sync_threads()
+
+        warp = tid // 32
+        lane = tid % 32
+        n = lane // 4
+        q = lane % 4
+        if warp < active:
+            g0 = p + 2 * warp * ctas
+            g1 = g0 + ctas
+            g1_load = cutlass.min(g1, n_groups - 1)
+            # The residual keeps the L2 priority its writer (the critical half) gave it.
+            keep = l2_policy("evict_unchanged")
+            ring0 = [self.load_chunk(residual, g0, c, r, n, q, M, keep) for c in range(D)]
+            ring1 = [self.load_chunk(residual, g1_load, c, r, n, q, M, keep) for c in range(D)]
+            acc0 = [[Float32(0.0)] * 4 for _ in range(3)]
+            acc1 = [[Float32(0.0)] * 4 for _ in range(3)]
+            ssq0 = (Float32(0.0), Float32(0.0))
+            ssq1 = (Float32(0.0), Float32(0.0))
+            for c in cutlass.range_constexpr(CH):
+                cur0 = ring0[c % D]
+                cur1 = ring1[c % D]
+                if cutlass.const_expr(c + D < CH):
+                    ring0[c % D] = self.load_chunk(residual, g0, c + D, r, n, q, M, keep)
+                    ring1[c % D] = self.load_chunk(residual, g1_load, c + D, r, n, q, M, keep)
+                # lagged_collapse's order of the sum of squares, per group
+                for w in cutlass.range_constexpr(4):
+                    for j in cutlass.range_constexpr(MULT):
+                        v0 = (bf16x2_lo(cur0[j][w]), bf16x2_hi(cur0[j][w]))
+                        ssq0 = cute.arch.fma_packed_f32x2(v0, v0, ssq0)
+                        v1 = (bf16x2_lo(cur1[j][w]), bf16x2_hi(cur1[j][w]))
+                        ssq1 = cute.arch.fma_packed_f32x2(v1, v1, ssq1)
+                slot = c % S
+                mbar_wait(full + slot * 8, (c // S) % 2)
+                frag = s_w + slot * CB + lane * 48
+                for kb in cutlass.range_constexpr(8):
+                    a = [lds_v4_u32(frag + kb * 32 * 48 + 16 * mt) for mt in range(3)]
+                    b0 = (cur0[kb // 2][2 * (kb % 2)], cur0[kb // 2][2 * (kb % 2) + 1])
+                    b1 = (cur1[kb // 2][2 * (kb % 2)], cur1[kb // 2][2 * (kb % 2) + 1])
+                    for mt in cutlass.range_constexpr(3):
+                        acc0[mt] = list(mma_bf16(a[mt], b0, acc0[mt]))
+                    for mt in cutlass.range_constexpr(3):
+                        acc1[mt] = list(mma_bf16(a[mt], b1, acc1[mt]))
+                # Each lane releases the slot after its own reads of it.
+                mbar_arrive(empty + slot * 8)
+                if cutlass.const_expr(c + S < CH):
+                    if tid == 0:
+                        mbar_wait(empty + slot * 8, (c // S) % 2)
+                        mbar_expect_tx(full + slot * 8, CB)
+                        bulk_g2s(s_w + slot * CB, w_src + (c + S) * CB, CB, full + slot * 8)
+            self.store_partials(partials, acc0, ssq0, g0, r, lane, q, M)
+            if g1 < n_groups:
+                self.store_partials(partials, acc1, ssq1, g1, r, lane, q, M)
+
+    @cute.jit
+    def store_partials(self, partials, acc, ssq_rc, grp, r, lane, q, M):
+        """One group's partial stores, as ``MhcCoefficientKernel`` writes them."""
+        src = ssq_rc[0] + ssq_rc[1]
+        for m in cutlass.range_constexpr(2):
+            src = src + shfl_xor_f32(src, 1 << m)
+        g = lane // 4
+        t = grp * 8 + g
+        for e in cutlass.range_constexpr(2):
+            tok = grp * 8 + 2 * q + e
+            if tok < M:
+                dst = partials.iterator.toint() + (Int64(tok) * CLUSTER + r) * PART * 4
+                for mi in cutlass.range_constexpr(3):
+                    hi_t, hi_r = ((0, 0), (0, 2), (1, 0))[mi]
+                    lo_t, lo_r = ((1, 2), (2, 0), (2, 2))[mi]
+                    stg_f32(dst + (mi * 8 + g) * 4, acc[hi_t][hi_r + e] + acc[lo_t][lo_r + e])
+        if (q == 0) & (t < M):
+            dst = partials.iterator.toint() + (Int64(t) * CLUSTER + r) * PART * 4
+            stg_f32(dst + MIXES * 4, src)
+
+
+class MhcCoefficientFinalizeKernel(MhcCoefficientKernel):
+    """``MhcCoefficientKernel``'s finalize as its own launch after ``MhcCoefficientMixKernel``: a warp
+    per token group sums the group's 16 slice partials in slice order and runs ``coefficients8``,
+    value for value. Small enough to sit beside the GEMMs that follow."""
+
+    @cute.jit
+    def __call__(
+        self,
+        partials,
+        scale,
+        base,
+        pre_out,
+        post_out,
+        comb_out,
+        rms_eps: Float32,
+        hc_eps: Float32,
+        sinkhorn_eps: Float32,
+        post_mult: Float32,
+        ctas: Int32,
+        stream,
+    ):
+        self.kernel(
+            partials,
+            scale,
+            base,
+            pre_out,
+            post_out,
+            comb_out,
+            rms_eps,
+            hc_eps,
+            sinkhorn_eps,
+            post_mult,
+        ).launch(grid=[ctas, 1, 1], block=[FIN_WARPS * 32, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        partials,
+        scale,
+        base,
+        pre_out,
+        post_out,
+        comb_out,
+        rms_eps: Float32,
+        hc_eps: Float32,
+        sinkhorn_eps: Float32,
+        post_mult: Float32,
+    ):
+        tid = cute.arch.thread_idx()[0]
+        bid = cute.arch.block_idx()[0]
+        smem = SmemAllocator()
+        s_hcw = smem.allocate(32 * 4 + FIN_WARPS * 8 * (PART + 16) * 4, 128)
+        s_hcw = s_hcw.toint()
+        if tid < 3:
+            sts_f32(s_hcw + tid * 4, ldg_f32(scale.iterator.toint() + tid * 4))
+        elif tid < 3 + MIXES:
+            sts_f32(s_hcw + tid * 4, ldg_f32(base.iterator.toint() + (tid - 3) * 4))
+        cute.arch.sync_threads()
+        warp = tid // 32
+        lane = tid % 32
+        M = partials.shape[0]
+        t0 = (bid * FIN_WARPS + warp) * 8
+        if t0 < M:
+            s_tot = s_hcw + 32 * 4 + warp * 8 * (PART + 16) * 4
+            s_rows = s_tot + 8 * PART * 4
+            valid = cutlass.min(8, M - t0)
+            quads = (MIXES + 1 + 3) // 4
+            items = 8 * quads
+            passes = (items + 31) // 32
+            # Both passes' loads in flight at once; the sums are MhcCoefficientKernel's, in slice order.
+            parts = []
+            for k in cutlass.range_constexpr(passes):
+                item = cutlass.min(lane + 32 * k, items - 1)
+                tt = item // quads
+                k4 = item % quads
+                src_p = (
+                    partials.iterator.toint()
+                    + ((Int64(t0 + cutlass.min(tt, valid - 1)) * CLUSTER) * PART + k4 * 4) * 4
+                )
+                parts.append([ldg_cg_v4_f32(src_p + rr * PART * 4) for rr in range(CLUSTER)])
+            for k in cutlass.range_constexpr(passes):
+                item = lane + 32 * k
+                if item < items:
+                    tt = item // quads
+                    k4 = item % quads
+                    tot = [Float32(0.0)] * 4
+                    for rr in cutlass.range_constexpr(CLUSTER):
+                        tot = [tot[x] + parts[k][rr][x] for x in range(4)]
+                    for x in cutlass.range_constexpr(4):
+                        sts_f32(s_tot + (tt * PART + k4 * 4 + x) * 4, tot[x])
+            cute.arch.sync_warp()
+            self.coefficients8(
+                s_tot,
+                s_rows,
+                s_hcw,
+                lane,
+                t0,
+                valid,
+                pre_out,
+                post_out,
+                comb_out,
+                rms_eps,
+                hc_eps,
+                sinkhorn_eps,
+                post_mult,
+            )
+
+
 # ``MhcSmallCoefficientKernel``'s K slices, BF16 weight parts (3 sum exactly) and warps per CTA.
 SMALL_SLICES, SMALL_PARTS, SMALL_WARPS = 32, 3, 8
 
@@ -2634,8 +2884,58 @@ def _compile_coefficients(hidden: int, sinkhorn_iters: int):
     return fn
 
 
-def coefficients_compiled(hidden: int, sinkhorn_iters: int) -> bool:
+@functools.cache
+def _compile_coefficient_mix(hidden: int):
+    tokens = cute.sym_int()
+    fn = cute.compile(
+        MhcCoefficientMixKernel(hidden, 1),
+        _mat(cutlass.BFloat16, tokens, MULT, hidden),
+        _mat(Int32, CLUSTER, MULT * (hidden // CLUSTER) // 16, 32, 12),
+        _mat(Float32, tokens, CLUSTER, PART),
+        Int32(0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
+    _COMPILED.add(("coefficient_mix", hidden))
+    return fn
+
+
+@functools.cache
+def _compile_coefficient_finalize(hidden: int, sinkhorn_iters: int):
+    tokens = cute.sym_int()
+    fn = cute.compile(
+        MhcCoefficientFinalizeKernel(hidden, sinkhorn_iters),
+        _mat(Float32, tokens, CLUSTER, PART),
+        _mat(Float32, 3),
+        _mat(Float32, MIXES),
+        _mat(Float32, tokens, MULT),
+        _mat(Float32, tokens, MULT),
+        _mat(Float32, tokens, MULT * MULT),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Int32(0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
+    _COMPILED.add(("coefficient_finalize", hidden, sinkhorn_iters))
+    return fn
+
+
+def _wide_coefficients(wide: Optional[bool]) -> bool:
+    # The mixer + finalizer pair holds fewer SMs for less time than the one-launch kernel on SM107.
+    return get_sm_version() == 107 if wide is None else wide
+
+
+def coefficients_compiled(hidden: int, sinkhorn_iters: int, wide: Optional[bool] = None) -> bool:
     """Whether ``mhc_coefficients`` is compiled for this variant (not allowed inside graph capture)."""
+    if _wide_coefficients(wide):
+        return ("coefficient_mix", hidden) in _COMPILED and (
+            "coefficient_finalize",
+            hidden,
+            sinkhorn_iters,
+        ) in _COMPILED
     return ("coefficients", hidden, sinkhorn_iters) in _COMPILED
 
 
@@ -2656,12 +2956,14 @@ def mhc_coefficients(
     post_mult,
     sinkhorn_iters,
     counters,
+    wide: Optional[bool] = None,
 ):
     """``(pre, post, comb)`` of a boundary from its BF16 residual ``[B, 4, hidden]`` alone.
 
     One launch of ``MhcCoefficientKernel``, bit for bit the coefficients of the stream boundary
     (``MhcStreamKernel`` + ``MhcFinalizeKernel``) of the same residual. ``counters`` is
-    ``coefficient_counters``'s.
+    ``coefficient_counters``'s. ``wide`` (default: on SM107) launches ``MhcCoefficientMixKernel``
+    and ``MhcCoefficientFinalizeKernel`` instead, for the same values; they leave ``counters`` alone.
     """
     tokens, mult, hidden = residual.shape
     assert 0 < tokens <= 8 * counters.numel()
@@ -2669,6 +2971,25 @@ def mhc_coefficients(
     pre, post = torch.empty(2, tokens, mult, dtype=torch.float32, device=dev)
     comb = torch.empty(tokens, mult * mult, dtype=torch.float32, device=dev)
     partials = torch.empty(tokens, CLUSTER, PART, dtype=torch.float32, device=dev)
+    if _wide_coefficients(wide):
+        groups = ceil_div(tokens, 8)
+        _compile_coefficient_mix(hidden)(
+            residual, weight, partials, ceil_div(groups, MIX_WARPS * MIX_GROUPS)
+        )
+        _compile_coefficient_finalize(hidden, sinkhorn_iters)(
+            partials,
+            scale,
+            base,
+            pre,
+            post,
+            comb,
+            rms_eps,
+            hc_eps,
+            sinkhorn_eps,
+            post_mult,
+            ceil_div(groups, FIN_WARPS),
+        )
+        return pre, post, comb
     _compile_coefficients(hidden, sinkhorn_iters)(
         residual,
         weight,

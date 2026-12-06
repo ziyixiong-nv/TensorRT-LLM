@@ -661,21 +661,34 @@ default multi-rank path primes its adaptive buckets with zero-token launches.
 
 `shared_expert.py` owns the fused shared expert's weight layout and MXFP8 input buffers.
 
-With `moe_config.megamoe_fuse_shared_expert` on SM100/SM103 under attention DP with MoE TP 1
+With `moe_config.megamoe_fuse_shared_expert` on SM100/SM103/SM107 under attention DP with MoE TP 1
 for DeepSeek-V4 models (one shared expert, FP8 block-scale weights with power-of-two scales, bf16
 combine, plain SwiGLU), `TrtllmCutedslMegaMoeNvfp4Impl.fuse_shared_expert` takes
 the shared `GatedMLP`'s weights and the persistent kernel runs the shared expert
 as extra MXFP8 work tiles: gate/up tiles before the routed tiles (they need only
 local tokens), down tiles after them; `TopkReduce` adds the shared output in
-FP32. The DeepSeek-V4 route + quantize launch also writes the MXFP8 input.
+FP32. On SM100/SM103 the DeepSeek-V4 route + quantize launch also writes the MXFP8
+input; on SM107 the generation-phase kernel quantizes it in a launch of its own
+between the token dispatch and MegaMoE (`shared_input_quant.py`).
 `fuse_megamoe_shared_experts` (modeling_deepseekv4.py) calls it once for the
 target's, the one-model MTP and the draft's layers, which fuse all or none,
 before the Linear transforms and drops the `GatedMLP`; `DeepseekV4MoE` then
 skips the shared expert and the add. Fused and
 unfused kernels of one bucket share its symmetric workspace, whose barrier fence
 cannot switch between them inside a CUDA graph, so every MEGAMOE_CUTEDSL MoE of a
-process takes the same path (drafters inherit the field). Anything else keeps the
+process takes the same path (drafters inherit the field). On SM107 only the
+generation-phase kernel carries the shared expert: every launch bucket must build
+it (buckets are padded to its row alignment), the launch ladder must reach 256
+tokens per rank (below that the side-stream shared expert hides behind MegaMoE),
+and per-layer dynamic EPLB helper slots keep it separate. Anything else keeps the
 separate shared expert.
+
+Under attention DP, `run_moe(do_finalize=False)` leaves the top-k sum to the caller: on SM100/SM103 as
+`MegaMoeUnreduced` (the rows before the sum); on SM107 without a fused shared expert as `MegaMoePolledRows`, where the
+generation-phase launch skips its standalone polled reduce and its consumer polls, sums and clears the combine plane
+with that reduce's arithmetic (other buckets hand back the reduced output as a one-row `MegaMoeUnreduced`).
+DeepSeek-V4's next mHC split boundary (`mhc_post_collapse_norm`) consumes either; `finalize()` serves any other
+consumer.
 
 ### Rubin MXFP8 fused FC12 (`moe/kernels/rubin/`)
 
@@ -1519,7 +1532,7 @@ set wrong has a test that catches it:
   the previous expert's values after a migration, with no error; extend
   `tests/unittest/_torch/moe/test_w4a16_nvfp4_eplb.py` for a new one.
 - `FUSED_COMM` backends call the EPLB statistic update with `ignore_allreduce=False`: the fused kernel has no side channel for an external statistics gather, so the load balancer runs its own EP-wide AllReduce, on its auxiliary stream under multi-stream (CUDA graph warm-up and capture) and inline otherwise. The fused kernel launch waits for it (`wait_for_statistic_allreduce`), in eager forwards and captured graphs alike, because the fused kernel fills the GPU and synchronizes across ranks inside the kernel: run alongside the AllReduce, which of the two kernels becomes resident first can differ between ranks and every rank hangs. For any backend `FusedCommMoEScheduler` waits right before `run_moe`, so routing overlaps the AllReduce, and so does quantization where the scheduler runs `quantize_input`. `MegaMoEDeepGemm` keeps that wait; under `supports_fused_prepare` its quantization moves into `run_moe` (`megamoe_prepare`, after the wait), so only routing overlaps. A backend that declares `takes_before_launch` (only `TrtllmCutedslMegaMoeNvfp4Impl`) gets the wait as `MoERunContext.before_launch` and issues it after its route and activation staging and before its first fused launch, bucket priming included: routing, the activation quantization (the scheduler's `quantize_input`, or the one-launch staging under `supports_fused_prepare`) and the staging all overlap the AllReduce.
-- Warmup expert placement (`MoeLoadBalancerConfig.warmup_placement`, standard mode only; `moe_warmup_placement.py`) learns the placement of the static balancer layers from the live rows of real requests: each round swaps at most `max_moved_fraction` of a layer's slots between heavy and light ranks and moves their per-slot tensors GPU to GPU in place (captured CUDA graphs stay valid); the placement freezes after `max_migrations` rounds. With extra slots (`num_slots > num_experts`) a layer keeps copies of experts, which hold the same bytes, so outputs are unchanged; each round also moves the copies towards hot experts (cold experts take the extra slots a layer does not need). A backend that `counts_routes` adds the picks in its routing launch; otherwise the schedulers issue a separate count launch. Only a backend that implements `on_expert_placement_changed` is re-placed: `TrtllmCutedslMegaMoeNvfp4Impl` applies a static placement itself (`maps_expert_slots`), so `FusedCommMoEScheduler` hands it expert ids and its route + quantize launch writes slots into the launch bucket. Layers on other backends keep their configured placement, and a model whose MoE layers all run other backends is rejected at load.
+- Warmup expert placement (`MoeLoadBalancerConfig.warmup_placement`, standard mode only; `moe_warmup_placement.py`) learns the placement of the static balancer layers from the live rows of real requests: each round swaps at most `max_moved_fraction` of a layer's slots between heavy and light ranks and moves their per-slot tensors GPU to GPU in place (captured CUDA graphs stay valid); the placement freezes after `max_migrations` rounds. With extra slots (`num_slots > num_experts`) a layer keeps copies of experts, which hold the same bytes, so outputs are unchanged; each round also moves the copies towards hot experts (cold experts take the extra slots a layer does not need). A backend that `counts_routes` adds the picks in its routing launch; otherwise the schedulers issue a separate count launch. Only a backend that implements `on_expert_placement_changed` is re-placed: `TrtllmCutedslMegaMoeNvfp4Impl` applies a static placement itself (`maps_expert_slots`), so `FusedCommMoEScheduler` hands it expert ids and its route + quantize launch writes slots into the launch bucket. `TrtllmCutedslFusedFc12Nvfp4Impl` (context servers, `ExternalCommMoEScheduler`) is re-placed too: it routes through the balancer's slot table, which the controller rewrites in place. Under a static balancer the external scheduler keeps the router's ready-made top-k (`RouterTopK`), maps its ids through the slot table and counts them without the zero-logit row filter. Layers on other backends keep their configured placement, and a model whose MoE layers all run other backends is rejected at load.
 - A MegaMoE CuteDSL launch stages its routes under the forward's live-row word (see [Fused-comm execution flow](#fused-comm-execution-flow-megamoe-style)): a new launch over part of a forward (another split, a model fast path) must enter `live_rows.part_of_the_forward()`, or it drops real rows.
 - Per-layer dynamic EPLB uses `MoeConfig.load_balancer.mode=per_layer_dynamic` with
   `num_slots` greater than the model expert count. Backend resolution selects

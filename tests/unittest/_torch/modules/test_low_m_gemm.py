@@ -713,9 +713,40 @@ def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
+@_skip_no_lowm_fp8
+@torch.inference_mode()
+@pytest.mark.parametrize("m", [24])
+def test_fp8_lowm_two_tiles_above_16_rows_bitwise(m):
+    """Two 8-column tiles per CTA above 16 rows give the one-tile bits (MXFP8 and grouped RoPE GEMMs)."""
+    g = torch.Generator(device="cuda").manual_seed(m)
+    n, k = 4096, 1280
+    w = (torch.randn(n, k, device="cuda", generator=g) * 0.5).to(torch.float8_e4m3fn)
+    s = torch.randint(110, 125, (n, k // 32), device="cuda", dtype=torch.uint8, generator=g)
+    x = torch.randn(m, k, device="cuda", generator=g).to(torch.bfloat16)
+    one = mxfp8_lowm_linear(x, w, s, n_tiles=1)
+    assert torch.equal(
+        mxfp8_lowm_linear(x, w, s, n_tiles=2).view(torch.int16), one.view(torch.int16)
+    )
+
+    groups, rank, head_dim, heads = 2, 1024, 512, 8
+    depth = heads * head_dim
+    wa = (torch.randn(groups * rank, depth, device="cuda", generator=g) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    sa = torch.exp2(
+        torch.randint(-12, -4, (groups * rank // 128, depth // 128), device="cuda", generator=g)
+    ).float()
+    xa = torch.randn(m, groups * depth, device="cuda", generator=g).to(torch.bfloat16)
+    positions = torch.randint(0, 4096, (m,), device="cuda", dtype=torch.int32, generator=g)
+    rope = (positions, torch.randn(4096, 2, 32, device="cuda", generator=g), head_dim)
+    one = fp8_grouped_lowm(xa, wa, sa, rank, inverse_rope=rope, n_tiles=1)
+    two = fp8_grouped_lowm(xa, wa, sa, rank, inverse_rope=rope, n_tiles=2)
+    assert torch.equal(two.view(torch.int16), one.view(torch.int16))
+
+
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not (is_blackwell_datacenter() or get_sm_version() == 107),
-    reason="the fused shared expert requires SM100, SM103 or SM107",
+    not torch.cuda.is_available() or not is_sm_100f(),
+    reason="the shared expert stores the SwiGLU on the SM100 family",
 )
 @torch.inference_mode()
 @pytest.mark.parametrize("m", [8, 9] if get_sm_version() == 107 else [6])

@@ -26,8 +26,8 @@ stay valid. A placement only changes which EP rank computes an expert.
 
 The counters see the live rows of real requests only (``set_live_rows``: no attention-DP dummies or
 CUDA-graph padding); with ``min_pos`` only the generation rows of requests that have produced at
-least that many tokens, since early decode positions route unlike the rest of a response. Rows whose
-router logits are all zero never count.
+least that many tokens, since early decode positions route unlike the rest of a response. Rows routed
+from all-zero logits never count; a router top-k counts by the bound and mask.
 
 A swap is taken only if it lowers the heavier of its two ranks by more than ``min_gain`` of the
 mean rank, and a round moves at most ``max_moved_fraction`` of a layer's slots: successive rounds
@@ -55,8 +55,8 @@ the main pass. Such a layer is learned from the default contiguous placement, in
 ``"main"`` layer past the target's decoder layers (an MTP draft layer, whose draft steps feed other
 rows than the main pass) keeps its configured placement.
 
-Only backends that implement ``on_expert_placement_changed`` (MegaMoE) are re-placed: another
-backend may keep expert-indexed state outside the per-slot tensors this controller moves.
+Only backends that implement ``on_expert_placement_changed`` (MegaMoE, fused FC12) are re-placed:
+another backend may keep expert-indexed state outside the per-slot tensors this controller moves.
 """
 
 from __future__ import annotations
@@ -298,23 +298,30 @@ def _replica_excess(
     return float((rl.max() - mean) / mean) if mean > 0 else 0.0
 
 
+# A copy above this share of a mean rank leaves the rest of its rank's slots too little room to pack.
+_MAX_COPY_SHARE = 0.7
+
+
 def target_copies(lam: np.ndarray, weight: _Weight, ep_size: int, total_slots: int) -> np.ndarray:
     """Copies per expert of a layer with extra slots: the expert with the heaviest copy gets one more
-    while that lowers max(mean rank load, heaviest copy); the slots left over hold second copies of
-    the coldest experts, which are rarely active. Deterministic."""
+    while that lowers max(mean rank load, heaviest copy) or that copy exceeds ``_MAX_COPY_SHARE`` of
+    a mean rank; the slots left over hold second copies of the coldest experts, which are rarely
+    active. Deterministic."""
     lam = np.asarray(lam, dtype=np.float64)
     copies = np.ones(lam.size, dtype=np.int64)
-    per_copy = np.asarray(weight(lam), dtype=np.float64)
+    # A copy: the lpt weight returns lam itself, which the caller plans on after this.
+    per_copy = np.array(weight(lam), dtype=np.float64)
     total = float(per_copy.sum())
     bound = max(total / ep_size, float(per_copy.max()))
     for _ in range(total_slots - lam.size):
         h = int(np.argmax(np.where(copies < ep_size, per_copy, -np.inf)))
+        heavy = per_copy[h] > _MAX_COPY_SHARE * total / ep_size
         split = float(weight(lam[h] / (copies[h] + 1)))
         new_total = total + split * (copies[h] + 1) - per_copy[h] * copies[h]
         kept = per_copy[h]
         per_copy[h] = split
         new_bound = max(new_total / ep_size, float(per_copy.max()))
-        if new_bound >= bound:
+        if new_bound >= bound and not heavy:
             per_copy[h] = kept
             break
         copies[h] += 1
@@ -465,47 +472,50 @@ try:
         logit_stride,
         mask_len,
         TOP_K: tl.constexpr,
+        TOP_K_P2: tl.constexpr,
         NUM_EXPERTS: tl.constexpr,
-        BLOCK_E: tl.constexpr,
+        BINS: tl.constexpr,
         ROWS: tl.constexpr,
         ROW_MASK: tl.constexpr,
+        HAS_LOGITS: tl.constexpr,
     ):
         bound = tl.load(bound_ptr)
         limit = tl.where(bound >= 0, tl.minimum(bound - row_offset, num_rows), num_rows)
         limit = tl.where(tl.load(flag_ptr) != 0, limit, 0)
         row0 = tl.program_id(0) * ROWS
-        offs_e = tl.arange(0, BLOCK_E)
-        for i in tl.static_range(ROWS):
-            row = row0 + i
-            if row < limit:
-                live = True
-                if ROW_MASK:
-                    g = row + row_offset
-                    live = (g < mask_len) & (tl.load(mask_ptr + g, mask=g < mask_len, other=0) != 0)
+        if row0 < limit:
+            rows = row0 + tl.arange(0, ROWS)
+            live = rows < limit
+            if ROW_MASK:
+                g = rows + row_offset
+                live = live & (g < mask_len)
+                live = live & (tl.load(mask_ptr + g, mask=live, other=0) != 0)
+            if HAS_LOGITS:
+                offs_e = tl.arange(0, BINS)
                 lg = tl.load(
-                    logits_ptr + row * logit_stride + offs_e,
-                    mask=offs_e < NUM_EXPERTS,
+                    logits_ptr + rows[:, None] * logit_stride + offs_e[None, :],
+                    mask=live[:, None] & (offs_e[None, :] < NUM_EXPERTS),
                     other=0.0,
                 )
-                live = live & (tl.max(tl.abs(lg.to(tl.float32)), axis=0) > 0.0)
-                if live:
-                    for k in tl.static_range(TOP_K):
-                        e = tl.load(ids_ptr + row * TOP_K + k)
-                        if (e >= 0) & (e < NUM_EXPERTS):
-                            tl.atomic_add(hist_ptr + e, 1)
+                live = live & (tl.max(tl.abs(lg.to(tl.float32)), axis=1) > 0.0)
+            ks = tl.arange(0, TOP_K_P2)
+            take = live[:, None] & (ks[None, :] < TOP_K)
+            e = tl.load(ids_ptr + rows[:, None] * TOP_K + ks[None, :], mask=take, other=-1)
+            # Picks that do not count land in the spare last bin, which is never added.
+            e = tl.where(take & (e >= 0) & (e < NUM_EXPERTS), e, BINS - 1)
+            counts = tl.histogram(tl.reshape(e, (ROWS * TOP_K_P2,)), BINS)
+            bins = tl.arange(0, BINS)
+            tl.atomic_add(hist_ptr + bins, counts, mask=(bins < NUM_EXPERTS) & (counts > 0))
 
 except ImportError:  # pragma: no cover - CPU-only environments
     triton = None
 
 
 def count_routing(
-    expert_ids: torch.Tensor, counters: RouteCounters, router_logits: torch.Tensor
+    expert_ids: torch.Tensor, counters: RouteCounters, router_logits: Optional[torch.Tensor]
 ) -> None:
-    """Add the expert picks of the live rows of ``expert_ids`` [rows, top_k] to ``counters.hist``.
-
-    Row ``i`` (row ``counters.row_offset + i`` of the forward) counts while the flag is set, the row
-    is below the live-row bound, its mask byte is set (with a mask) and its logits are not all zero.
-    One launch; inside a CUDA graph it exits after one load once the flag is cleared."""
+    """Add the picks of ``expert_ids`` rows below the live-row bound (and set in the mask, and with
+    some non-zero ``router_logits`` when given) to ``counters.hist``; one launch, off once frozen."""
     rows, top_k = expert_ids.shape
     if rows == 0:
         return
@@ -514,23 +524,26 @@ def count_routing(
     if ids.dtype != torch.int32 or not ids.is_contiguous():
         ids = ids.to(torch.int32).contiguous()
     mask = counters.mask
-    rows_per_prog = 16
+    # A program histograms its rows' picks and adds them in one vector atomic; logits rows are wide.
+    rows_per_prog = 16 if router_logits is not None else 128
     _count_kernel[(triton.cdiv(rows, rows_per_prog),)](
         ids,
-        router_logits,
+        router_logits if router_logits is not None else ids,
         counters.hist,
         counters.flag,
         counters.bound,
         mask if mask is not None else ids,
         rows,
         int(counters.row_offset),
-        router_logits.stride(0),
+        router_logits.stride(0) if router_logits is not None else 0,
         mask.numel() if mask is not None else 0,
         TOP_K=top_k,
+        TOP_K_P2=triton.next_power_of_2(top_k),
         NUM_EXPERTS=num_experts,
-        BLOCK_E=triton.next_power_of_2(num_experts),
+        BINS=triton.next_power_of_2(num_experts + 1),
         ROWS=rows_per_prog,
         ROW_MASK=mask is not None,
+        HAS_LOGITS=router_logits is not None,
     )
 
 
@@ -700,7 +713,8 @@ class WarmupPlacementController:
         if not supported.any():
             raise ValueError(
                 f"{_LOG} re-places experts only on MoE backends that implement "
-                f"on_expert_placement_changed (MEGAMOE_CUTEDSL); the MoE layers run {refused}"
+                f"on_expert_placement_changed (MEGAMOE_CUTEDSL, CUTEDSL_FC12); the MoE layers run "
+                f"{refused}"
             )
         if refused:
             for layer in self.layers:

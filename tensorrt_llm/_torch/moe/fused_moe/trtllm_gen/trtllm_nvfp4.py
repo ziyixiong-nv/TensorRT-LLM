@@ -124,6 +124,9 @@ class TrtllmTrtllmGenNvfp4Impl(TRTLLMGenNvfp4Base):
             return False, {}
         dynamic_ep = getattr(self, "dynamic_ep", None)
         if dynamic_ep is not None:
+            # Larger calls run the static slot range, routed in the runner.
+            if rows > ROUTING_TABLES_MAX_TOKENS:
+                return False, {}
             return True, {"dynamic_ep": (dynamic_ep[2], dynamic_ep[3])}
         return True, {"local_experts": local_experts}
 

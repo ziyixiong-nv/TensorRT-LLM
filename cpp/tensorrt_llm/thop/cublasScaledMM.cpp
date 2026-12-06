@@ -23,6 +23,9 @@
 #include "tensorrt_llm/thop/outputTensor.h"
 #include "tensorrt_llm/thop/thUtils.h"
 #include "userbuffersTensor.h"
+#include <ATen/cuda/CUDAContext.h>
+#include <algorithm>
+#include <array>
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 #include <cuda.h>
@@ -32,6 +35,7 @@
 #include <optional>
 #include <torch/extension.h>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 
 using torch::Tensor;
@@ -548,6 +552,316 @@ Tensor cublas_mm(Tensor const& mat_a, Tensor const& mat_b, std::optional<at::Ten
     return cublas_mm_out(mat_a, mat_b, bias, out);
 }
 
+namespace
+{
+
+// The config ids that identify a cuBLASLt algo (set_algo_attr's order, then the inner shape).
+constexpr std::array<cublasLtMatmulAlgoConfigAttributes_t, 9> kAlgoConfigIds
+    = {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+        CUBLASLT_ALGO_CONFIG_SPLITK_NUM, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+        CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID};
+
+std::optional<int64_t> getAlgoConfigId(cublasLtMatmulAlgo_t const& algo, cublasLtMatmulAlgoConfigAttributes_t attr)
+{
+    size_t size = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, nullptr, 0, &size) != CUBLAS_STATUS_SUCCESS)
+    {
+        return std::nullopt;
+    }
+    if (size == sizeof(uint16_t))
+    {
+        uint16_t value = 0;
+        return cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &value, size, &size) == CUBLAS_STATUS_SUCCESS
+            ? std::optional<int64_t>(value)
+            : std::nullopt;
+    }
+    int32_t value = 0;
+    return size == sizeof(value)
+            && cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &value, size, &size) == CUBLAS_STATUS_SUCCESS
+        ? std::optional<int64_t>(value)
+        : std::nullopt;
+}
+
+template <typename T>
+bool setAlgoConfigId(cublasLtMatmulAlgo_t& algo, cublasLtMatmulAlgoConfigAttributes_t attr, int64_t id)
+{
+    T const value = static_cast<T>(id);
+    return cublasLtMatmulAlgoConfigSetAttribute(&algo, attr, &value, sizeof(value)) == CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+std::optional<T> getAlgoCap(cublasLtMatmulAlgo_t const& algo, cublasLtMatmulAlgoCapAttributes_t attr)
+{
+    T value{};
+    size_t written = 0;
+    return cublasLtMatmulAlgoCapGetAttribute(&algo, attr, &value, sizeof(value), &written) == CUBLAS_STATUS_SUCCESS
+        ? std::optional<T>(value)
+        : std::nullopt;
+}
+
+// Whether id is 0 (undefined) or one of the algo's uint32 ids of an array capability.
+bool algoCapListHas(cublasLtMatmulAlgo_t const& algo, cublasLtMatmulAlgoCapAttributes_t attr, int64_t id)
+{
+    if (id == 0)
+    {
+        return true;
+    }
+    size_t bytes = 0;
+    if (id < 0 || id > 0xFFFFFFFFLL
+        || cublasLtMatmulAlgoCapGetAttribute(&algo, attr, nullptr, 0, &bytes) != CUBLAS_STATUS_SUCCESS)
+    {
+        return false;
+    }
+    std::vector<uint32_t> ids(bytes / sizeof(uint32_t));
+    if (ids.empty())
+    {
+        return false;
+    }
+    return cublasLtMatmulAlgoCapGetAttribute(&algo, attr, ids.data(), ids.size() * sizeof(uint32_t), &bytes)
+        == CUBLAS_STATUS_SUCCESS
+        && std::find(ids.begin(), ids.end(), static_cast<uint32_t>(id)) != ids.end();
+}
+
+// Whether config ids (tile, stages, split-K, reduction, swizzle, custom option, cluster, inner shape) are within the
+// capabilities of the initialized algo: cublasLtMatmulAlgoCheck does not range-check every id.
+bool algoCapsAllow(cublasLtMatmulAlgo_t const& algo, int64_t const* ids, int64_t innerShape)
+{
+    auto const splitK = getAlgoCap<int32_t>(algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT);
+    auto const reductions = getAlgoCap<uint32_t>(algo, CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK);
+    auto const swizzling = getAlgoCap<uint32_t>(algo, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT);
+    auto const customMax = getAlgoCap<int32_t>(algo, CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX);
+    return splitK && reductions && swizzling && customMax && algoCapListHas(algo, CUBLASLT_ALGO_CAP_TILE_IDS, ids[0])
+        && algoCapListHas(algo, CUBLASLT_ALGO_CAP_STAGES_IDS, ids[1]) && ids[2] >= 0 && (ids[2] <= 1 || *splitK != 0)
+        && ids[2] <= 0x7FFFFFFFLL && ids[3] >= 0 && ids[3] <= 0xFFFFFFFFLL
+        && (static_cast<uint64_t>(ids[3]) & ~static_cast<uint64_t>(*reductions)) == 0 && ids[4] >= 0
+        && ids[4] <= static_cast<int64_t>(*swizzling) && ids[5] >= 0 && ids[5] <= *customMax && ids[6] >= 0
+        && ids[6] < CUBLASLT_CLUSTER_SHAPE_END && innerShape >= 0 && innerShape < CUBLASLT_MATMUL_INNER_SHAPE_END;
+}
+
+// This thread's cuBLASLt handle on the current device, kept alive for the thread's lifetime.
+cublasLtHandle_t threadCublasLtHandle()
+{
+    thread_local std::unordered_map<int, std::shared_ptr<cublasLtHandle_t>> handles;
+    auto& handle = handles[at::cuda::current_device()];
+    if (!handle)
+    {
+        handle = getCublasLtHandle();
+    }
+    return *handle;
+}
+
+using MatmulDesc = std::unique_ptr<std::remove_pointer_t<cublasLtMatmulDesc_t>, decltype(&cublasLtMatmulDescDestroy)>;
+using MatrixLayout
+    = std::unique_ptr<std::remove_pointer_t<cublasLtMatrixLayout_t>, decltype(&cublasLtMatrixLayoutDestroy)>;
+
+MatrixLayout makeLayout(cudaDataType_t type, int64_t rows, int64_t cols, int64_t ld)
+{
+    cublasLtMatrixLayout_t layout = nullptr;
+    check_cuda_error(cublasLtMatrixLayoutCreate(&layout, type, rows, cols, ld));
+    return MatrixLayout(layout, &cublasLtMatrixLayoutDestroy);
+}
+
+// One problem's descriptors and algo: out[M, N] = x[M, K] @ w[N, K]^T with BF16 inputs and FP32 accumulation, as
+// the column-major D(N x M) = W^T X. The algo is the tactic's when this cuBLAS accepts it, else the heuristic's best.
+class Bf16GemmPlan
+{
+public:
+    // dims = {M, N, K, ldx, ldw, ldo}; tactic = {} or {SM count target, 8 or 9 config ids}.
+    Bf16GemmPlan(
+        cublasLtHandle_t handle, std::array<int64_t, 6> const& dims, bool outFp32, std::vector<int64_t> const& tactic)
+        : mOp(nullptr, &cublasLtMatmulDescDestroy)
+        , mA(makeLayout(CUDA_R_16BF, dims[2], dims[1], dims[4]))
+        , mB(makeLayout(CUDA_R_16BF, dims[2], dims[0], dims[3]))
+        , mD(makeLayout(outFp32 ? CUDA_R_32F : CUDA_R_16BF, dims[1], dims[0], dims[5]))
+        , mOutType(outFp32 ? CUDA_R_32F : CUDA_R_16BF)
+    {
+        cublasLtMatmulDesc_t op = nullptr;
+        check_cuda_error(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        mOp.reset(op);
+        cublasOperation_t const transA = CUBLAS_OP_T;
+        cublasOperation_t const transB = CUBLAS_OP_N;
+        check_cuda_error(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
+        check_cuda_error(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
+        if (!tactic.empty() && tactic[0] > 0)
+        {
+            int32_t const target = static_cast<int32_t>(tactic[0]);
+            check_cuda_error(
+                cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET, &target, sizeof(target)));
+        }
+        mHasAlgo = !tactic.empty() && algoFromIds(handle, tactic.data() + 1, tactic.size() - 1);
+        mRejected = !tactic.empty() && !mHasAlgo;
+        if (!mHasAlgo)
+        {
+            auto const best = heuristics(handle, 1);
+            mHasAlgo = !best.empty();
+            if (mHasAlgo)
+            {
+                mAlgo = best.front().algo;
+            }
+        }
+    }
+
+    bool rejected() const
+    {
+        return mRejected;
+    }
+
+    // Config ids of the heuristic's algos that fit the workspace, best first: one row per algo.
+    Tensor heuristicIds(cublasLtHandle_t handle, int maxAlgos) const
+    {
+        std::vector<int64_t> ids;
+        for (auto const& result : heuristics(handle, maxAlgos))
+        {
+            std::vector<int64_t> row;
+            for (auto attr : kAlgoConfigIds)
+            {
+                if (auto const id = getAlgoConfigId(result.algo, attr))
+                {
+                    row.push_back(*id);
+                }
+            }
+            if (row.size() == kAlgoConfigIds.size())
+            {
+                ids.insert(ids.end(), row.begin(), row.end());
+            }
+        }
+        int64_t const rows = static_cast<int64_t>(ids.size() / kAlgoConfigIds.size());
+        return torch::tensor(ids, torch::kLong).view({rows, static_cast<int64_t>(kAlgoConfigIds.size())});
+    }
+
+    void run(cublasLtHandle_t handle, Tensor const& x, Tensor const& w, Tensor& out) const
+    {
+        auto const stream = at::cuda::getCurrentCUDAStream(x.get_device());
+        auto const& workspace = getWorkspaceTensor(x.device(), stream.stream());
+        float const alpha = 1.F;
+        float const beta = 0.F;
+        check_cuda_error(cublasLtMatmul(handle, mOp.get(), &alpha, w.data_ptr(), mA.get(), x.data_ptr(), mB.get(),
+            &beta, out.data_ptr(), mD.get(), out.data_ptr(), mD.get(), mHasAlgo ? &mAlgo : nullptr,
+            workspace.data_ptr(), CUBLAS_WORKSPACE_SIZE, stream.stream()));
+    }
+
+private:
+    std::vector<cublasLtMatmulHeuristicResult_t> heuristics(cublasLtHandle_t handle, int maxAlgos) const
+    {
+        cublasLtMatmulPreference_t pref = nullptr;
+        check_cuda_error(cublasLtMatmulPreferenceCreate(&pref));
+        uint64_t const workspaceBytes = CUBLAS_WORKSPACE_SIZE;
+        cublasStatus_t status = cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspaceBytes, sizeof(workspaceBytes));
+        std::vector<cublasLtMatmulHeuristicResult_t> results(maxAlgos);
+        int found = 0;
+        if (status == CUBLAS_STATUS_SUCCESS)
+        {
+            status = cublasLtMatmulAlgoGetHeuristic(
+                handle, mOp.get(), mA.get(), mB.get(), mD.get(), mD.get(), pref, maxAlgos, results.data(), &found);
+        }
+        cublasLtMatmulPreferenceDestroy(pref);
+        results.resize(status == CUBLAS_STATUS_SUCCESS ? found : 0);
+        results.erase(std::remove_if(results.begin(), results.end(),
+                          [](auto const& result) { return result.state != CUBLAS_STATUS_SUCCESS; }),
+            results.end());
+        return results;
+    }
+
+    // The algo of config ids (the inner shape is undefined when omitted), if this cuBLAS accepts it here.
+    bool algoFromIds(cublasLtHandle_t handle, int64_t const* ids, size_t count)
+    {
+        if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16BF, CUDA_R_16BF, mOutType, mOutType,
+                static_cast<int>(ids[0]), &mAlgo)
+            != CUBLAS_STATUS_SUCCESS)
+        {
+            return false;
+        }
+        int64_t const innerShape = count > 8 ? ids[8] : static_cast<int64_t>(CUBLASLT_MATMUL_INNER_SHAPE_UNDEFINED);
+        if (!algoCapsAllow(mAlgo, ids + 1, innerShape))
+        {
+            return false;
+        }
+        bool const set = setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_TILE_ID, ids[1])
+            && setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_STAGES_ID, ids[2])
+            && setAlgoConfigId<int32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, ids[3])
+            && setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, ids[4])
+            && setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, ids[5])
+            && setAlgoConfigId<uint32_t>(mAlgo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, ids[6])
+            && setAlgoConfigId<uint16_t>(mAlgo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, ids[7])
+            && setAlgoConfigId<uint16_t>(mAlgo, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, innerShape);
+        cublasLtMatmulHeuristicResult_t result{};
+        return set
+            && cublasLtMatmulAlgoCheck(handle, mOp.get(), mA.get(), mB.get(), mD.get(), mD.get(), &mAlgo, &result)
+            == CUBLAS_STATUS_SUCCESS
+            && result.state == CUBLAS_STATUS_SUCCESS && result.workspaceSize <= CUBLAS_WORKSPACE_SIZE;
+    }
+
+    MatmulDesc mOp;
+    MatrixLayout mA;
+    MatrixLayout mB;
+    MatrixLayout mD;
+    cudaDataType_t mOutType;
+    cublasLtMatmulAlgo_t mAlgo{};
+    bool mHasAlgo = false;
+    bool mRejected = false;
+};
+
+std::array<int64_t, 6> checkedBf16GemmDims(Tensor const& x, Tensor const& w, Tensor const& out)
+{
+    CHECK_TH_CUDA(x);
+    CHECK_TH_CUDA(w);
+    CHECK_TH_CUDA(out);
+    TORCH_CHECK(x.dim() == 2 && w.dim() == 2 && out.dim() == 2, "cublaslt_bf16_gemm takes 2-D tensors");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kBFloat16, "BF16 inputs expected");
+    TORCH_CHECK(out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat, "BF16 or FP32 output expected");
+    TORCH_CHECK(x.size(1) == w.size(1) && out.size(0) == x.size(0) && out.size(1) == w.size(0), "shape mismatch");
+    TORCH_CHECK(x.stride(1) == 1 && w.stride(1) == 1 && out.stride(1) == 1, "rows need a unit inner stride");
+    return {x.size(0), w.size(0), x.size(1), x.stride(0), w.stride(0), out.stride(0)};
+}
+
+} // namespace
+
+// BF16 out = x @ w^T on cuBLASLt with a chosen algo. A tactic is an SM count target (0: none) followed by the algo's
+// config ids as get_tactics lists them; an empty tactic, or ids this cuBLAS rejects, runs the heuristic's best.
+class CublasLtBf16GemmRunner : public torch::CustomClassHolder
+{
+public:
+    // [algos, 9] config ids of the heuristic's algos for this problem, best first.
+    Tensor getTactics(Tensor const& x, Tensor const& w, Tensor const& out) const
+    {
+        at::cuda::CUDAGuard deviceGuard(x.device());
+        auto const dims = checkedBf16GemmDims(x, w, out);
+        cublasLtHandle_t const handle = threadCublasLtHandle();
+        return Bf16GemmPlan(handle, dims, out.scalar_type() == at::kFloat, {}).heuristicIds(handle, kMaxHeuristicAlgos);
+    }
+
+    void runGemm(Tensor const& x, Tensor const& w, Tensor out, std::vector<int64_t> const& tactic) const
+    {
+        TORCH_CHECK(tactic.empty() || tactic.size() == 9 || tactic.size() == 10,
+            "a cublaslt_bf16_gemm tactic is an SM count target and 8 or 9 algo config ids");
+        at::cuda::CUDAGuard deviceGuard(x.device());
+        auto const dims = checkedBf16GemmDims(x, w, out);
+        bool const outFp32 = out.scalar_type() == at::kFloat;
+        cublasLtHandle_t const handle = threadCublasLtHandle();
+        // Plans are built once per thread, problem and tactic.
+        thread_local std::map<std::vector<int64_t>, std::unique_ptr<Bf16GemmPlan>> plans;
+        std::vector<int64_t> key{x.get_device(), dims[0], dims[1], dims[2], dims[3], dims[4], dims[5], outFp32};
+        key.insert(key.end(), tactic.begin(), tactic.end());
+        auto& plan = plans[key];
+        if (!plan)
+        {
+            plan = std::make_unique<Bf16GemmPlan>(handle, dims, outFp32, tactic);
+            if (plan->rejected())
+            {
+                TLLM_LOG_WARNING(
+                    "cublaslt_bf16_gemm: this cuBLAS rejects the tactic's algo for m=%ld n=%ld k=%ld; "
+                    "running the heuristic's best",
+                    dims[0], dims[1], dims[2]);
+            }
+        }
+        plan->run(handle, x, w, out);
+    }
+
+private:
+    static constexpr int kMaxHeuristicAlgos = 8;
+};
+
 } // namespace torch_ext
 
 TRTLLM_NAMESPACE_END
@@ -561,6 +875,10 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "cublas_mm(Tensor mat_a, Tensor mat_b, Tensor? bias, ScalarType? out_dtype,"
         " int output_buffer_kind=0, int[]? group=None) -> (Tensor out)");
+    m.class_<tensorrt_llm::torch_ext::CublasLtBf16GemmRunner>("CublasLtBf16GemmRunner")
+        .def(torch::init<>())
+        .def("get_tactics", &tensorrt_llm::torch_ext::CublasLtBf16GemmRunner::getTactics)
+        .def("run_gemm", &tensorrt_llm::torch_ext::CublasLtBf16GemmRunner::runGemm);
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

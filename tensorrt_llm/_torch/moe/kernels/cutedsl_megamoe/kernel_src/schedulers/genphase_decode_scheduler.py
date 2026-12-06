@@ -90,11 +90,11 @@ Liveness relies on these kernel invariants; changing any of them needs a new arg
   K6  n_split only: each die runs at least one cluster that stays until that die's FC1 counter is exhausted (an
       n_split cluster claims its own die's FC1 first and leaves only at Done). Premise, which the kernel's host guard
       assumes and nothing checks at run time (green contexts, MPS): more CTAs than the larger die has SMs are resident
-      at once, and a cluster lies within one die. It holds when this grid and the communication grid fit on the GPU
-      (184 + 28 <= 212 SMs on the target GPU) and everything that can hold SMs when the launch starts (the previous
-      call's tail stragglers and top-k reduce, the communication grid) finishes without waiting for this launch, so
-      the whole grid becomes resident. off / expert_half do not need it: a die without clusters is drained by the
-      other die's later sources.
+      at once, and a cluster lies within one die. It holds when more of this grid than one die has SMs fits beside the
+      communication grid (on the target GPU 184 CTAs, 212 SMs, one helper and 31 pushers once the exchange CTAs leave)
+      and everything that can hold SMs when the launch starts (the previous call's tail stragglers and top-k reduce, the
+      communication grid) finishes without waiting for this launch, so the whole grid becomes resident. off /
+      expert_half do not need it: a die without clusters is drained by the other die's later sources.
   K7  TMA-A arrives on the W5 mbarrier once per unit it takes (Done included), right after ``consume_work`` and before
       any load of that unit; it never waits on it. With a late gate it arrives once per routed or
       shared unit instead, right before the load of k tile max(k_tiles - N, 0) of the unit (k tile 0 for N = 0), and

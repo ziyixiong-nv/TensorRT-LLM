@@ -40,6 +40,15 @@ _TILE_CONFIGS: tuple[_Tile, ...] = (
     ((128, 64), (1, 1)),
     ((128, 128), (1, 1)),
 )
+# SM107 only, as tactics from _SM107_PINNED_TACTIC_BASE that tuner entries pin per shape and the autotuner never
+# profiles: (tile, shared memory bytes per CTA, weights first) of K64 tiles with deeper operand pipelines than SM100's.
+# A fixed base keeps saved pins valid when the profiled tiles above change.
+_SM107_PINNED_TACTIC_BASE = 100
+_SM107_PINNED_TILE_CONFIGS: tuple[tuple[_Tile, int, bool], ...] = (
+    # DeepSeek-V4.1 Q-B. 326 KB, the SM's 328 KB less two CTAs' 1 KB reserves, still fits the q-norm before it beside
+    # each CTA; weights load after the PDL wait so they don't slow that q-norm.
+    (((256, 192), (2, 1)), 326 * 1024, False),
+)
 _COMPILED: dict = {}
 
 
@@ -62,11 +71,12 @@ class MXFP8SwapABGemmRunner(TunableRunner):
     tuning_config = TuningConfig()
     kernel_cache = _COMPILED
 
-    def __init__(self, output_dtype: torch.dtype) -> None:
+    def __init__(self, output_dtype: torch.dtype, weights_first: bool = False) -> None:
         self.output_dtype = output_dtype
+        self.weights_first = weights_first
 
-    def unique_id(self) -> tuple[torch.dtype]:
-        return (self.output_dtype,)
+    def unique_id(self) -> tuple:
+        return (self.output_dtype,) + (("weights_first",) if self.weights_first else ())
 
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
@@ -103,17 +113,36 @@ class MXFP8SwapABGemmRunner(TunableRunner):
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         valid_tactics = self.get_valid_tactics(inputs, None)
-        if not valid_tactics or (tactic != -1 and tactic not in valid_tactics):
+        pinned = tactic - _SM107_PINNED_TACTIC_BASE if isinstance(tactic, int) else -1
+        is_pinned = (
+            0 <= pinned < len(_SM107_PINNED_TILE_CONFIGS)
+            and bool(valid_tactics)
+            and torch.cuda.get_device_capability(inputs[0].device) == (10, 7)
+        )
+        if not valid_tactics or (tactic != -1 and tactic not in valid_tactics and not is_pinned):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         if tactic == -1:
             tactic = valid_tactics[0]
         act, act_scale, weight, weight_scale = inputs
+        if is_pinned:
+            tile, smem_capacity, weights_first = _SM107_PINNED_TILE_CONFIGS[pinned]
+            return mxfp8_swapab_gemm(
+                act,
+                act_scale.view(torch.uint8),
+                weight,
+                weight_scale.view(torch.uint8),
+                tile,
+                weights_first=weights_first,
+                k64=True,
+                smem_capacity=smem_capacity,
+            )
         return mxfp8_swapab_gemm(
             act,
             act_scale.view(torch.uint8),
             weight,
             weight_scale.view(torch.uint8),
             _TILE_CONFIGS[tactic],
+            weights_first=self.weights_first,
         )
 
 
@@ -123,11 +152,17 @@ def mxfp8_swapab_gemm(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     tile: _Tile,
+    weights_first: bool = False,
+    k64: bool = False,
+    smem_capacity: int | None = None,
 ) -> torch.Tensor:
     """Compute ``act[M, K] @ weight[N, K].T`` with BF16 output using a swapped GEMM.
 
     Inputs are contiguous E4M3 tensors with their swizzled UE8M0 block scales.
-    The compiled kernel must be warmed up before CUDA graph capture.
+    The compiled kernel must be warmed up before CUDA graph capture. ``weights_first``: as a
+    programmatic dependent, load the first stages' weights before waiting on the previous launch.
+    ``k64``: SM107's K64 MMA instructions (the same products, summed in other groups).
+    ``smem_capacity``: shared memory bytes per CTA the stages may fill (default SM100's).
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -155,13 +190,26 @@ def mxfp8_swapab_gemm(
         ptr(out, cutlass.BFloat16, 16),
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tiler, cluster, act.device.index)
+    key = (
+        (tiler, cluster, act.device.index)
+        + (("weights_first",) if weights_first else ())
+        + (("k64",) if k64 else ())
+        + ((smem_capacity,) if smem_capacity is not None else ())
+    )
     entry = _COMPILED.get(key)
     if entry is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Compile the swap-AB MXFP8 GEMM before CUDA graph capture")
         alpha = torch.ones(1, dtype=torch.float32, device=act.device)
-        gemm = Sm100BlockScaledPersistentDenseGemmKernel(32, tiler, cluster, False)
+        gemm = Sm100BlockScaledPersistentDenseGemmKernel(
+            32,
+            tiler,
+            cluster,
+            False,
+            weights_operand="a" if weights_first else None,
+            use_sm107_mma=k64,
+            smem_capacity=smem_capacity,
+        )
         clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
         compiled = cute.compile(
             gemm.wrapper,

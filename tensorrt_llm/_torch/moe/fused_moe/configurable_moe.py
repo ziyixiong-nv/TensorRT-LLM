@@ -464,7 +464,7 @@ class ConfigurableMoE(MoE):
         return backend_model_config
 
     def _dynamic_expert_parallelism_applies(self, model_config: ModelConfig) -> bool:
-        """Whether each call splits its experts over the two EP ranks (attention TP, SM100/SM103):
+        """Whether each call splits its experts over the two EP ranks (attention TP, SM100 family):
         an opted-in model (``moe_dynamic_ep``), batch-1 steps within ``dynamic_ep_max_rows``."""
         if not model_config.extra_attrs.get("moe_dynamic_ep", False):
             return False
@@ -482,7 +482,7 @@ class ConfigurableMoE(MoE):
             and self.num_experts % self.ep_size == 0
             and get_global_dwdp_manager() is None
             and getattr(self.routing_method, "sqrt_softplus_bias_selection", False)
-            and collect_moe_environment().sm in (100, 103)
+            and collect_moe_environment().sm in (100, 103, 107)
         )
 
     def _maybe_dynamic_expert_parallel_layout(self, model_config: ModelConfig) -> None:
@@ -854,6 +854,16 @@ class ConfigurableMoE(MoE):
         launch, which also takes them as ``RouterLogitPartials`` and sums them in order."""
         return (
             self.scheduler.routes_from_logit_partials(routing_aux)
+            and not self._enable_perfect_router
+            and not is_torch_compiling()
+        )
+
+    def routes_from_router_topk(self, routing_aux: Optional[torch.Tensor] = None) -> bool:
+        """Whether this forward takes ``routing_method.apply``'s result as ``RouterTopK`` (the router
+        GEMM's launch routed) in place of the router logits."""
+        return (
+            self.scheduler.routes_from_router_topk(routing_aux)
+            and self.routing_method.requires_separated_routing
             and not self._enable_perfect_router
             and not is_torch_compiling()
         )

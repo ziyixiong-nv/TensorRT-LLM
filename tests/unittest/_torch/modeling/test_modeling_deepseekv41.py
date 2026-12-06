@@ -3366,6 +3366,9 @@ class _Attention(nn.Module):
         self.reduce_output = reduce_output
         self.calls: list[bool] = []
 
+    def takes_mxfp8_input_for(self, rows: int) -> bool:
+        return False
+
     def forward(
         self, *, hidden_states: torch.Tensor, all_reduce_params: AllReduceParams, **kwargs: object
     ) -> torch.Tensor:
@@ -3418,6 +3421,7 @@ class _MHC(nn.Module):
         pre: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        mxfp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         post = torch.ones_like(pre)
         comb = torch.eye(residual.shape[1], device=residual.device).expand(
@@ -3578,7 +3582,7 @@ def test_decoder_forwards_attention_reduction_contract(
     residual = torch.ones((3, 4, 8), dtype=torch.bfloat16)
     pre = torch.full((3, 4, 1), 0.25)
     image_mask = torch.tensor([False, True, False])
-    metadata = SimpleNamespace(all_rank_num_tokens=[3] * tp_size)
+    metadata = SimpleNamespace(all_rank_num_tokens=[3] * tp_size, num_ctx_tokens=0)
     output = layer(
         torch.arange(3), HCState.resolved(residual, pre_mix=pre), metadata, image_mask=image_mask
     )

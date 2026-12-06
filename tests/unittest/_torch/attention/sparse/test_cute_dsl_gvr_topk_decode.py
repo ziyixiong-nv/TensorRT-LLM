@@ -29,8 +29,8 @@ from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode import (
 from tensorrt_llm._utils import get_sm_version
 
 skip_not_sm100 = pytest.mark.skipif(
-    get_sm_version() not in (100, 103),
-    reason=f"CuTe DSL GVR Top-K only supports SM 100/103, got SM {get_sm_version()}",
+    get_sm_version() not in (100, 103, 107),
+    reason=f"CuTe DSL GVR Top-K only supports SM 100/103/107, got SM {get_sm_version()}",
 )
 
 

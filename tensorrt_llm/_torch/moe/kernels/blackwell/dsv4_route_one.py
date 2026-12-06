@@ -541,7 +541,7 @@ def applies(num_tokens: int, num_experts: int, top_k: int, routing_tiles: tuple[
         and num_experts == NUM_EXPERTS
         and top_k == TOP_K
         and 0 < len(routing_tiles) <= MAX_TILES
-        and get_sm_version() in (100, 103)
+        and get_sm_version() in (100, 103, 107)
     )
 
 

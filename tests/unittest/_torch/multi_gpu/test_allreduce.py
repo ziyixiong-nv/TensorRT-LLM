@@ -1213,12 +1213,17 @@ def _mhc_allreduce_and_lamport(tp_size: int, mnnvl: bool, rank: int):
                                        tp_size)
 
 
+def _assert_sum_order_close(got, want):
+    """The fused post update adds post * x last, after comb * residual: another FP32 order."""
+    torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=1e-5)
+
+
 # Pool workers run later tests: restore the environment.
 @patch.dict(os.environ)
 @torch.inference_mode()
 def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
     """Fused boundary vs the library all-reduce + boundary, eager and replayed, interleaved with
-    library all-reduces on the same workspace."""
+    library all-reduces on the same workspace (up to the post update's FP32 summation order)."""
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     try:
@@ -1238,7 +1243,7 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             args = _mhc_inputs(m, m, rank)
             want = reference(*args)
             for g, w in zip(fused(*args), want):
-                torch.testing.assert_close(g, w, rtol=0, atol=0)
+                _assert_sum_order_close(g, w)
 
         # CUDA graph replay, fused launches around a library all-reduce.
         args1, args2 = _mhc_inputs(6, 7, rank), _mhc_inputs(6, 8, rank)
@@ -1260,14 +1265,14 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
         torch.cuda.synchronize()
         for got, want in ((out1, want1), (out2, want2)):
             for g, w in zip(got, want):
-                torch.testing.assert_close(g, w, rtol=0, atol=0)
+                _assert_sum_order_close(g, w)
 
         # The MoE-finalize input, with a cluster of CTAs per token (6 rows) and one CTA per token.
         for m in (6, 24):
             parts, *args = _mhc_moe_inputs(m, 300 + m, rank)
             want = reference(parts.finalize(), *args)
             for g, w in zip(fused(parts, *args), want):
-                torch.testing.assert_close(g, w, rtol=0, atol=0)
+                _assert_sum_order_close(g, w)
 
         # Contiguous MoE views can have storage offsets that violate CuTe's alignment.
         def offset_copy(value):
@@ -1286,7 +1291,7 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             })
         want = reference(parts.finalize(), *args)
         for g, w in zip(fused(parts, *args), want):
-            torch.testing.assert_close(g, w, rtol=0, atol=0)
+            _assert_sum_order_close(g, w)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = fused(parts, *args)
@@ -1296,7 +1301,7 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             graph.replay()
         torch.cuda.synchronize()
         for g, w in zip(captured, want):
-            torch.testing.assert_close(g, w, rtol=0, atol=0)
+            _assert_sum_order_close(g, w)
     except Exception:
         traceback.print_exc()
         raise
@@ -1408,8 +1413,8 @@ def run_mhc_moe_boundary_behind_lowm_fc2_single_rank(tp_size: int):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="needs 2 SM100/SM103 GPUs",
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="needs 2 SM100/SM103/SM107 GPUs",
 )
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_mhc_moe_boundary_behind_lowm_fc2(mpi_pool_executor):

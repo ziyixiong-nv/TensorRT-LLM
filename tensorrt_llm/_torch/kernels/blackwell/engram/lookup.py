@@ -307,6 +307,126 @@ class EngramLookupKernel:
             )
 
 
+class EngramPeerLookupKernel(EngramLookupKernel):
+    """``EngramLookupKernel`` over a table split by rows into ``rows_per_rank`` slices at ``peers[r]``
+    (rows, then UE8M0 codes), read in place; the base kernel's conversion and stores, so the same bits."""
+
+    def __init__(self, num_heads: int, dim: int, block_size: int, mxfp4: bool = False):
+        super().__init__(0, num_heads, dim, block_size, masked=False, packed=False, mxfp4=mxfp4)
+
+    @cute.jit
+    def __call__(
+        self,
+        peers: cute.Tensor,
+        ids: cute.Tensor,
+        offsets: cute.Tensor,
+        output: cute.Tensor,
+        rows_per_rank: Int64,
+        max_ctas: Int32,
+        stream: cuda.CUstream,
+    ):
+        grid = (output.shape[0] + self.rows_per_iteration - 1) // self.rows_per_iteration
+        self.peer_kernel(peers, ids, offsets, output, rows_per_rank).launch(
+            grid=[min(grid, max_ctas), 1, 1], block=[self.num_threads, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def peer_kernel(
+        self,
+        peers: cute.Tensor,
+        ids: cute.Tensor,
+        offsets: cute.Tensor,
+        output: cute.Tensor,
+        rows_per_rank: Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        grid, _, _ = cute.arch.grid_dim()
+        chunk = Int64(tidx % self.chunks)
+        wave_row = Int64(tidx // self.chunks)
+        column = chunk * self.vector_bytes
+        num_rows = Int32(output.shape[0])
+        element_bytes = output.element_type.width // 8
+        step = grid * self.rows_per_iteration
+
+        for start in cutlass.range(cta * self.rows_per_iteration, num_rows, step):
+            base = Int64(start)
+            index = cute.make_rmem_tensor((self.rows_per_thread,), Int64)
+            for j in cutlass.range_constexpr(self.rows_per_thread):
+                row = base + j * self.rows_per_wave + wave_row
+                index[j] = Int64(-1)
+                if row < num_rows:
+                    index[j] = self.table_row(ids, offsets, row, Int64(0), Int64(0))
+
+            words = [cute.make_rmem_tensor((4,), Uint32) for _ in range(self.rows_per_thread)]
+            loaded = words
+            if cutlass.const_expr(self.mxfp4):
+                loaded = [cute.make_rmem_tensor((2,), Uint32) for _ in range(self.rows_per_thread)]
+            codes = cute.make_rmem_tensor((self.rows_per_thread,), Int32)
+            for j in cutlass.range_constexpr(self.rows_per_thread):
+                codes[j] = Int32(127)
+                for w in cutlass.range_constexpr(self.row_bytes // self.chunks // 4):
+                    loaded[j][w] = Uint32(0)
+                if index[j] >= 0:
+                    self.load_peer_chunk(
+                        peers, rows_per_rank, index[j], column, loaded[j], codes, j
+                    )
+
+            for j in cutlass.range_constexpr(self.rows_per_thread):
+                row = base + j * self.rows_per_wave + wave_row
+                if row < num_rows:
+                    if cutlass.const_expr(self.mxfp4):
+                        for w in cutlass.range_constexpr(2):
+                            words[j][2 * w] = _e2m1x4_to_e4m3x4(Int32(loaded[j][w] & 0xFFFF))
+                            words[j][2 * w + 1] = _e2m1x4_to_e4m3x4(Int32(loaded[j][w] >> 16))
+                    self.store_chunk(
+                        output, (row * self.dim + column) * element_bytes, words[j], codes[j]
+                    )
+
+    @cute.jit
+    def load_peer_chunk(
+        self,
+        peers: cute.Tensor,
+        rows_per_rank: Int64,
+        index: Int64,
+        column: Int64,
+        words: cute.Tensor,
+        codes: cute.Tensor,
+        j: cutlass.Constexpr,
+    ):
+        """Load one 16-lane chunk of table row ``index`` and its scale code from the owning slice."""
+        # Table rows fit in 32 bits (the caller checks): a 32-bit divide is far shorter than a 64-bit one.
+        owner = Int64(Uint32(index) // Uint32(rows_per_rank))
+        local = index - owner * rows_per_rank
+        base = Int64(peers[owner])
+        if cutlass.const_expr(self.mxfp4):
+            source = cute.make_ptr(
+                Uint32,
+                base + local * self.row_bytes + column // 2,
+                cute.AddressSpace.gmem,
+                assumed_align=8,
+            )
+            cute.autovec_copy(cute.make_tensor(source, cute.make_layout(2)), words)
+        else:
+            source = cute.make_ptr(
+                Uint32,
+                base + local * self.row_bytes + column,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            cute.autovec_copy(cute.make_tensor(source, cute.make_layout(4)), words)
+        code = cute.make_ptr(
+            cutlass.Uint8,
+            base
+            + rows_per_rank * self.row_bytes
+            + local * (self.dim // self.block_size)
+            + column // self.block_size,
+            cute.AddressSpace.gmem,
+            assumed_align=1,
+        )
+        codes[j] = Int32(cute.make_tensor(code, cute.make_layout(1))[0]) & 255
+
+
 def check_lookup_geometry(dim: int, block_size: int) -> None:
     """Raise ``ValueError`` unless the lookup can gather ``dim``-lane rows scaled per ``block_size``
     lanes: whole 16-byte chunks, and a CTA's threads cover whole rows."""
@@ -380,6 +500,36 @@ def compile_engram_lookup(
         output,
         Int64(0),
         Int64(0),
+        Int32(1),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
+
+
+@functools.cache
+def compile_engram_peer_lookup(
+    num_heads: int, dim: int, block_size: int, output_dtype: torch.dtype, mxfp4: bool = False
+):
+    """Compile ``EngramPeerLookupKernel``; call it with the int64 slice addresses, ``[T, heads]`` ids,
+    per-head offsets, ``[T * heads, dim]`` output, rows per slice and the CTA cap."""
+    if output_dtype not in _OUTPUT_DTYPES or output_dtype == torch.uint8:
+        raise ValueError(f"Engram peer lookup does not support output dtype {output_dtype}")
+    peers = cute.runtime.make_fake_compact_tensor(Int64, (cute.sym_int(),), stride_order=(0,))
+    ids = cute.runtime.make_fake_tensor(
+        Int64, (cute.sym_int(), num_heads), stride=(cute.sym_int(), cute.sym_int())
+    )
+    offsets = cute.runtime.make_fake_compact_tensor(Int64, (num_heads,), stride_order=(0,))
+    output = cute.runtime.make_fake_compact_tensor(
+        _OUTPUT_DTYPES[output_dtype], (cute.sym_int(), dim), stride_order=(1, 0), assumed_align=16
+    )
+    kernel = EngramPeerLookupKernel(num_heads, dim, block_size, mxfp4)
+    return cute.compile(
+        kernel,
+        peers,
+        ids,
+        offsets,
+        output,
+        Int64(1),
         Int32(1),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",

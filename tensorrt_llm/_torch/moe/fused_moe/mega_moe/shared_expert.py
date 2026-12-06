@@ -20,8 +20,9 @@ _FP8_BLOCK = 128
 # Gate/up and down-projection outputs tile clusters of up to four 128-row CTAs.
 _CLUSTER_ROWS = 512
 
-# Per-(device, bucket rows, hidden) MXFP8 activation buffers, shared by every MoE layer.
+# Per-(device, bucket rows, hidden) MXFP8 activation and BF16 output buffers, shared across layers.
 _ACTIVATION_BUFFERS: Dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+_OUTPUT_BUFFERS: Dict[Tuple[str, int, int], torch.Tensor] = {}
 
 
 def shared_activation_buffers(
@@ -32,7 +33,7 @@ def shared_activation_buffers(
     buffers = _ACTIVATION_BUFFERS.get(key)
     if buffers is None:
         buffers = (
-            torch.empty((max_tokens, hidden), dtype=torch.float8_e4m3fn, device=device),
+            torch.zeros((max_tokens, hidden), dtype=torch.float8_e4m3fn, device=device),
             torch.zeros(
                 (pad_up(max_tokens, 128) * hidden // _MXFP8_BLOCK,),
                 dtype=torch.uint8,
@@ -40,7 +41,19 @@ def shared_activation_buffers(
             ),
         )
         _ACTIVATION_BUFFERS[key] = buffers
+        if torch.cuda.get_device_capability(device) == (10, 7):
+            shared_output_buffer(max_tokens, hidden, device)
     return buffers
+
+
+def shared_output_buffer(max_tokens: int, hidden: int, device: torch.device) -> torch.Tensor:
+    """Local BF16 scratch holding one launch bucket's fused shared-expert output on SM107."""
+    key = (str(device), int(max_tokens), int(hidden))
+    buf = _OUTPUT_BUFFERS.get(key)
+    if buf is None:
+        buf = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+        _OUTPUT_BUFFERS[key] = buf
+    return buf
 
 
 @triton.jit
@@ -191,4 +204,9 @@ def build_shared_expert_weights(shared_experts, hidden_size: int) -> Optional[di
     }
 
 
-__all__ = ["build_shared_expert_weights", "mxfp8_quantize_megamoe", "shared_activation_buffers"]
+__all__ = [
+    "build_shared_expert_weights",
+    "mxfp8_quantize_megamoe",
+    "shared_activation_buffers",
+    "shared_output_buffer",
+]

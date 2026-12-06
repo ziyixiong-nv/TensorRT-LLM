@@ -90,5 +90,36 @@ def test_cublas_mm_out_fp32(dtype, m, k_n):
     np.testing.assert_allclose(ref.float().cpu(), output.float().cpu(), atol=0.01, rtol=0.01)
 
 
+@pytest.mark.parametrize("m, n, k", [(132, 4096, 1280)])
+def test_cublaslt_bf16_gemm(m, n, k):
+    """Every heuristic tactic, ids this cuBLAS rejects, the tuned op and its graph replay all write x @ w.T
+    into a row-strided output."""
+    from tensorrt_llm._torch.autotuner import autotune
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import CublasLtBf16GemmRunner
+
+    torch.random.manual_seed(0)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    ref = x.float() @ w.float().t()
+    out = torch.empty(m, 3, n, device="cuda", dtype=torch.bfloat16)[:, 0]
+    runner = CublasLtBf16GemmRunner(torch.bfloat16)
+    tactics = runner.get_valid_tactics([x, w, out], None)
+    assert tactics
+    rejected = (0, 66, 1 << 30, 0, 1, 0, 0, 0, 0)
+    for tactic in (-1, *tactics, rejected):
+        out.zero_()
+        runner([x, w, out], tactic=tactic)
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+    with autotune():
+        torch.ops.trtllm.cublaslt_bf16_gemm(x, w, out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops.trtllm.cublaslt_bf16_gemm(x, w, out)
+    out.zero_()
+    graph.replay()
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     test_cublas_mm(torch.float16, 12, (8192, 10240))

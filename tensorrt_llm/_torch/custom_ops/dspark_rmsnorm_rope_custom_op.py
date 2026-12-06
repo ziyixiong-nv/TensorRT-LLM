@@ -210,7 +210,7 @@ def _is_dspark_page_write_layout_supported(
 
 
 def is_fused_dspark_attention_preparation_supported(
-    main_x: torch.Tensor,
+    main_x: torch.Tensor | None,
     block_x: torch.Tensor,
     weight: torch.Tensor,
     main_freqs: torch.Tensor,
@@ -222,7 +222,17 @@ def is_fused_dspark_attention_preparation_supported(
     block_tables: torch.Tensor | None = None,
     capacities: torch.Tensor | None = None,
 ) -> bool:
-    """Return whether RMSNorm/RoPE can directly prepare the attention inputs."""
+    """Return whether RMSNorm/RoPE can directly prepare the attention inputs; ``main_x`` None:
+    the pages already hold the main rows."""
+    if block_tables is not None and main_x is None:
+        return (
+            capacities is not None
+            and all(t.device == block_x.device for t in (weight, block_freqs))
+            and _is_dspark_page_write_layout_supported(
+                block_x[:, :1], kv_cache, block_tables, start_pos, capacities
+            )
+            and _is_dspark_draft_block_supported(block_x, weight, block_freqs)
+        )
     if block_tables is not None:
         return (
             capacities is not None
@@ -465,7 +475,7 @@ def _compile_dspark_backfill(num_stages: int, eps: float):
 
 @functools.cache
 def _compile_dspark_paged_backfill(
-    num_stages: int, page_size: int, eps: float, device: int
+    num_stages: int, page_size: int, eps: float, device: int, mirror: bool = False
 ) -> Callable[..., None]:
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("DSpark paged backfill must be warmed up before CUDA graph capture")
@@ -495,9 +505,24 @@ def _compile_dspark_paged_backfill(
         )
         for _ in range(num_stages)
     )
+    rings = slots = ends = None
+    if mirror:
+        rings = cute.runtime.make_fake_tensor(
+            cutlass.BFloat16,
+            (cute.sym_int(), num_stages, _DSV4_DSPARK_WINDOW_SIZE, _DSV4_DSPARK_HEAD_DIM),
+            stride=(cute.sym_int64(), cute.sym_int64(), _DSV4_DSPARK_HEAD_DIM, 1),
+        )
+        requests = cute.sym_int()
+        slots = cute.runtime.make_fake_compact_tensor(cutlass.Int64, (requests,), stride_order=(0,))
+        ends = cute.runtime.make_fake_compact_tensor(cutlass.Int64, (requests,), stride_order=(0,))
     return cute.compile(
         DSparkPagedBackfillKernel(
-            _DSV4_DSPARK_HEAD_DIM, _DSV4_DSPARK_ROPE_DIM, eps, page_size, num_stages
+            _DSV4_DSPARK_HEAD_DIM,
+            _DSV4_DSPARK_ROPE_DIM,
+            eps,
+            page_size,
+            num_stages,
+            _DSV4_DSPARK_WINDOW_SIZE,
         ),
         kv,
         weight,
@@ -507,6 +532,9 @@ def _compile_dspark_paged_backfill(
         tables,
         capacities,
         pools,
+        rings,
+        slots,
+        ends,
         cutlass.Int32(1),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
@@ -1046,8 +1074,31 @@ def _(
     )
 
 
+def _validate_dspark_rings(
+    rings: torch.Tensor, requests: int, stages: int, *per_request: torch.Tensor
+) -> None:
+    if (
+        rings.dtype != torch.bfloat16
+        or rings.shape[-2:] != (_DSV4_DSPARK_WINDOW_SIZE, _DSV4_DSPARK_HEAD_DIM)
+        or rings.stride(-2) != _DSV4_DSPARK_HEAD_DIM
+        or rings.stride(-1) != 1
+        or (stages and (rings.ndim != 4 or rings.shape[1] != stages))
+        or (not stages and rings.ndim != 3)
+        or any(
+            t.dtype != torch.int64 or t.shape != (requests,) or not t.is_contiguous()
+            for t in per_request
+        )
+    ):
+        raise ValueError(
+            "DSpark ring mirrors require BF16 [slots, (stages,) 128, 512] rings with contiguous "
+            "rows and contiguous INT64 per-request slots (and ends)"
+        )
+
+
 @torch.library.custom_op(
-    "trtllm::cute_dsl_dspark_paged_backfill", mutates_args=("pools",), device_types="cuda"
+    "trtllm::cute_dsl_dspark_paged_backfill",
+    mutates_args=("pools", "rings"),
+    device_types="cuda",
 )
 def cute_dsl_dspark_paged_backfill(
     kv: torch.Tensor,
@@ -1059,8 +1110,15 @@ def cute_dsl_dspark_paged_backfill(
     capacities: torch.Tensor,
     pools: list[torch.Tensor],
     eps: float,
+    rings: torch.Tensor | None = None,
+    slots: torch.Tensor | None = None,
+    ends: torch.Tensor | None = None,
 ) -> None:
-    """Write valid [request, interim, stage] RMSNorm/RoPE rows through absolute page mappings."""
+    """Write valid [request, interim, stage] RMSNorm/RoPE rows through absolute page mappings.
+
+    ``rings`` ([slots, stages, 128, 512]) also receive each written row below the request's
+    attention end ``ends`` at ``position % 128`` of its ``slots`` entry.
+    """
     if not pools:
         raise ValueError("DSpark paged backfill requires a pool for each draft stage")
     stages = len(pools)
@@ -1103,10 +1161,16 @@ def cute_dsl_dspark_paged_backfill(
         or capacities.device != kv.device
     ):
         raise ValueError("Invalid DSpark paged backfill input layout")
+    if not (rings is None) == (slots is None) == (ends is None):
+        raise ValueError("DSpark ring mirrors need rings, slots and ends")
+    if rings is not None:
+        _validate_dspark_rings(rings, mask.shape[0], stages, slots, ends)
     if not positions.numel():
         return
     with torch.cuda.device(kv.device):
-        compiled = _compile_dspark_paged_backfill(stages, page_size, eps, kv.device.index)
+        compiled = _compile_dspark_paged_backfill(
+            stages, page_size, eps, kv.device.index, rings is not None
+        )
         compiled(
             kv.view(-1, _DSV4_DSPARK_HEAD_DIM),
             weight,
@@ -1116,6 +1180,9 @@ def cute_dsl_dspark_paged_backfill(
             block_tables,
             capacities,
             tuple(pools),
+            rings,
+            slots,
+            ends,
             mask.shape[1],
         )
 
@@ -1131,13 +1198,16 @@ def _(
     capacities: torch.Tensor,
     pools: list[torch.Tensor],
     eps: float,
+    rings: torch.Tensor | None = None,
+    slots: torch.Tensor | None = None,
+    ends: torch.Tensor | None = None,
 ) -> None:
     return None
 
 
 @functools.cache
 def _compile_dspark_rmsnorm_rope_page_write(
-    page_size: int, eps: float, device: int
+    page_size: int, eps: float, device: int, mirror: bool = False
 ) -> Callable[..., None]:
     # Device identity scopes compilation to the active CUDA target.
     if torch.cuda.is_current_stream_capturing():
@@ -1171,12 +1241,23 @@ def _compile_dspark_rmsnorm_rope_page_write(
     capacities_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int64, (rows,), stride_order=(0,)
     )
+    ring_fake = slots_fake = None
+    if mirror:
+        ring_fake = cute.runtime.make_fake_tensor(
+            cutlass.BFloat16,
+            (cute.sym_int(), _DSV4_DSPARK_WINDOW_SIZE, _DSV4_DSPARK_HEAD_DIM),
+            stride=(cute.sym_int64(), _DSV4_DSPARK_HEAD_DIM, 1),
+        )
+        slots_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int64, (rows,), stride_order=(0,)
+        )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     kernel = DSparkRMSNormRoPEPageWriteKernel(
         _DSV4_DSPARK_HEAD_DIM,
         _DSV4_DSPARK_ROPE_DIM,
         eps,
         page_size,
+        _DSV4_DSPARK_WINDOW_SIZE,
     )
     return cute.compile(
         kernel,
@@ -1187,6 +1268,8 @@ def _compile_dspark_rmsnorm_rope_page_write(
         tables_fake,
         start_pos_fake,
         capacities_fake,
+        ring_fake,
+        slots_fake,
         stream_fake,
         options="--opt-level 2 --enable-tvm-ffi",
     )
@@ -1194,7 +1277,7 @@ def _compile_dspark_rmsnorm_rope_page_write(
 
 @torch.library.custom_op(
     "trtllm::cute_dsl_dspark_rmsnorm_rope_page_write",
-    mutates_args=("kv_cache",),
+    mutates_args=("kv_cache", "ring"),
     device_types="cuda",
 )
 def cute_dsl_dspark_rmsnorm_rope_page_write(
@@ -1206,17 +1289,29 @@ def cute_dsl_dspark_rmsnorm_rope_page_write(
     start_pos: torch.Tensor,
     capacities: torch.Tensor,
     eps: float,
+    ring: torch.Tensor | None = None,
+    slots: torch.Tensor | None = None,
 ) -> None:
-    """Normalize/rotate [batch, 1, 512] KV into pages; zero capacities mask dummy rows."""
+    """Normalize/rotate [batch, 1, 512] KV into pages; zero capacities mask dummy rows.
+
+    ``ring`` ([slots, 128, 512]) also receives each written row at ``position % 128`` of the
+    request's ``slots`` entry.
+    """
     _validate_dspark_preparation(x, weight, freqs)
     batch = x.shape[0]
+    if (ring is None) != (slots is None):
+        raise ValueError("DSpark ring mirrors need both a ring and slots")
+    if ring is not None:
+        _validate_dspark_rings(ring, batch, 0, slots)
     if not _is_dspark_page_write_layout_supported(x, kv_cache, block_tables, start_pos, capacities):
         raise ValueError(
             "DSpark page write requires BF16 pages with contiguous tokens, INT32 "
             "page-table rows and contiguous INT64 positions/capacities on x's device"
         )
     with torch.cuda.device(x.device):
-        compiled = _compile_dspark_rmsnorm_rope_page_write(kv_cache.shape[1], eps, x.device.index)
+        compiled = _compile_dspark_rmsnorm_rope_page_write(
+            kv_cache.shape[1], eps, x.device.index, ring is not None
+        )
         compiled(
             x.view(batch, _DSV4_DSPARK_HEAD_DIM),
             weight,
@@ -1225,6 +1320,8 @@ def cute_dsl_dspark_rmsnorm_rope_page_write(
             block_tables,
             start_pos,
             capacities,
+            ring,
+            slots,
         )
 
 
@@ -1238,5 +1335,7 @@ def _(
     start_pos: torch.Tensor,
     capacities: torch.Tensor,
     eps: float,
+    ring: torch.Tensor | None = None,
+    slots: torch.Tensor | None = None,
 ) -> None:
     return None

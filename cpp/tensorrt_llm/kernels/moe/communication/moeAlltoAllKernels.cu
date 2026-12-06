@@ -418,8 +418,28 @@ __device__ void vectorized_dispatch(
     }
 }
 
-__global__ void moeA2APrepareDispatchKernel(
-    int* send_counters, int* recv_counters, int* local_token_counter, int ep_size, uint32_t* flag_val_ptr)
+// Block `block` of `num_blocks` zeroes its contiguous slice of the 16-byte vectors in [ptr, ptr + bytes), unless
+// the prepare kernel's decision in `state` says not to.
+__device__ __forceinline__ void zero_block_slice(
+    uint8_t* ptr, int64_t bytes, int64_t const* state, int block, int num_blocks)
+{
+    if (ptr == nullptr || bytes <= 0 || (state != nullptr && state[1] == 0))
+    {
+        return;
+    }
+    int64_t const vectors = bytes / 16;
+    int64_t const per_block = (vectors + num_blocks - 1) / num_blocks;
+    int64_t const begin = per_block * block;
+    int64_t const end = begin + per_block < vectors ? begin + per_block : vectors;
+    uint4 const zero = make_uint4(0, 0, 0, 0);
+    for (int64_t v = begin + threadIdx.x; v < end; v += blockDim.x)
+    {
+        reinterpret_cast<uint4*>(ptr)[v] = zero;
+    }
+}
+
+__global__ void moeA2APrepareDispatchKernel(int* send_counters, int* recv_counters, int* local_token_counter,
+    int ep_size, uint32_t* flag_val_ptr, int64_t* zero_state, int zero_index, int64_t zero_bytes)
 {
 #if TLLM_MOE_A2A_COMPILE_SM90
     cudaGridDependencySynchronize();
@@ -431,6 +451,16 @@ __global__ void moeA2APrepareDispatchKernel(
         uint32_t const next_round = *flag_val_ptr + 1;
         *flag_val_ptr = next_round;
         *local_token_counter = 0;
+        if (zero_state != nullptr)
+        {
+            bool const zero = zero_bytes > 0 && zero_state[0] != zero_index;
+            zero_state[0] = zero_index;
+            zero_state[1] = zero;
+            if (zero)
+            {
+                zero_state[2 + zero_index] = zero_bytes;
+            }
+        }
     }
     __syncthreads();
 
@@ -457,6 +487,16 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
     int thread_idx = threadIdx.x;
     int local_token_idx = blockIdx.x;
 
+    if (local_token_idx >= max(local_num_tokens, 1))
+    {
+        // A block past the tokens only zeroes its slice.
+#if TLLM_MOE_A2A_COMPILE_SM90
+        cudaGridDependencySynchronize();
+#endif
+        zero_block_slice(ptrs.zero_ptr, ptrs.zero_bytes, ptrs.zero_state, local_token_idx, gridDim.x);
+        return;
+    }
+
     if (local_num_tokens == 0)
     {
         // Special case: If local_num_tokens == 0,
@@ -467,6 +507,8 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
 #if TLLM_MOE_A2A_COMPILE_SM90
         cudaGridDependencySynchronize();
 #endif
+        zero_block_slice(ptrs.zero_ptr, ptrs.zero_bytes, ptrs.zero_state, 0, gridDim.x);
+        __syncthreads();
     }
     else
     {
@@ -521,6 +563,8 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
             vectorized_dispatch<TOP_K, USE_RANK_COMPACT_ROUTING>(
                 src_ptr, bytes_per_token, ep_size, destinations[payload_idx]);
         }
+
+        zero_block_slice(ptrs.zero_ptr, ptrs.zero_bytes, ptrs.zero_state, local_token_idx, gridDim.x);
 
         __syncthreads();
     }
@@ -641,9 +685,11 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
 
 void moe_a2a_prepare_dispatch_launch(MoeA2ADispatchParams const& params)
 {
+    TLLM_CHECK(params.zero_state == nullptr || params.zero_index == 0 || params.zero_index == 1);
     launchWithPdlWhenEnabled("moeA2APrepareDispatchKernel", moeA2APrepareDispatchKernel, 1, params.ep_size, 0,
         params.stream, params.send_counters, params.recv_counters[params.ep_rank], params.local_token_counter,
-        params.ep_size, params.flag_val);
+        params.ep_size, params.flag_val, params.zero_state, params.zero_index,
+        params.zero_ptr == nullptr ? int64_t{0} : params.zero_bytes);
 }
 
 // ============================================================================
@@ -653,6 +699,7 @@ void moe_a2a_prepare_dispatch_launch(MoeA2ADispatchParams const& params)
 void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
 {
     constexpr int kBlockSize = 256;
+    constexpr int kMinZeroBlocks = 1024;
 
     // Validate parameters
     TLLM_CHECK(params.top_k > 0 && params.top_k <= kMaxTopK);
@@ -704,6 +751,12 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
     kernel_ptrs.topk_target_ranks = params.topk_target_ranks;
     kernel_ptrs.topk_target_indices = params.topk_target_indices;
     kernel_ptrs.eplb_local_stats = params.eplb_local_stats;
+    TLLM_CHECK_WITH_INFO(params.zero_ptr == nullptr
+            || (reinterpret_cast<uintptr_t>(params.zero_ptr) % 16 == 0 && params.zero_bytes % 16 == 0),
+        "The dispatch zeroes 16-byte aligned whole 16-byte vectors");
+    kernel_ptrs.zero_ptr = static_cast<uint8_t*>(params.zero_ptr);
+    kernel_ptrs.zero_bytes = params.zero_ptr == nullptr ? 0 : params.zero_bytes;
+    kernel_ptrs.zero_state = params.zero_state;
 
     // Copy active-rank bitmask into the kernel pointers struct
     for (int w = 0; w < kRankMaskWords; ++w)
@@ -715,6 +768,11 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
     if (grid_size == 0)
     {
         grid_size = 1;
+    }
+    if (kernel_ptrs.zero_bytes > 0)
+    {
+        // Enough blocks to zero at full bandwidth when there are few tokens.
+        grid_size = std::max(grid_size, kMinZeroBlocks);
     }
 
     int const shared_bytes = 2 * params.top_k * static_cast<int>(sizeof(int));

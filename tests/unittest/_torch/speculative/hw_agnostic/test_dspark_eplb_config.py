@@ -76,6 +76,7 @@ def _model_config(lb_config=None, num_hidden_layers=NUM_HIDDEN_LAYERS):
         max_seq_len=8192,
         use_low_precision_moe_combine=False,
         megamoe_fuse_shared_expert=False,
+        use_cuda_graph=False,
         pretrained_config=SimpleNamespace(num_hidden_layers=num_hidden_layers),
     )
 

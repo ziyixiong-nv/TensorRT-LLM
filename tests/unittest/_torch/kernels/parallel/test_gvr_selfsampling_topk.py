@@ -488,7 +488,7 @@ _WIDE_WIDTH = 262144  # n / 4 > 32768: the streaming families, as in the decode 
 
 
 def _wide_batch(rows, kind, seed):
-    """Rows of mixed lengths (plain, spiky or tied scores), poisoned past each row's length."""
+    """Rows of mixed lengths (plain, spiky, tied, or a tied K-th score), poisoned past each end."""
     gen = torch.Generator().manual_seed(seed)
     lengths = torch.randint(_WIDE_K // 2, _WIDE_WIDTH, (rows,), generator=gen)
     lengths[::7] = _WIDE_WIDTH
@@ -504,6 +504,11 @@ def _wide_batch(rows, kind, seed):
             x[r, pick] = 10.0 + torch.rand(6000, generator=gen)
         elif kind == "ties" and r % 2 == 0:
             x[r, :n] = torch.round(x[r, :n] * 16) / 16
+        elif kind == "tied_kth" and r % 2 == 0 and n > 2 * _WIDE_K:
+            # Fewer than K keys above a constant floor: the K-th score ties with the rest.
+            x[r, :n] = -1.0
+            pick = torch.randperm(n, generator=gen)[: _WIDE_K // 2]
+            x[r, pick] = 1.0 + torch.rand(pick.numel(), generator=gen)
         x[r, n:] = 3e38
     return x.to(_DEV), lengths.to(torch.int32).to(_DEV)
 
@@ -519,7 +524,7 @@ def _check_wide(logits, lengths, out):
 
 
 @pytest.mark.parametrize("rows", [296])
-@pytest.mark.parametrize("kind", ["spiky", "ties"])
+@pytest.mark.parametrize("kind", ["spiky", "ties", "tied_kth"])
 def test_selfsampling_topk_varlen_wide_cta(monkeypatch, rows, kind):
     """With wide_cta_rows, 149..296 varlen rows run gvr_main as one 1,024-thread CTA per row and
     select the exact Top-K, as the default 512-thread plan does (eager and CUDA-graph replay)."""

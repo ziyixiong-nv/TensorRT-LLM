@@ -731,6 +731,10 @@ class MoECommPlan:
     # made; TRTLLM-14972 makes ``combine()`` read it from here and drops the
     # attribute.
     payload_in_workspace: bool
+    # ``moe_output`` is already zeroed for the routed experts' scatter-add.
+    moe_output_zeroed: bool = False
+    # The ``moe_output`` row of each dispatched (receive) row; None: the receive row itself.
+    fc2_row_map: Optional[torch.Tensor] = None
     # DeepEP Low-Latency expert-major layout metadata. These stay unset for
     # every other communication strategy.
     recv_expert_count: Optional[torch.Tensor] = None

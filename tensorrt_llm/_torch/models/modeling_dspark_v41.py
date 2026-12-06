@@ -326,6 +326,8 @@ class DSv41DSparkDraftModel(DSv4DSparkDraftModel):
     ) -> None:
         draft_config = copy.copy(model_config)
         config = copy.deepcopy(model_config.pretrained_config)
+        # The draft's balancer gives it the target's extra slots per rank (copies).
+        config.target_n_routed_experts = config.n_routed_experts
         config.n_routed_experts = config.dspark_n_routed_experts or config.n_routed_experts
         config.num_experts_per_tok = config.dspark_num_experts_per_tok or config.num_experts_per_tok
         if config.n_routed_experts < config.num_experts_per_tok:
@@ -576,13 +578,18 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
         )
 
     def __init__(
-        self, draft_config: ModelConfig, *args, is_context_worker: bool = False, **kwargs
+        self,
+        draft_config: ModelConfig,
+        *args,
+        is_context_worker: bool = False,
+        context_kv_only: bool = False,
+        **kwargs,
     ) -> None:
-        draft_model_cls = (
-            _DSv41DSparkContextDraftModel
-            if is_context_worker and getattr(draft_config, "moe_load_balancer", None) is None
-            else self.draft_model_cls
+        # The context-only drafter has no MoE layer, so a target load balancer places nothing there.
+        use_ctx_only = context_kv_only or (
+            is_context_worker and getattr(draft_config, "moe_load_balancer", None) is None
         )
+        draft_model_cls = _DSv41DSparkContextDraftModel if use_ctx_only else self.draft_model_cls
         super().__init__(draft_config, *args, draft_model_cls=draft_model_cls, **kwargs)
         self.is_dspark_context_worker = is_context_worker
 

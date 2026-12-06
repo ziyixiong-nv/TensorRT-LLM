@@ -306,3 +306,8 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/ops/moe
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/test_modeling_v2_modeling_dflash_worker_ops.py
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/test_modeling_v2_modeling_dflash_arena.py
+  # DS-V4.1 SM107 decode paths, including changed-input CUDA graph replay.
+  - unittest/_torch/moe/test_moe_lowm_fc2.py
+  - unittest/_torch/attention/sparse/csa2/test_reindex_select.py
+  - unittest/_torch/attention/sparse/csa2/test_direct_decode.py
+  - unittest/_torch/attention/sparse/csa2/test_block_select.py

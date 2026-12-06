@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
@@ -16,14 +17,10 @@ import numpy as np
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.host_staging import PinnedUpload, current_stream
 from tensorrt_llm._torch.metadata import KVCacheParams
-from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
-from tensorrt_llm._utils import (
-    get_sm_version,
-    is_blackwell_datacenter,
-    is_sm_100f,
-    maybe_pin_memory,
-)
+from tensorrt_llm._torch.modules.multi_stream_utils import private_stream, side_stream_after_step
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, maybe_pin_memory, prefer_pinned
 from tensorrt_llm.math_utils import ceil_div
 
 from .block_select import PUBLISH_BLOCK, block_select_supported
@@ -47,22 +44,31 @@ _TMA_MIN_BACKING_BYTES = 128 << 10
 _BATCHED_DECODE_NEXT_N = range(2, 9)
 
 
+# Steady steps check the pages their moved and joining requests write only in debug mode, except a
+# joining request's compressor state rows, which the compressors write without a page check; the
+# full prepare of every changed batch checks every request.
+_STEADY_PAGE_CHECKS = os.environ.get("TLLM_DEBUG_MODE", "")[0:1] == "1"
+
 # Below this many decode requests DeepGEMM's two 3-row passes cost less than one split-row pass.
 _SPLIT_ROW_MIN_REQUESTS = 4
 # Decode batches block-select from the split-row scorer's block maxima (SM100/103/107) on the candidate
 # source above this many rows, where the selection also absorbs the candidate publication,
 BLOCK_SELECT_SOURCE_MIN_ROWS = 64
-# and on other FULL layers from this many, where it beats mask + Top-K + finalize.
+# and on other FULL layers from this many, where it beats mask + Top-K + finalize (GB300; SM107 below).
 BLOCK_SELECT_FULL_MIN_ROWS = 256
+BLOCK_SELECT_FULL_MIN_ROWS_SM107 = 180
 
 
 def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> bool:
     """Whether a decode batch of ``rows`` split rows over ``width`` logits columns can select with
     ``block_select_``; ``publish_k`` is a candidate source's published block count, else 0."""
+    full_min_rows = (
+        BLOCK_SELECT_FULL_MIN_ROWS_SM107 if get_sm_version() == 107 else BLOCK_SELECT_FULL_MIN_ROWS
+    )
     return (
         rows > BLOCK_SELECT_SOURCE_MIN_ROWS
-        and (publish_k > 0 or rows >= BLOCK_SELECT_FULL_MIN_ROWS)
-        and (is_blackwell_datacenter() or get_sm_version() == 107)
+        and (publish_k > 0 or rows >= full_min_rows)
+        and is_sm_100f()
         and block_select_supported(width, top_k, publish_k)
     )
 
@@ -74,13 +80,17 @@ def split_row_logits_heads(
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
-    run it as two rows when the batch can block-select (``block_select_batch``), whose selection
-    reads the kernel's block maxima.
+    run it as two rows on SM107, and elsewhere when the batch can block-select
+    (``block_select_batch``), whose selection reads the kernel's block maxima.
     """
     if heads != 32 or requests < _SPLIT_ROW_MIN_REQUESTS or not is_sm_100f():
         return 0
     if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k)
+        next_n == 4
+        and (
+            get_sm_version() == 107
+            or block_select_batch(requests * next_n, width, top_k, publish_k)
+        )
     ):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -95,6 +105,15 @@ _FORWARD_SERIALS = itertools.count(1)
 _BANK_WRITER = "prepare_serial"
 # Bank entry: live-column bounds of page tables owned by the shared buffer bank.
 _BANK_TABLE_LIVE = "table_live"
+
+
+@functools.cache
+def _csa2_runtime():
+    """The CSA2 kernel module and cache-manager classes, imported on first use."""
+    from . import kernel
+    from .cache_manager import CSA2CacheManager, CSA2CacheRole
+
+    return kernel, CSA2CacheManager, CSA2CacheRole
 
 
 def csa2_side_stream(device, index: int = 0) -> torch.cuda.ExternalStream:
@@ -145,6 +164,13 @@ class CSA2SharedKVPlan:
     swa_floors: torch.Tensor
     window: int
 
+    def with_swa_pages(self, swa_pages: torch.Tensor) -> CSA2SharedKVPlan:
+        """This plan with another layer's SWA pages; a shallow copy without re-running ``__init__``."""
+        plan = object.__new__(CSA2SharedKVPlan)
+        plan.__dict__.update(self.__dict__)
+        plan.swa_pages = swa_pages
+        return plan
+
 
 @dataclass
 class CSA2IndexerGroup:
@@ -179,8 +205,9 @@ class _CoalescedUploads:
 
     _ALIGN = 16
 
-    def __init__(self, metadata: CSA2TrtllmMetadata):
+    def __init__(self, metadata: CSA2TrtllmMetadata, staging_key: str = "coalesced_upload"):
         self._metadata = metadata
+        self._staging_key = staging_key
         self._pending = []
         self._tables = []
         self._bytes = 0
@@ -242,7 +269,7 @@ class _CoalescedUploads:
             # Only the scatter below reads the slab, so graphs never see it.
             size = max(self._bytes, 2 * slab.numel() if slab is not None else 0)
             slab = metadata._csa2_upload_slab = torch.empty(size, dtype=torch.uint8, device=device)
-        metadata._copy_host("coalesced_upload", slab[: self._bytes], torch.from_numpy(packed))
+        metadata._copy_host(self._staging_key, slab[: self._bytes], torch.from_numpy(packed))
         groups = {}
         for result, value, offset in self._pending:
             source = slab[offset : offset + value.nbytes].view(result.dtype).view(result.shape)
@@ -286,6 +313,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     gen_fmha_bank: tuple[torch.Tensor, int] | None = None
     # "encoder" / "decoder" while a forward replays a source's SWA rows, else None.
     csa2_replay_mode: str | None = None
+    # Set while a MegaAttention decode prepares its sparse inputs: a candidate source then defers its
+    # consumers' sparse logits schedule (``defer_sparse_schedule``) until ``flush_sparse_schedule``.
+    _csa2_defer_sparse_schedule: bool = False
+    _csa2_deferred_sparse_schedule: tuple | None = None
 
     # Request metadata is held directly on this object. Main/index physical
     # tables and write slots are owner-keyed; SWA and visibility are layer-keyed.
@@ -333,9 +364,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self.runtime_features = features
 
     def get_adp_token_counts(self) -> list[int]:
-        """Input rows, decoder rows, and whether this rank's replay plan must run.
+        """Input rows, decoder rows, whether this rank's replay plan must run, and with
+        indexer sharing on, this pass's sharing profile (``index_share.index_profile``).
 
-        The last count is 1 when the local plan rewrites metadata (row compaction,
+        The third count is 1 when the local plan rewrites metadata (row compaction,
         SWA floors or a private decoder cache), so this rank enters the decoder
         replay whatever its peers' counts are.
         """
@@ -345,7 +377,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             plan.num_replay_tokens if plan and plan.replays_local_tokens else input_tokens
         )
         required = int(plan is not None and plan.updates_local_metadata)
-        return [input_tokens, decoder_tokens, required]
+        counts = [input_tokens, decoder_tokens, required]
+        from .index_share import IndexShareBuffers, index_profile
+
+        buffers = IndexShareBuffers.get()
+        if buffers is not None:
+            if self._csa2_pending_prepare is not None:
+                # The profile reads this batch's CSA2 request fields, not the previous forward's.
+                self._prepare_deferred()
+            # Every rank sends the profile, so both derive the same indexer sharing plan.
+            counts += index_profile(self, buffers.passes)
+        return counts
 
     def set_adp_token_counts(self, counts: list[list[int]]) -> list[int]:
         """Keep or drop the replay plan by one decision that every attention-DP rank shares.
@@ -353,9 +395,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         A replaying rank runs the decoder half's MoE collectives from the decoder-pass
         graph at its bucket's static shapes, so every peer -- an idle rank running a
         dummy step included -- must replay alongside it. An identity plan is dropped
-        only when no rank requires its plan and no rank compacts rows.
+        only when no rank requires its plan and no rank compacts rows. The gathered
+        sharing profiles give every rank the same indexer sharing plan.
         """
-        input_counts, decoder_counts, required = counts
+        from .index_share import plan_index_share
+
+        self.csa2_index_share = plan_index_share(counts[3:]) if len(counts) > 3 else None
+        input_counts, decoder_counts, required = counts[:3]
         plan = self.decoder_replay_plan
         if plan is None:
             if any(required):
@@ -378,6 +424,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._csa2_steady_snapshot = None
         self.decoder_replay_plan = None
         self.decoder_context_ends = None
+        self.csa2_index_share = None
         params = self.sparse_metadata_params
         if isinstance(params, CSA2MetadataParams):
             self.indexer_max_chunk_size = params.indexer_max_chunk_size
@@ -731,7 +778,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 main_offsets[-1] - swa_offsets[-1],
             )
 
-    def _shared_context_plan(self, q, extra_width, layer_idx):
+    def _shared_context_plan(self, q, extra_width, layer_idx, memo=None):
         # Graph frames are filtered by the caller. Without logical provenance,
         # keep the existing selected-row path.
         if (
@@ -743,11 +790,23 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             return None
         manager = self.kv_cache_manager
         requests = self.csa2_num_context_requests
+        owner = manager.layout.layer(layer_idx).kv_source
+        # The layers of an owner differ only in their SWA pages.
+        plan_key = ("shared_plan", owner, q.shape[0], extra_width)
+        plan = None if memo is None else memo.get(plan_key)
+        if plan is None:
+            plan = self._owner_context_plan(q, extra_width, layer_idx, owner, requests)
+            if memo is not None:
+                memo[plan_key] = plan or False
+        if not plan:
+            return None
+        return plan.with_swa_pages(self._csa2_swa_page_tables[layer_idx][:requests])
+
+    def _owner_context_plan(self, q, extra_width, layer_idx, owner, requests):
+        manager = self.kv_cache_manager
         lengths = self.csa2_request_lengths[:requests]
         if not lengths or sum(lengths) != q.shape[0]:
             return None
-        layer = manager.layout.layer(layer_idx)
-        owner = layer.kv_source
         window = manager.layout.window_size
         ratio = 1 if owner is None else manager.layout.compress_ratios[owner]
         first, swa_offsets, main_offsets, swa_rows, main_rows = self._csa2_shared_tables[owner]
@@ -797,14 +856,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Share bounded staging, retaining real request groups for context."""
         # An eager forward asks for a layer's tile more than once. Until the next prepare, a
         # repeat reuses the first call's key, plan and groups while that key's cached tile is
-        # unreserved: the full path would return that tile without evicting anything.
+        # unreserved: the full path would return that tile without evicting anything. The memo
+        # also keeps what all layers share: the groups of a query range and each owner's plan.
+        on_device = q.device.index == torch.cuda.current_device()
+        capturing = torch.cuda.is_current_stream_capturing() if on_device else None
         memo = (
             self.__dict__.get("_csa2_tile_memo")
-            if not self.is_cuda_graph and q.device.index == torch.cuda.current_device()
+            if not self.is_cuda_graph and on_device and not capturing
             else None
         )
-        if memo is not None and torch.cuda.is_current_stream_capturing():
-            memo = None
         memo_key = (q.device, q.shape, extra_width, query_start, staging_dtype, layer_idx)
         memo_key += (self.num_ctx_tokens,)
         resolved = None if memo is None else memo.get(memo_key)
@@ -822,23 +882,33 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             end = query_start + q.shape[0]
             if end > self.num_ctx_tokens:
                 raise ValueError("CSA2 query tiles must not cross the context/generation boundary")
-            for begin, stop in self.csa2_request_query_ranges:
-                lo, hi = max(begin, query_start), min(stop, end)
-                if lo < hi:
-                    context_lengths.append(hi - lo)
-            if sum(context_lengths) != q.shape[0]:
-                raise ValueError("CSA2 context tile must be covered by its packed request ranges")
+            groups_key = ("context_lengths", query_start, end, self.num_ctx_tokens)
+            groups = None if memo is None else memo.get(groups_key)
+            if groups is None:
+                groups = []
+                for begin, stop in self.csa2_request_query_ranges:
+                    lo, hi = max(begin, query_start), min(stop, end)
+                    if lo < hi:
+                        groups.append(hi - lo)
+                if sum(groups) != q.shape[0]:
+                    raise ValueError(
+                        "CSA2 context tile must be covered by its packed request ranges"
+                    )
+                if memo is not None:
+                    memo[groups_key] = groups
+            context_lengths = list(groups)
         # Native context grouping currently has host-bound launch metadata.
         # Captured contexts retain the existing independent-query generation
         # path; choose it during graph warmup too, so its workspace is ready.
-        with torch.cuda.device(q.device):
-            capturing = torch.cuda.is_current_stream_capturing()
+        if capturing is None:
+            with torch.cuda.device(q.device):
+                capturing = torch.cuda.is_current_stream_capturing()
         if context_lengths and (self.is_cuda_graph or capturing):
             context_lengths = []
         # Short chunks after a long prefix use the per-query native path. Exercise it during
         # warmup to compile the staging kernels and make the first context FMHA call at startup.
         shared_plan = (
-            self._shared_context_plan(q, extra_width, layer_idx)
+            self._shared_context_plan(q, extra_width, layer_idx, memo)
             if context_lengths and query_start == 0 and not self.trtllm_gen_jit_warmup
             else None
         )
@@ -862,6 +932,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             owner,
         )
         workspace = None
+        rebank = None
         # Retain only the latest eager shape per phase, family and owner.
         # Graph warmup reserves storage permanently: shallow metadata clones
         # share this cache, and an eager use can clear a tile's is_cuda_graph.
@@ -884,21 +955,29 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 self._csa2_family_workspaces[family] = self._csa2_query_tiles.pop(
                     previous
                 ).workspace
-        with torch.cuda.device(q.device):
-            capturing = torch.cuda.is_current_stream_capturing()
+                if self._rebankable(previous, key):
+                    rebank = tile
+        with nullcontext() if on_device else torch.cuda.device(q.device):
             metadata = self._csa2_query_tiles.get(key)
             if metadata is None:
-                metadata = self.for_query_tile(
-                    q,
-                    extra_width,
-                    staging_dtype=staging_dtype,
-                    context_lengths=context_lengths,
-                    shared_rows=shared_rows,
-                )
+                if rebank is not None:
+                    metadata = rebank
+                    metadata._replace_shared_bank(shared_rows)
+                else:
+                    metadata = self.for_query_tile(
+                        q,
+                        extra_width,
+                        staging_dtype=staging_dtype,
+                        context_lengths=context_lengths,
+                        shared_rows=shared_rows,
+                    )
                 if workspace is None:
                     workspace = self._csa2_family_workspaces.pop(
                         (*key[:2], *key[3:6], key[8]), None
                     )
+                if workspace is None and rebank is not None:
+                    # A new tile's empty scratch (``TrtllmAttentionMetadata``).
+                    workspace = torch.empty((0,), dtype=torch.int8, device=q.device)
                 if workspace is not None:
                     metadata.workspace = metadata.cuda_graph_workspace = workspace
                 self._csa2_query_tiles[key] = metadata
@@ -912,6 +991,42 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if memo is not None:
             memo[memo_key] = (key, shared_plan, context_lengths)
         return metadata
+
+    @staticmethod
+    def _rebankable(previous: tuple, key: tuple) -> bool:
+        """Whether another owner's eager context tile keyed ``previous`` has the geometry of ``key``
+        but for its shared bank."""
+        return previous[:6] == key[:6] and previous[7] == key[7]
+
+    def _replace_shared_bank(self, shared_rows: int) -> None:
+        """Swap this eager context tile's shared bank for a new one of ``shared_rows`` rows and reset
+        its staging state to a new tile's (``for_query_tile``)."""
+        device, dtype = self.shared_pool.device, self.shared_pool.dtype
+        # The previous owner's bank goes before this one is allocated.
+        self.shared_pool = self.swa_pool = self.extra_pool = None
+        self._csa2_shared_selected = None
+        self.shared_pool = _tma_backed_empty((shared_rows, _HEAD_DIM), dtype, device)
+        self._csa2_shared_selected = torch.zeros(shared_rows, dtype=torch.int32, device=device)
+        self._csa2_shared_main_scales.zero_()
+        self.swa_pool = self.extra_pool = self.shared_pool
+        self.pool_pointers = torch.tensor(
+            [[self.swa_pool.data_ptr(), 0]], dtype=torch.int64, device="cpu"
+        )
+        self.prepared_indices.fill_(-1)
+        self.prepared_counter.zero_()
+        if dtype == torch.float8_e4m3fn:
+            self._csa2_stage_kv_dequant.fill_(1)
+            self._csa2_stage_kv_quant.fill_(1)
+            self._csa2_staged_scales.fill_(1)
+            self._csa2_stage_scale_bitmap.zero_()
+        for name in (
+            "_csa2_shared_serial",
+            "_csa2_shared_parity",
+            "_csa2_staged_group",
+            "_csa2_staged_slot",
+            "_csa2_deferred_scale",
+        ):
+            self.__dict__.pop(name, None)
 
     def _release_context_tiles(self) -> None:
         """Free the previous prepare's eager context tiles and their staging scratch, which this prepare
@@ -945,35 +1060,44 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # otherwise short source prefixes would clip valid compressed keys.
         kv_lengths = [self.num_sparse_topk + length - 1 for length in query_lengths]
         requests = len(query_lengths)
-        query = torch.tensor(query_lengths, dtype=torch.int32, device="cpu")
-        kv = torch.tensor(kv_lengths, dtype=torch.int32, device="cpu")
+        # One upload of [query, kv, cu_q, cu_kv] lengths, then device copies into place.
+        packed = torch.tensor(
+            query_lengths
+            + kv_lengths
+            + list(accumulate(query_lengths, initial=0))
+            + list(accumulate(kv_lengths, initial=0)),
+            dtype=torch.int32,
+            device="cpu",
+        )
+        staged = self.__dict__.get("_csa2_context_lens")
+        if staged is None or staged.numel() < packed.numel():
+            staged = self._csa2_context_lens = torch.empty(
+                4 * self.query_lens_device.numel() + 2,
+                dtype=torch.int32,
+                device=self.query_lens_device.device,
+            )
+        self._copy_host("context_lens", staged[: packed.numel()], packed)
+        query, kv = packed[:requests], packed[requests : 2 * requests]
+        query_device, kv_device = staged[:requests], staged[requests : 2 * requests]
         self.query_lens_host[:requests].copy_(query)
-        self._copy_host("context_query_lens", self.query_lens_device[:requests], query)
+        self.query_lens_device[:requests].copy_(query_device)
         self._seq_lens = self.query_lens_host[:requests]
         self._seq_lens_cuda = self.query_lens_device[:requests]
         self._num_contexts = requests
         self._num_ctx_tokens = self._num_tokens = sum(query_lengths)
         self._num_generations = 0
         self.kv_lens[:requests].copy_(kv)
-        self._copy_host("context_kv_lens", self.kv_lens_cuda[:requests], kv)
+        self.kv_lens_cuda[:requests].copy_(kv_device)
         # THOP interprets context_lengths as Q lengths, independently of
         # past/current KV lengths. Keep them consistent with unfolded cuQ.
         self.prompt_lens_cpu[:requests].copy_(query)
-        self._copy_host("context_prompt_lens", self.prompt_lens_cuda[:requests], query)
+        self.prompt_lens_cuda[:requests].copy_(query_device)
         self.host_request_types[:requests].zero_()
         self.host_total_kv_lens.zero_()
         self.host_total_kv_lens[0] = sum(kv_lengths)
         self.max_seq_len = max(self.num_sparse_topk, max(kv_lengths))
-        self._copy_host(
-            "context_cu_q",
-            self.prepared_cu_q[: requests + 1],
-            torch.cat((query.new_zeros(1), query.cumsum(0).int())),
-        )
-        self._copy_host(
-            "context_cu_kv",
-            self.prepared_cu_kv[: requests + 1],
-            torch.cat((kv.new_zeros(1), kv.cumsum(0).int())),
-        )
+        self.prepared_cu_q[: requests + 1].copy_(staged[2 * requests : 3 * requests + 1])
+        self.prepared_cu_kv[: requests + 1].copy_(staged[3 * requests + 1 : 4 * requests + 2])
         self.cu_q_seqlens = self.prepared_cu_q[: requests + 1]
         self.cu_kv_seqlens = self.prepared_cu_kv[: requests + 1]
         self._bind_runtime_views(
@@ -1543,6 +1667,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         self._csa2_deferred_decode_outputs = False
         self._csa2_context_geometry = None
+        self.csa2_index_share = None
         if self.is_cuda_graph and hasattr(self, "_csa2_replay_capture_signature"):
             pending = getattr(self, "_csa2_pending_replay", None)
             signature = (
@@ -1594,9 +1719,31 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # (block-offset copies, whether on_update_kv_lens ran meanwhile)
             self._csa2_pending_prepare = (block_offsets, False)
             return
-        with scope as publication:
-            super().prepare()
-            self.prepare_csa2(swa_publication=publication)
+        # After a forward that recorded the step-done event (overlaps_step_glue), as in
+        # prepare_steady_decode_step, a generation-only prepare's page-table conversion
+        # (copy_batch_block_offsets in super().prepare()) and the steady refresh's copy run in that order on one
+        # side stream that waits only for that forward, beside the staging, each joined back where it ran. A
+        # prepare with context rows (decoder replay runs one mid-forward) stays on the current stream.
+        csa2_manager = isinstance(manager, CSA2CacheManager)
+        if csa2_manager and self.num_contexts == 0 and self.overlaps_step_glue:
+            manager._step_glue_stream = side_stream_after_step()
+        try:
+            with scope as publication:
+                super().prepare()
+                self.prepare_csa2(swa_publication=publication)
+        finally:
+            if csa2_manager:
+                manager._step_glue_stream = None
+
+    @property
+    def overlaps_step_glue(self) -> bool:
+        """Whether the one-engine speculative model records the step-done event that lets the next
+        generation prepare's page-table work overlap its staging (attention DP on SM107)."""
+        return (
+            self.mapping is not None
+            and self.mapping.enable_attention_dp
+            and get_sm_version() == 107
+        )
 
     @property
     def supports_steady_decode_step(self) -> bool:
@@ -1628,9 +1775,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._csa2_pending_prepare = None
         manager = self.kv_cache_manager
         assert isinstance(manager, CSA2CacheManager)
-        with manager._swa_publication_scope() as publication:
-            super().prepare_steady_decode_step(kv_lens, prompt_lens)
-            self.prepare_csa2(swa_publication=publication)
+        # After a forward that recorded the step-done event (overlaps_step_glue), this step's page-table
+        # conversion (copy_batch_block_offsets) and the steady refresh's copy run in that order on one side stream
+        # that waits only for that forward, beside the staging; each joins the executor stream back where it ran.
+        manager._step_glue_stream = side_stream_after_step() if self.overlaps_step_glue else None
+        try:
+            with manager._swa_publication_scope() as publication:
+                super().prepare_steady_decode_step(kv_lens, prompt_lens)
+                self.prepare_csa2(swa_publication=publication)
+        finally:
+            manager._step_glue_stream = None
 
     def _get_csa2_buffer(self, key, shape, dtype, *, like=None) -> torch.Tensor:
         # Preserve manager-local, shape-keyed addresses across graph replays.
@@ -1737,38 +1891,44 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
 
     def _check_owner_pages(
-        self, owners, owner_starts, owner_ends, allocated_until, page_count, rows=None
+        self,
+        owners,
+        owner_starts,
+        owner_ends,
+        allocated_until,
+        page_count,
+        rows=None,
+        global_pages=True,
     ):
-        """Raise unless the GLOBAL output groups and compressor state rows inside
-        the allocated capacity are mapped for ``owners``, which all read the same
+        """Raise unless the GLOBAL output groups (if ``global_pages``) and compressor state rows
+        inside the allocated capacity are mapped for ``owners``, which all read the same
         source rows. ``rows`` is as in ``_check_swa_write_pages``."""
-        from .cache_manager import CSA2CacheRole
-
         manager = self.kv_cache_manager
         block = manager.tokens_per_block
         starts = np.asarray(owner_starts, dtype=np.int64)
         ends = np.asarray(owner_ends, dtype=np.int64)
         allocated_until = np.asarray(allocated_until, dtype=np.int64)
-        by_ratio = {}
-        for owner in owners:
-            by_ratio.setdefault(manager.layout.compress_ratios[owner], []).append(owner)
-        for ratio, ratio_owners in by_ratio.items():
-            page_size = block // ratio
-            group_starts = starts // ratio
-            # Only groups inside the allocated capacity must be mapped.
-            group_ends = np.minimum(ends // ratio, -(-allocated_until // ratio))
-            group_first = group_starts // page_size
-            group_rows, group_columns = self._flat_page_ranges(
-                group_first,
-                np.where(
-                    group_ends > group_starts, (group_ends - 1) // page_size + 1 - group_first, 0
-                ),
-            )
-            group_pages = (group_rows if rows is None else rows[group_rows], group_columns)
-            specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
-            if not np.all(manager.batch_pages_allocated(specs, *group_pages, page_count)):
-                raise ValueError("CSA2 source output has no allocated GLOBAL page")
-            if ratio != 2:
+        for ratio, global_specs, state_specs in self._owner_check_groups(manager, tuple(owners)):
+            if global_pages:
+                page_size = block // ratio
+                group_starts = starts // ratio
+                # Only groups inside the allocated capacity must be mapped.
+                group_ends = np.minimum(ends // ratio, -(-allocated_until // ratio))
+                group_first = group_starts // page_size
+                group_rows, group_columns = self._flat_page_ranges(
+                    group_first,
+                    np.where(
+                        group_ends > group_starts,
+                        (group_ends - 1) // page_size + 1 - group_first,
+                        0,
+                    ),
+                )
+                group_pages = (group_rows if rows is None else rows[group_rows], group_columns)
+                if not np.all(
+                    manager.batch_pages_allocated(global_specs, *group_pages, page_count)
+                ):
+                    raise ValueError("CSA2 source output has no allocated GLOBAL page")
+            if state_specs is None:
                 continue
             state_first = (starts - starts % ratio) // block
             state_last = np.minimum(
@@ -1779,13 +1939,36 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 np.where(ends > starts, np.maximum(state_last - state_first, 0), 0),
             )
             state_pages = (state_rows if rows is None else rows[state_rows], state_columns)
-            specs = [
-                (owner, role)
-                for owner in ratio_owners
-                for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
-            ]
-            if not np.all(manager.batch_pages_allocated(specs, *state_pages, page_count)):
+            if not np.all(manager.batch_pages_allocated(state_specs, *state_pages, page_count)):
                 raise ValueError("CSA2 source rows have no allocated compressor state pages")
+
+    def _owner_check_groups(self, manager, owners: tuple) -> list:
+        """``_check_owner_pages``' ``(ratio, GLOBAL specs, compressor-state specs or None)`` per
+        compress ratio of ``owners``, in first-owner order; built once per owners."""
+        cached = getattr(self, "_csa2_owner_check_groups", None)
+        if cached is None or cached[0] is not manager.layout:
+            cached = self._csa2_owner_check_groups = (manager.layout, {})
+        groups = cached[1].get(owners)
+        if groups is None:
+            _, _, roles = _csa2_runtime()
+            by_ratio = {}
+            for owner in owners:
+                by_ratio.setdefault(manager.layout.compress_ratios[owner], []).append(owner)
+            groups = cached[1][owners] = [
+                (
+                    ratio,
+                    [(owner, roles.GLOBAL) for owner in ratio_owners],
+                    [
+                        (owner, state)
+                        for owner in ratio_owners
+                        for state in (roles.COMPRESSOR_KV, roles.COMPRESSOR_SCORE)
+                    ]
+                    if ratio == 2
+                    else None,
+                )
+                for ratio, ratio_owners in by_ratio.items()
+            ]
+        return groups
 
     @staticmethod
     def _flat_page_ranges(begin, counts):
@@ -1830,17 +2013,29 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tracked: PageTableBounds, targets, lives, rows: int
     ) -> np.ndarray | None:
         """Per row, the columns a copy of ``lives``-bounded sources into ``targets`` must cover (both
-        sides hold BAD_PAGE_INDEX past them); None when a side is unknown or off SM100/SM103."""
-        if not is_blackwell_datacenter():
+        sides hold BAD_PAGE_INDEX past them); None when a side is unknown or off the SM100 family."""
+        if not is_sm_100f():
             return None
         bound = np.zeros(rows, dtype=np.int64)
+        last_live = last_previous = None
         for target, live in zip(targets, lives):
             previous = tracked.get(target)
             if live is None or len(live) != rows or previous is None or len(previous) != rows:
                 return None
-            np.maximum(bound, live, out=bound)
-            np.maximum(bound, previous, out=bound)
+            # Shared rows (record_shared) are folded in once.
+            if live is not last_live:
+                np.maximum(bound, live, out=bound)
+                last_live = live
+            if previous is not last_previous:
+                np.maximum(bound, previous, out=bound)
+                last_previous = previous
         return bound.astype(np.int32)
+
+    def _table_bounds(self) -> PageTableBounds:
+        tracked = self._csa2_buffers.get(_BANK_TABLE_LIVE)
+        if tracked is None:
+            tracked = self._csa2_buffers[_BANK_TABLE_LIVE] = PageTableBounds()
+        return tracked
 
     def _copy_page_tables(
         self,
@@ -1855,14 +2050,14 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         fallback_columns: int | None = None,
         uploads: _CoalescedUploads | None = None,
         use_row_bounds: bool = True,
+        shared_entries: tuple | None = None,
     ) -> None:
-        """Copy into bank-owned tables and record their bounds after the copy."""
+        """Copy into bank-owned tables and record their bounds after the copy. ``shared_entries``:
+        ``PageTableBounds.entries(targets)`` when every target has the same ``lives`` row."""
         from .....pyexecutor import device_copy
         from . import kernel
 
-        tracked = self._csa2_buffers.get(_BANK_TABLE_LIVE)
-        if tracked is None:
-            tracked = self._csa2_buffers[_BANK_TABLE_LIVE] = PageTableBounds()
+        tracked = self._table_bounds()
         try:
             if descriptors is None:
                 torch._foreach_copy_(targets, sources)
@@ -1902,6 +2097,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self._csa2_steady_refresh = None
             raise
         tracked.prune()
+        if shared_entries is not None and lives:
+            tracked.record_shared(shared_entries, lives[0])
+            return
         for target, live in zip(targets, lives):
             tracked.record(target, live)
 
@@ -1973,6 +2171,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         reads = self._get_csa2_buffer("swa_reads", (layers, count, window), torch.int64)
         writes = self._get_csa2_buffer("swa_writes", (layers, count), torch.int64)
         visible = self._get_csa2_buffer("visible", (num_layers, count), torch.int64)
+        self.csa2_swa_reads = reads
         self.csa2_swa_indices = dict(enumerate(reads.unbind(0)))
         self.csa2_swa_write_slots = dict(enumerate(writes.unbind(0)))
         self.csa2_visible_lengths = dict(enumerate(visible.unbind(0)))
@@ -1984,6 +2183,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 self.csa2_swa_indices[layer] = missing_slot.expand(count, window)
                 self.csa2_swa_write_slots[layer] = missing_slot.expand(count)
         self._csa2_swa_resolved = True
+        # Counts resolutions: a raised read floor resolves the slots again within a forward.
+        self.csa2_swa_version = getattr(self, "csa2_swa_version", 0) + 1
         if count == 0:
             return
         floors = self.csa2_replay_start_positions
@@ -2095,9 +2296,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tables include the manager's sliding scratch mappings; no modulo ring
         addressing is synthesized here.
         """
-        from . import kernel
-        from .cache_manager import CSA2CacheManager, CSA2CacheRole
-
+        kernel, CSA2CacheManager, CSA2CacheRole = _csa2_runtime()
         self._csa2_deferred_decode_outputs = False
         self._csa2_ready_for_kv_update = False
         # Query tiles resolve against the tables prepared here (see get_query_tile_metadata).
@@ -2168,10 +2367,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self.csa2_replay_mode = "decoder" if decoder else "encoder"
             self.csa2_replay_cached_lengths = prefixes
         if hasattr(self, "_csa2_pending_swa_floors"):
-            replay_starts = [
-                floor if query_starts is not None else max(start, floor)
-                for start, floor in zip(replay_starts, self._csa2_pending_swa_floors)
-            ]
+            floors = self._csa2_pending_swa_floors
+            replay_starts = (
+                [floor for _, floor in zip(replay_starts, floors)]
+                if query_starts is not None
+                else list(map(max, replay_starts, floors))
+            )
             del self._csa2_pending_swa_floors
         self.csa2_replay_signature = (
             None
@@ -2254,14 +2455,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     self._csa2_buffers.pop(_BANK_WRITER, None)
                     replay_starts_np = np.asarray(replay_starts, dtype=np.int64)
                 if remapped:
-                    uploads = _CoalescedUploads(self)
-                    starts32 = starts_np.astype(np.int32)
-                    self._csa2_query_base = uploads.copy("query_base", starts32)
-                    uploads.copy("source_base", starts32)
-                    self.csa2_replay_start_positions = uploads.copy(
-                        "replay_starts", replay_starts_np
-                    )
-                    uploads.flush()
+                    self._upload_steady_bases(starts_np, replay_starts_np)
                 if refresh:
                     self._refresh_steady_page_tables(
                         swa_publication,
@@ -2272,6 +2466,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         allocated_until,
                         page_count,
                         page_versions,
+                    )
+                joined = np.flatnonzero(rows < 0) if remapped else ()
+                if len(joined) and not _STEADY_PAGE_CHECKS:
+                    self._check_owner_pages(
+                        manager.layout.kv_source_layer_ids,
+                        starts_np[joined],
+                        starts_np[joined] + lengths_np[joined],
+                        allocated_until[joined],
+                        page_count,
+                        joined,
+                        global_pages=False,
                     )
                 self.csa2_request_start_positions = tuple(starts)
                 self.reset_routing()
@@ -2616,7 +2821,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Run the owner part of a deferred context prepare, uploaded in its own batch."""
         *owner_inputs, prepared_ends = self._csa2_pending_owner_tables
         self._csa2_pending_owner_tables = None
-        uploads = _CoalescedUploads(self)
+        # Own staging key: the deferred context prepare of this forward already flushed the default one, and a key
+        # flushed twice per forward makes the host wait for the previous forward's second upload.
+        uploads = _CoalescedUploads(self, "coalesced_upload_owner")
         self._prepare_owner_tables(uploads.copy, *owner_inputs)
         self._prepare_shared_tables(uploads.copy)
         self._prepare_indexer_plans(uploads.copy)
@@ -2650,11 +2857,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if snapshot[:2] != previous[:2]:
             # The query lengths are uniform, so a moved request keeps its length.
             # Padding rows repeat one request: any of its previous rows serves.
-            if len(set(snapshot[2])) > 1:
+            lengths = snapshot[2]
+            if lengths and lengths.count(lengths[0]) != len(lengths):
                 return None
             previous_rows = dict(zip(zip(previous[0], previous[1]), range(len(previous[0]))))
             rows = np.fromiter(
-                (previous_rows.get(key, -1) for key in zip(snapshot[0], snapshot[1])),
+                map(previous_rows.get, zip(snapshot[0], snapshot[1]), itertools.repeat(-1)),
                 dtype=np.int64,
                 count=len(snapshot[0]),
             )
@@ -2683,7 +2891,53 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             moved |= rows < 0
         return moved
 
-    def _refresh_steady_page_tables(
+    def _upload_steady_bases(self, starts, replay_starts) -> None:
+        """Upload a remapped steady step's int64 ``starts`` (its query and source bases) and
+        ``replay_starts`` into their graph-stable buffers, with raw copies from one pinned buffer."""
+        count = len(starts)
+        query_base = self._get_csa2_buffer("query_base", (count,), torch.int32)
+        source_base = self._get_csa2_buffer("source_base", (count,), torch.int32)
+        replay = self._get_csa2_buffer("replay_starts", (count,), torch.int64)
+        self._csa2_query_base = query_base
+        self.csa2_replay_start_positions = replay
+        if not (count and query_base.is_cuda and prefer_pinned()):
+            uploads = _CoalescedUploads(self)
+            starts32 = starts.astype(np.int32)
+            uploads.copy("query_base", starts32)
+            uploads.copy("source_base", starts32)
+            uploads.copy("replay_starts", replay_starts)
+            uploads.flush()
+            return
+        upload = getattr(self, "_csa2_steady_upload", None)
+        if upload is None:
+            upload = self._csa2_steady_upload = PinnedUpload()
+        # The int32 bases, then the int64 replay starts from an 8-byte boundary.
+        offset = (4 * count + 7) // 8 * 8
+        host = upload.take(offset + 8 * count)
+        host[: 4 * count].view(np.int32)[:] = starts
+        host[offset:].view(np.int64)[:] = replay_starts
+        stream = current_stream()
+        upload.copy_to(query_base, 0, 4 * count, stream)
+        upload.copy_to(source_base, 0, 4 * count, stream)
+        upload.copy_to(replay, offset, 8 * count, stream)
+        upload.release(stream)
+
+    def _refresh_steady_page_tables(self, *args) -> None:
+        """:meth:`_refresh_steady_page_tables_now`, on the step-glue side stream that ran this step's conversion
+        when there is one, after it, then joined back."""
+        side = getattr(self.kv_cache_manager, "_step_glue_stream", None)
+        if side is None:
+            self._refresh_steady_page_tables_now(*args)
+            return
+        done = torch.cuda.Event()
+        try:
+            with torch.cuda.stream(side):
+                self._refresh_steady_page_tables_now(*args)
+        finally:
+            done.record(side)
+            torch.cuda.current_stream().wait_event(done)
+
+    def _refresh_steady_page_tables_now(
         self,
         swa_publication,
         request_ids,
@@ -2696,15 +2950,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     ) -> None:
         """Re-read the page tables of a steady step that crossed a page.
 
-        Check the pages written by changed and joining requests (the rows with
-        nonzero ``lengths``), then copy the tables into the buffers the consumers
-        already hold. ``starts``, ``lengths`` and ``floors`` are int64 arrays.
-        The copy plan holds for every steady step that reads the same converted
-        tables.
+        In debug mode, check the pages written by changed and joining requests (the
+        rows with nonzero ``lengths``) like a full prepare, then copy the tables into
+        the buffers the consumers already hold. ``starts``, ``lengths`` and ``floors``
+        are int64 arrays. The copy plan holds for every steady step that reads the
+        same converted tables.
         """
-        from . import kernel
-        from .cache_manager import CSA2CacheRole
-
+        kernel, _, CSA2CacheRole = _csa2_runtime()
         manager = self.kv_cache_manager
         published_swa = manager._get_swa_publication(
             swa_publication, self.kv_cache_block_offsets, request_ids, self.num_contexts, page_count
@@ -2713,8 +2965,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             manager.compute_batch_page_tables(
                 request_ids, self.num_contexts, page_versions=page_versions.tolist()
             )
-        rows = np.flatnonzero(lengths)
-        if rows.size:
+        rows = np.flatnonzero(lengths) if _STEADY_PAGE_CHECKS else ()
+        if len(rows):
             starts, lengths, floors, allocated_until = (
                 values[rows] for values in (starts, lengths, floors, allocated_until)
             )
@@ -2765,8 +3017,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 descriptors = [
                     kernel.table_copy_descriptor(*pair) for pair in zip(targets, sources)
                 ]
-            # The last element: columns past which every target holds BAD_PAGE_INDEX, or None
-            # while unknown or when a published SWA table (tracked elsewhere) is copied.
+            # Element 7: columns past which every target holds BAD_PAGE_INDEX, or None while
+            # unknown or when a published SWA table (tracked elsewhere) is copied. Element 8: the
+            # targets' bound entries, which share one live row.
             plan = self._csa2_steady_refresh = [
                 key,
                 targets,
@@ -2776,8 +3029,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 any(published_copies),
                 tuple(targets[owner_count:]),
                 None,
+                self._table_bounds().entries(targets),
             ]
-        _, targets, sources, descriptors, max_rows, copies_published, swa_targets, copied = plan
+        (
+            _,
+            targets,
+            sources,
+            descriptors,
+            max_rows,
+            copies_published,
+            swa_targets,
+            copied,
+            bound_entries,
+        ) = plan
         # The manager's per-row bounds cover the owner tables and the SWA tables
         # converted for the same batch, including a published SWA destination.
         if targets:
@@ -2801,6 +3065,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         else None
                     ),
                     use_row_bounds=bounded,
+                    shared_entries=bound_entries,
                 )
             if descriptors is not None:
                 plan[7] = None if copies_published else live
@@ -2897,7 +3162,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Launch a captured attention-TP decode forward's SWA slot refresh on a side stream after
         the model stream's work so far; the model stream's first ``_ensure_swa_slots`` joins it."""
         from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
-        from tensorrt_llm._utils import is_blackwell_datacenter
 
         from . import kernel
 
@@ -2906,7 +3170,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             positions is None
             or not positions.is_cuda
             or (self.mapping is not None and self.mapping.enable_attention_dp)
-            or not is_blackwell_datacenter()
+            or not is_sm_100f()
         ):
             return
         side = csa2_side_stream(positions.device, SWA_REFRESH_STREAM)
@@ -3121,6 +3385,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self.csa2_candidates = {}
         self.csa2_candidate_blocks = {}
         self.csa2_candidate_counts = {}
+        self._csa2_deferred_sparse_schedule = None
         self._csa2_last_layer = -1
         # Staging groups compact and record main scale bits again in every forward.
         self._csa2_stage_epoch = getattr(self, "_csa2_stage_epoch", 0) + 1
@@ -3145,6 +3410,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Resolve this forward's SWA slots on the current stream, before a layer forks side
         streams: the cache write reads them on this stream without joining those streams."""
         self._ensure_swa_slots()
+
+    def resolve_forward_tables(self) -> None:
+        """What the first layer's compression lookup does, before a forward forks a side stream
+        ahead of its layers: the deferred table preparations, and the armed SWA slot refresh fork
+        or else the slots on the current stream."""
+        if self._csa2_swa_fork_armed:
+            self._csa2_swa_fork_armed = False
+            self._launch_swa_refresh_fork()
+        if self._csa2_pending_prepare is not None:
+            self._prepare_deferred()
+        if self._csa2_pending_owner_tables is not None:
+            self._prepare_pending_owner_tables()
+        if self._csa2_swa_fork is None:
+            self._ensure_swa_slots()
 
     def global_slot_tile(
         self,
@@ -3300,17 +3579,36 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if scratch is None or scratch["page_capacity"] < required_pages:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 paged indexer metadata before graph capture")
-            page_capacity = required_pages
-            # Attention TP on SM100/SM103 (no mapping counts as TP, as in the workspace estimator):
+            scratch = {
+                "page_capacity": required_pages,
+                "radix_indices": torch.empty(
+                    (query_capacity, 10, manager.layout.index_topk),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                "radix_logits": torch.empty(
+                    (query_capacity, 10, manager.layout.index_topk),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                "schedules": {},
+                "schedule_serials": {},
+                # One descriptor set per owner compression ratio.
+                "descriptors": {},
+            }
+            self._csa2_indexer_workspaces[key] = scratch
+        page_capacity = scratch["page_capacity"]
+        descriptors = scratch["descriptors"].get(ratio)
+        if descriptors is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Warm up CSA2 paged indexer metadata before graph capture")
+            # Attention TP on the SM100 family (no mapping counts as TP, as in the workspace estimator):
             # DeepGEMM's paged logits mask the unallocated pages.
-            from tensorrt_llm._utils import is_blackwell_datacenter
-
             mapping = getattr(self, "mapping", None)
-            masked_pages = is_blackwell_datacenter() and not (
+            masked_pages = is_sm_100f() and not (
                 mapping is not None and mapping.enable_attention_dp
             )
-            scratch = {
-                "page_capacity": page_capacity,
+            descriptors = {
                 "block_table": torch.empty(
                     (query_capacity, page_capacity), dtype=torch.int32, device=device
                 ),
@@ -3330,28 +3628,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     dtype=torch.bool,
                     device=device,
                 ),
-                "radix_indices": torch.empty(
-                    (query_capacity, 10, manager.layout.index_topk),
-                    dtype=torch.int32,
-                    device=device,
-                ),
-                "radix_logits": torch.empty(
-                    (query_capacity, 10, manager.layout.index_topk),
-                    dtype=torch.float32,
-                    device=device,
-                ),
-                "schedules": {},
-                "schedule_serials": {},
             }
-            self._csa2_indexer_workspaces[key] = scratch
-        page_capacity = scratch["page_capacity"]
-        active_blocks = scratch["block_table"][:count]
+            scratch["descriptors"][ratio] = descriptors
+        active_blocks = descriptors["block_table"][:count]
         active_masked = (
-            scratch["masked_block_table"][:count] if scratch["masked_block_table"].numel() else None
+            descriptors["masked_block_table"][:count]
+            if descriptors["masked_block_table"].numel()
+            else None
         )
-        active_context = scratch["context_lengths"][:count]
-        active_visible = scratch["visible_lengths"][:count]
-        active_valid = scratch["valid_pages"][:count]
+        active_context = descriptors["context_lengths"][:count]
+        active_visible = descriptors["visible_lengths"][:count]
+        active_valid = descriptors["valid_pages"][:count]
         layout = manager.layout
         # Only a source of 8-position candidate blocks publishes from the block selection.
         publishes = (
@@ -3366,7 +3653,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             layout.index_topk,
             layout.candidate_topk_blocks if publishes else 0,
         )
-        request_context = scratch["request_context"][: count // next_n]
+        request_context = descriptors["request_context"][: count // next_n]
         # Owners of one compression ratio see identical decode context lengths,
         # so they share one paged-MQA schedule, refreshed once per forward as
         # the DSA indexer refreshes its own.
@@ -3405,10 +3692,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 bool(split_heads),
             )
         owner_pages = ceil_div(max_positions, native_page_size)
-        # The arena holds one group's descriptors at a time: every owner, graph copy and
-        # manager (target or draft) shares it. Keep them only if the arena provably holds this
+        # Each descriptor set holds one group of its ratio at a time: every owner, graph copy and
+        # manager (target or draft) shares it. Keep them only if the set provably holds this
         # group's derivation of this very forward (serials are unique per prepare).
-        if scratch.get("holder") != (group, serial):
+        if descriptors.get("holder") != (group, serial):
             # A capture always records its own refresh so replays follow the live page
             # tables and visible lengths. The upstream CuTe dispatcher already fuses these
             # integer outputs and records its launch directly in the decode CUDA graph.
@@ -3440,7 +3727,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     )
                 )
                 scratch["schedule_serials"][schedule_key] = serial
-            scratch["holder"] = (group, serial)
+            descriptors["holder"] = (group, serial)
         self.csa2_indexer_k_cache = manager.get_index_pages(owner)
         self.csa2_indexer_block_table = active_blocks
         self.csa2_indexer_masked_block_table = active_masked
@@ -3470,6 +3757,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """
         from tensorrt_llm.deep_gemm import get_paged_sparse_mqa_logits_metadata
 
+        # A deferred build that no attention core flushed starts here, as an undeferred one would have.
+        self.flush_sparse_schedule()
         owner = self.csa2_kv_sources[layer_idx]
         inputs = self._sparse_schedule_inputs(owner)
         if inputs is None:
@@ -3546,6 +3835,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self.is_cuda_graph,
             torch.cuda.is_current_stream_capturing(),
         )
+
+    def defer_sparse_schedule(self, owner: int, sparse_block: int) -> None:
+        """Record ``owner``'s ``prebuild_sparse_schedule`` for the next ``flush_sparse_schedule``."""
+        self._csa2_deferred_sparse_schedule = (owner, sparse_block, self._candidate_serial())
+
+    def flush_sparse_schedule(self) -> None:
+        """Run a deferred ``prebuild_sparse_schedule`` of this forward, after the calling stream's work so far."""
+        entry = self._csa2_deferred_sparse_schedule
+        self._csa2_deferred_sparse_schedule = None
+        if entry is not None and entry[2] == self._candidate_serial():
+            self.prebuild_sparse_schedule(entry[0], entry[1])
 
     def prebuild_sparse_schedule(self, owner: int, sparse_block: int) -> None:
         """Build the sparse logits schedule ``owner``'s candidate consumers share this forward
@@ -3703,25 +4003,27 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         *,
         num_owners: int = 1,
         attention_dp: bool = False,
+        descriptor_sets: int = 1,
     ) -> int:
         """Exact retained bytes for one native index descriptor arena, including schedule.
 
-        Call with admitted generation capacities, not current token lengths.
-        Index rows are read from the owner's cache pages in place, so no page
-        copies are retained. This intentionally excludes model projections,
+        Call with admitted generation capacities, not current token lengths, and one descriptor
+        set per distinct owner compression ratio. Index rows are read from the owner's cache pages
+        in place, so no page copies are retained. This intentionally excludes model projections,
         temporal priors, generic metadata, FMHA native/provider workspaces and
         transient logits; report those separately with get_workspace_bytes.
         """
-        if min(request_capacity, query_capacity, max_positions, topk, num_sms, num_owners) < 0:
+        if (
+            min(request_capacity, query_capacity, max_positions, topk, num_sms, num_owners) < 0
+            or descriptor_sets < 1
+        ):
             raise ValueError("CSA2 workspace capacities must be nonnegative")
-        from tensorrt_llm._utils import is_blackwell_datacenter
-
         pages_per_request = max(1, (max_positions + 63) // 64)
-        # Per query: int32 block table (and with attention TP on SM100/SM103 its masked-page copy
-        # for DeepGEMM) and one validity byte per page, context and visible lengths, the split-row
-        # request context, and the exact radix TopK scratch.
-        table_bytes = 8 if is_blackwell_datacenter() and not attention_dp else 4
-        per_query = pages_per_request * (table_bytes + 1) + 12 + 80 * topk
+        # Per query and descriptor set: int32 block table (and with attention TP on the SM100 family
+        # its masked-page copy for DeepGEMM) and one validity byte per page, context and visible
+        # lengths and the split-row request context; plus the shared exact radix TopK scratch.
+        table_bytes = 8 if is_sm_100f() and not attention_dp else 4
+        per_query = descriptor_sets * (pages_per_request * (table_bytes + 1) + 12) + 80 * topk
         return query_capacity * per_query + num_owners * (num_sms + 1) * 2 * 4
 
     @staticmethod

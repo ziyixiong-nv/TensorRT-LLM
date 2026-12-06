@@ -15,6 +15,7 @@ from tensorrt_llm._utils import is_sm_100f, is_sm_120f
 from ..params import SparseBackendForwardArgs, SparseMetadataParams, SparseParams
 
 if TYPE_CHECKING:
+    from .mega_attention import BlockReady
     from .metadata import CSA2TrtllmMetadata
 
 
@@ -182,6 +183,8 @@ class CSA2Params(SparseParams):
     # that path and is rejected elsewhere rather than silently downgraded, and
     # ``False`` pins BF16 staging.
     use_fp8_staging: bool | None = None
+    # Opt-in BF16 decode scorer logits for ``block_select_`` (off by default to keep FP32 logits).
+    bf16_block_select_logits: bool | None = None
 
     def __post_init__(self) -> None:
         if self.fuse_packed_output_rope and not self.use_packed_sparse_attention:
@@ -224,6 +227,9 @@ class CSA2BackendForwardArgs(SparseBackendForwardArgs):
     # Context: ``projected_quant_q`` is final at unit scale and no BF16 Q exists. Only the
     # fused context kernel consumes it, folding the staged KV scale alone into BMM1.
     projected_q_unit_scale: bool = False
+    # Context: ``projected_quant_q`` is at unit scale beside the BF16 Q; native staging moves it to
+    # the live scale as it does generation's FP8 Q, instead of a requantization from BF16.
+    projected_q_rescale: bool = False
     # Generation: int32 FP32 bits of amax(|Q|) raised with ``projected_quant_q``, which then
     # is all of Q staging reads; the scale derivation consumes and clears it.
     projected_q_amax: torch.Tensor | None = None
@@ -275,8 +281,9 @@ class CSA2ForwardState:
     index_k: torch.Tensor | None = None
     output_position_ids: torch.Tensor | None = None
     output_rotary_cos_sin: torch.Tensor | None = None
-    # (data, scale, positions, cos/sin) of the grouped128 o_a projection's FP8 input: the fused
-    # context kernel writes data and scale instead of the BF16 output and sets output_fp8_written.
+    # (data, scale, positions, cos/sin) of the o_a projection's FP8 input, grouped128 (FP32 scales)
+    # or grouped MXFP8 (uint8 UE8M0 scales): the fused context kernel writes data and scale instead
+    # of the BF16 output and sets output_fp8_written.
     output_fp8: tuple[torch.Tensor, ...] | None = None
     output_fp8_written: bool = False
     # (data, scale, positions, cos/sin) of the grouped MXFP8 o_a projection's input: the fused
@@ -297,6 +304,13 @@ class CSA2ForwardState:
     decode_start: torch.cuda.Event | None = None
     # The module entered the layer and published its cache rows (``publish_layer_rows``) itself.
     rows_published: bool = False
+    # (positions, cos/sin) when the decode runs MegaAttention (``mega_attention``) on the
+    # unrotated query, which then sets ``output_mega`` to its E4M3 output and packed scales.
+    mega_rope: tuple[torch.Tensor, torch.Tensor] | None = None
+    output_mega: tuple[torch.Tensor, torch.Tensor] | None = None
+    # With ``mega_rope``: MegaAttention counts its stored rows per 128-row block and the O-A,
+    # launched in its last wave, projects each block once its rows are in.
+    mega_ready: BlockReady | None = None
 
 
 @dataclass(frozen=True)

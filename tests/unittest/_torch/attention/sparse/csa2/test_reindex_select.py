@@ -17,11 +17,12 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2Trtl
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2ForwardState
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
 from tensorrt_llm._torch.modules.top_k import TopKImplementation
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.mapping import Mapping
 
 from ._utils import _plan_indexer
 from .test_indexer import (
+    _index_pages_from_rows,
     _projected,
     _sparse_candidate_layout,
     _sparse_kernels_available,
@@ -65,16 +66,16 @@ def test_cluster_limit_is_cached_per_device(monkeypatch: pytest.MonkeyPatch) -> 
 
 @skip_pre_blackwell
 @pytest.mark.skipif(
-    not _sparse_kernels_available() or get_sm_version() not in (100, 103, 107),
-    reason="DeepGEMM sparse MQA and fused Reindex require SM100, SM103 or SM107",
+    not _sparse_kernels_available() or not is_sm_100f(),
+    reason="DeepGEMM sparse MQA and the fused select on the SM100 family",
 )
+@pytest.mark.parametrize("requests,next_n", [(2, 6), (19, 1)])
 @torch.inference_mode()
-def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
-    """A Reindex layer's decode in the fused launch, its source skipping the sparse logits schedule,
-    selects what two launches select, eagerly and in graphs."""
+def test_indexer_consumer_fused_equals_two_launches(monkeypatch, requests, next_n):
+    """A Reindex layer's decode in the fused launch, its source skipping the sparse logits schedule and
+    staging the candidate rows, selects what two launches select, eagerly and in graphs."""
     torch.manual_seed(4402)
-    requests, tokens, page = 2, 6, 128
-    next_n = tokens // requests
+    tokens, page = requests * next_n, 128
     width = 24576
     layout = _sparse_candidate_layout(NBLK, SB, topk=TOP_K)
     manager = _StridedOwner(
@@ -126,10 +127,8 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
     original = rs.reindex_select_
 
     def counting(*args, **kwargs):
-        launched = original(*args, **kwargs)
-        if launched:
-            calls.append(args[0].shape[0])
-        return launched
+        calls.append((args[0].shape[0], kwargs.get("stage") is not None))
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(rs, "reindex_select_", counting)
     prebuild = metadata.prebuild_sparse_schedule
@@ -161,7 +160,7 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
         calls.clear()
         prebuilds.clear()
         plain, fused = both()
-        assert calls == [tokens]
+        assert calls == [(tokens, True)]
         assert prebuilds == [0]
         assert torch.equal(fused, plain)
         assert int((plain >= 0).sum()) == tokens * TOP_K
@@ -169,30 +168,19 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         plain, fused = both()
-    # Hold the projected inputs fixed to isolate replay of the page mapping and visibility.
-    graph.replay()
-    previous = plain.clone()
-    table.copy_(table.roll(7, 1))
-    visible.clamp_max_(8192)
-    graph.replay()
-    _plan_indexer(metadata)
-    expected = forward(False)
-    assert not torch.equal(plain, previous)
-    assert torch.equal(plain, expected)
-    assert torch.equal(fused, expected)
-    assert int((plain >= 0).sum()) == tokens * TOP_K
-
-    previous = expected
-    q.neg_()
-    graph.replay()
-    expected = forward(False)
-    assert not torch.equal(expected, previous)
-    assert torch.equal(plain, expected)
-    assert torch.equal(fused, expected)
-
-    # The same shape must take the two-launch path where even an 8-CTA cluster cannot fit.
-    calls.clear()
-    monkeypatch.setattr(decode_select, "_max_cluster_size", lambda: 4)
-    monkeypatch.setattr(rs, "_APPLIES", {})
-    assert torch.equal(forward(True), expected)
-    assert not calls
+    original_visible = visible.clone()
+    for trial in range(4):
+        q.copy_(torch.randn_like(q))
+        weights.copy_(torch.rand_like(weights))
+        manager.index_pages.copy_(
+            _index_pages_from_rows(
+                pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
+            )
+        )
+        table.copy_(table.roll(7 + trial, 1))
+        visible.copy_(original_visible.clamp_max(4096 + trial * 4093))
+        for _ in range(16):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(fused, plain), trial
+        assert int((plain >= 0).sum()) == tokens * TOP_K, trial

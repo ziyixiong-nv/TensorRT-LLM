@@ -71,6 +71,24 @@ class PageTableBounds:
         extent = self._address_range(target) if self._track_overlaps else None
         self._entries[id(target)] = (ref(target), extent, np.array(live, dtype=np.int64))
 
+    def entries(self, targets) -> tuple:
+        """Precomputed ``record_shared`` entries of ``targets``, valid while their views live."""
+        return tuple(
+            (id(target), ref(target), self._address_range(target) if self._track_overlaps else None)
+            for target in targets
+        )
+
+    def record_shared(self, entries: tuple, live: np.ndarray | None) -> None:
+        """Record one read-only bound for every target of ``entries`` (see ``entries``)."""
+        if live is None:
+            for key, _, _ in entries:
+                self._entries.pop(key, None)
+            return
+        shared = np.array(live, dtype=np.int64)
+        self._entries.update(
+            (key, (tensor_ref, extent, shared)) for key, tensor_ref, extent in entries
+        )
+
     def forget(self, target: torch.Tensor) -> None:
         self._entries.pop(id(target), None)
 

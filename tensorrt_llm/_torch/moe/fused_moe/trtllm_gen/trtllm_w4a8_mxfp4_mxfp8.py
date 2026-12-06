@@ -19,7 +19,7 @@ import os
 import torch
 
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
-from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import is_sm_100f
 
 from ..impl_contract import (
     MoEDeployment,
@@ -60,7 +60,7 @@ class TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl(TRTLLMGenW4a8Mxfp4Mxfp8Base):
         return check_trtllm_gen_leaf(cls, p, d)
 
     def supports_unfinalized_output(self) -> bool:
-        return self.unfinalized_output_opt_in and is_blackwell_datacenter()
+        return self.unfinalized_output_opt_in and is_sm_100f()
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()

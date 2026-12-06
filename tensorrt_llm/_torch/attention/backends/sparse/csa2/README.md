@@ -219,6 +219,8 @@ candidate source, also publishes the candidates. It ranks 32-position blocks,
 then 8-position blocks, then positions, ties lowest index first at every level,
 so it selects the masked TopK's positions up to the choice among exact ties at
 the k-th logit (and the publication's blocks up to ties at the k-th block).
+When opted into (`bf16_block_select_logits=True`), the scorer reduces its head
+sums in BF16 and writes BF16 logits; by default logits stay in FP32.
 
 TopK is exact by default: eligible prefill of at least 8192 score columns uses
 the single-pass self-sampling engine, narrower prefill and decode the radix
@@ -344,6 +346,9 @@ Decoder metadata rebuild. A normal page reserved for DSpark also remains in use
 if its block enters a later chunk's scratch range; only blocks without normal
 pages use scratch. Full-context logits and additional-output requests run
 every context row and can use scratch in both model halves.
+
+`TRTLLM_V41_DECODER_FP8_QUERY=1` is a precision opt-in, off by default, for context Decoder passes: their graphs
+project Q with its RoPE straight to the unit-scale E4M3 copy (saturating past 448) that context FMHA tiles attend.
 
 Ordinary text requests execute the intersection of each context chunk with
 the final prompt window `[max(0, prompt_end - window), prompt_end)`. Earlier

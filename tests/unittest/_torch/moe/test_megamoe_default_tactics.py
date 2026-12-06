@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4.1-Flash MegaMoE on four GPUs under a quantized combine: the per-tile publish and bulk FC2 store
-defaults match the previous default."""
+"""DeepSeek-V4.1-Flash MegaMoE on four GPUs: the quantized-combine defaults, SM107's gen-phase kernel above 1,024
+rows per rank, its decode schedule above the gen-phase table and its token comm launched as a programmatic dependent
+match the previous kernels, defaults and launch bit for bit."""
 
 import os
 import pickle
@@ -140,4 +141,156 @@ def test_megamoe_quantized_combine_tactics_bitwise() -> None:
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
     ) as executor:
         results = [executor.submit(_run_quantized_combine) for _ in range(_WORLD_SIZE)]
+        assert all(result.result() is None for result in results)
+
+
+# Rows per rank of the SM107 checks: a gen-phase bucket above 1,024 rows (scale factors on the plain plane), and
+# one above the gen-phase table.
+_SM107_GENPHASE_ROWS = 2048
+_SM107_DECODE_ROWS = 2560
+
+
+def _sm107_forward(rows: int, patches: tuple = ()) -> torch.Tensor:
+    """One forward of a fresh four-rank MoE at ``rows`` tokens per rank with ``patches`` on the MegaMoE op."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    rank, world_size = mpi_rank(), mpi_world_size()
+    mapping = Mapping(
+        world_size=world_size,
+        rank=rank,
+        gpus_per_node=world_size,
+        tp_size=world_size,
+        moe_ep_size=world_size,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["DeepseekV41ForCausalLM"],
+            hidden_size=_HIDDEN_SIZE,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            num_experts=_NUM_EXPERTS,
+            torch_dtype=torch.bfloat16,
+        ),
+        mapping=mapping,
+        quant_config=quant_config,
+        moe_backend="MEGAMOE_CUTEDSL",
+        max_num_tokens=rows,
+        moe_max_num_tokens=rows,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        # Compiled kernels and local workspaces are cached per tactic, not per kernel class.
+        patch.setattr(op.Sm100MegaMoENvfp4Runner, "kernel_cache", {})
+        patch.setattr(op.Sm100MegaMoENvfp4Runner, "_kernel_descriptor_cache", {})
+        patch.setattr(op, "_MEGAMOE_LOCAL_WORKSPACE_CACHE", {})
+        patch.setattr(op, "_MEGAMOE_FENCED_KEYS", set())
+        patch.setattr(op, "_MEGAMOE_FENCED_KEY_WS_REFS", {})
+        for name, value in patches:
+            patch.setattr(op, name, value)
+        torch.manual_seed(1701)
+        quantizer = NVFP4QuantizeUtil(
+            num_experts=_NUM_EXPERTS,
+            dtype=torch.bfloat16,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            hidden_size=_HIDDEN_SIZE,
+            quant_config=quant_config,
+        )
+        weights = quantizer.create_weights(x_sf_global=torch.tensor(448.0 * 6.0))
+        with create_moe(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=_TOP_K),
+            model_config=model_config,
+            reduce_results=False,
+            activation=SwigluActivation(clamp=10.0),
+        ) as moe:
+            moe.load_weights([weights])
+            moe.post_load_weights()
+            del weights
+            torch.manual_seed(1702 + rank)
+            x = torch.randn((rows, _HIDDEN_SIZE), dtype=torch.bfloat16) * 0.2
+            logits = torch.randn((rows, _NUM_EXPERTS), dtype=torch.bfloat16)
+            return moe(x, logits, all_rank_num_tokens=[rows] * world_size).clone()
+
+
+def _run_sm107_decode_schedule() -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    rank = mpi_rank()
+    torch.cuda.set_device(rank)
+    with torch.device(f"cuda:{rank}"), torch.inference_mode():
+        genphase = _sm107_forward(_SM107_GENPHASE_ROWS)
+        # The generic kernel and tactic these rows took while the gen-phase table ended at 1,024.
+        generic = _sm107_forward(
+            _SM107_GENPHASE_ROWS, (("_SM107_GENPHASE_MAX_TOKENS_PER_RANK", 1024),)
+        )
+        assert torch.isfinite(generic).all()
+        torch.testing.assert_close(genphase, generic, rtol=0, atol=0)
+        default = _sm107_forward(_SM107_DECODE_ROWS)
+        previous = op.default_megamoe_tactic(_SM107_DECODE_ROWS)
+        reference = _sm107_forward(
+            _SM107_DECODE_ROWS,
+            (
+                ("_default_megamoe_tactic_for_key", lambda key, *, num_tokens: previous),
+                ("_megamoe_default_tactic_candidates", lambda t: (t,)),
+            ),
+        )
+        assert torch.isfinite(reference).all()
+        torch.testing.assert_close(default, reference, rtol=0, atol=0)
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
+    reason=f"Requires {_WORLD_SIZE} GPUs",
+)
+@pytest.mark.skipif(get_sm_version() != 107, reason="SM107 decode schedule")
+def test_megamoe_sm107_decode_schedule_bitwise() -> None:
+    if mpi_world_size() == _WORLD_SIZE:
+        _run_sm107_decode_schedule()
+        return
+    if mpi_world_size() > 1:
+        pytest.skip(f"Requires MPI world size {_WORLD_SIZE} or a single process")
+    with MPIPoolExecutor(
+        max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
+    ) as executor:
+        results = [executor.submit(_run_sm107_decode_schedule) for _ in range(_WORLD_SIZE)]
+        assert all(result.result() is None for result in results)
+
+
+# Rows per rank of the token comm launch check: one decode shape.
+_SM107_TOKEN_COMM_ROWS = 864
+
+
+def _run_sm107_token_comm_launch() -> None:
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.rubin.inference.mega import (
+        token_comm_gen_specialized as token_comm,
+    )
+
+    rank = mpi_rank()
+    torch.cuda.set_device(rank)
+    with torch.device(f"cuda:{rank}"), torch.inference_mode():
+        programmatic = _sm107_forward(_SM107_TOKEN_COMM_ROWS)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(token_comm.GenphaseTokenComm, "programmatic_launch", False)
+            plain = _sm107_forward(_SM107_TOKEN_COMM_ROWS)
+        assert torch.isfinite(plain).all()
+        torch.testing.assert_close(programmatic, plain, rtol=0, atol=0)
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
+    reason=f"Requires {_WORLD_SIZE} GPUs",
+)
+@pytest.mark.skipif(get_sm_version() != 107, reason="SM107 gen-phase token comm")
+def test_megamoe_sm107_token_comm_launch_bitwise() -> None:
+    if mpi_world_size() == _WORLD_SIZE:
+        _run_sm107_token_comm_launch()
+        return
+    if mpi_world_size() > 1:
+        pytest.skip(f"Requires MPI world size {_WORLD_SIZE} or a single process")
+    with MPIPoolExecutor(
+        max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
+    ) as executor:
+        results = [executor.submit(_run_sm107_token_comm_launch) for _ in range(_WORLD_SIZE)]
         assert all(result.result() is None for result in results)

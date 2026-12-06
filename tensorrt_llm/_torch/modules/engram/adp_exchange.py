@@ -62,7 +62,7 @@ from .engram import ShardedFp8MultiHeadEmbedding, _multi_processor_count
 
 # Largest token budget per rank (max_num_tokens) of an engine that takes the exchange (it sizes the
 # peer buffers): decode-only engines; others keep the NCCL path.
-_MAX_ROWS = 256
+_MAX_ROWS = 1024  # 1K: past this the exchange gains little over the NCCL path
 
 _HASH_BLOCK = 512
 _RECV_BLOCK = 1024

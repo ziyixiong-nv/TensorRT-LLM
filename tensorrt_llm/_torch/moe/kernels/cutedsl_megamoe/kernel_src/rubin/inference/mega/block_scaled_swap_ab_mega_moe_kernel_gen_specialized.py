@@ -151,6 +151,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     scheduler_consumer_thread_count: ClassVar[int] = 11 * 32
     epilogue_register_count: ClassVar[int] = 256
     other_warp_register_count: ClassVar[int] = 80
+    # With weight_scale_codes 16 warps launch at 128 registers: 4 x 256 + 8 x 80 + 4 x 96
+    # fills the 64K file.
+    scale_decode_register_count: ClassVar[int] = 96
     tail_barrier_id: ClassVar[int] = 8
     largest_die_sm_count: ClassVar[int] = 112  # upper bound on the SM count of one die
 
@@ -224,6 +227,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             **shared_kernel_impl_requirements(),
             # Die-aware forms with a shared expert: auto (default) / on split its tiles between the dies, off does not.
             "shared_die_aware": OptionalRequirement(Optional[str]),
+            # the routed weights' scale factors as 4-bit exponent-offset codes.
+            "weight_scale_codes": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -346,6 +351,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.occupancy = 1
         self.architecture = "sm_107"
         self.threads_per_cta = 12 * 32
+        self.weight_scale_codes = bool(impl_desc.get("weight_scale_codes", False))
+        if self.weight_scale_codes:
+            if self.die_aware != "off" or self.helper_expert_count > 0:
+                # The code chunks are addressed by the tile's expert and row tile as stored, without these remaps.
+                raise ValueError("weight_scale_codes does not support die-aware weights or DLB helper slots.")
+            self.scale_decode_warp_start = self.threads_per_cta // 32
+            self.threads_per_cta += 4 * 32
         self.local_expert_count = self.expert_count // self.world_size
         if self.helper_expert_count > 0:
             self.home_expert_count = derive_helper_weight_ready_topology(
@@ -753,6 +765,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 else ""
             )
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
+            + ("_scalecodes" if self.weight_scale_codes else "")
         )
 
     @cute.jit
@@ -902,9 +915,20 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        # weight_scale_codes: per expert, 128-row tile and 256-wide K tile, 128 code words
+        # (helpers/scale_codes.py); the alphas then carry each expert's base exponent.
+        fc1_scale_codes: Optional[cute.Pointer] = None,
+        fc2_scale_codes: Optional[cute.Pointer] = None,
+        shared_live_word: Optional[cutlass.Int64] = None,
+        shared_rows: Optional[cutlass.Int32] = None,
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
+        if cutlass.const_expr(
+            (fc1_scale_codes is not None and fc2_scale_codes is not None) != self.weight_scale_codes
+            or (fc1_scale_codes is None) != (fc2_scale_codes is None)
+        ):
+            raise ValueError("Both weight scale codes must be present iff the descriptor has weight_scale_codes.")
 
         helper_ready_bundle = (hot_expert_weight_ready_flags, hot_expert_weight_ready_generation)
         if cutlass.const_expr(
@@ -1210,6 +1234,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            (fc1_scale_codes.toint(), fc2_scale_codes.toint()) if cutlass.const_expr(self.weight_scale_codes) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1228,6 +1253,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 stream,
                 topk_indices=topk_indices,
                 shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
+                shared_live_word=shared_live_word if cutlass.const_expr(self.reduce_shared_output) else None,
+                shared_rows=shared_rows if cutlass.const_expr(self.reduce_shared_output) else None,
             )
 
     @property
@@ -1487,6 +1514,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        scale_code_bases: Optional[Tuple[Int64, Int64]],
     ):
         """Compose scheduler, mainloop, epilogue, and the workspace tail reset."""
         self._mainloop.materialize_codegen_members()
@@ -1538,6 +1566,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         else:
             ab_pipeline = self._mainloop.create_ab_pipeline(self._smem_workspace, smem_base)
             token_pipeline = ab_pipeline
+        scale_code_barriers = self._mainloop.create_scale_code_barriers(self._smem_workspace, smem_base)
         tma_a_pipeline_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self._mainloop.num_weight_ab_stages
         )
@@ -1713,8 +1742,21 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 shared_fc2_tma_a_atom=shared_fc2_tma_a_atom,
                 shared_fc2_tma_sfa_atom=shared_fc2_tma_sfa_atom,
                 shared_kernel_extension=shared_kernel_extension,
+                scale_code_barriers=scale_code_barriers,
+                scale_code_bases=scale_code_bases,
             )
             iket.range_pop()
+
+        if cutlass.const_expr(self.weight_scale_codes):
+            if warp_idx >= Int32(self.scale_decode_warp_start):
+                cute.arch.warpgroup_reg_dealloc(self.scale_decode_register_count)
+                iket.range_push("genphase.scale_decode")
+                self._mainloop.run_scale_decode(
+                    ab_pipeline=ab_pipeline,
+                    scale_code_barriers=scale_code_barriers,
+                    first_thread=self.scale_decode_warp_start * 32,
+                )
+                iket.range_pop()
 
         if warp_idx == self.tma_b_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)

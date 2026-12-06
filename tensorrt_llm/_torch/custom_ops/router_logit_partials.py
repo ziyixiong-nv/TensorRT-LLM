@@ -30,25 +30,30 @@ class RouterLogitPartials:
 
     ``parts`` is ``[S, M, N]`` (rows may be a sliced view). It supports only the row slicing and
     splitting a MoE scheduler applies to logits; ``dsv4_route_nvfp4_quant`` is its one reader.
+    ``programmatic``: the reader launches as a programmatic dependent (PDL) of the producing
+    launch and waits for it before it reads the partials.
     """
 
-    __slots__ = ("parts",)
+    __slots__ = ("parts", "programmatic")
 
-    def __init__(self, parts: torch.Tensor):
+    def __init__(self, parts: torch.Tensor, programmatic: bool = False):
         if parts.dim() != 3 or parts.dtype != torch.float32 or parts.stride(2) != 1:
             raise ValueError(
                 f"expected FP32 [S, M, N] partials with unit expert stride, got "
                 f"{parts.dtype} {tuple(parts.shape)} {parts.stride()}"
             )
         self.parts = parts
+        self.programmatic = programmatic
 
     def __getitem__(self, rows: slice) -> "RouterLogitPartials":
         if not isinstance(rows, slice):
             raise TypeError("router logit partials take row slices only")
-        return RouterLogitPartials(self.parts[:, rows])
+        return RouterLogitPartials(self.parts[:, rows], self.programmatic)
 
     def split(self, sizes: Sequence[int]) -> List["RouterLogitPartials"]:
-        return [RouterLogitPartials(p) for p in self.parts.split(list(sizes), dim=1)]
+        return [
+            RouterLogitPartials(p, self.programmatic) for p in self.parts.split(list(sizes), dim=1)
+        ]
 
 
 def num_splits(num_tokens: int, num_experts: int) -> int:
@@ -77,10 +82,19 @@ def applies(x: torch.Tensor, weight: torch.Tensor, small_m: bool = False) -> boo
 
 def router_logit_partials(x: torch.Tensor, weight: torch.Tensor) -> RouterLogitPartials:
     """``x @ weight.T`` (BF16 ``[M, K]`` and ``[N, K]``) as FP32 K-chunk partials, one launch."""
+    from ..moe.kernels.blackwell import dsv4_router_partials
+
     num_tokens, hidden = x.shape
     num_experts = weight.shape[0]
     splits = num_splits(num_tokens, num_experts)
-    chunk = hidden // splits
-    a = x.as_strided((splits, num_tokens, chunk), (chunk, x.stride(0), 1))
-    b = weight.as_strided((splits, chunk, num_experts), (chunk, 1, hidden))
-    return RouterLogitPartials(torch.bmm(a, b, out_dtype=torch.float32))
+    if dsv4_router_partials.can_run(x, weight, splits):
+        parts = torch.empty((splits, num_tokens, num_experts), dtype=torch.float32, device=x.device)
+        dsv4_router_partials.run_router_partials(x, weight, parts)
+    else:
+        chunk = hidden // splits
+        a = x.as_strided((splits, num_tokens, chunk), (chunk, x.stride(0), 1))
+        b = weight.as_strided((splits, chunk, num_experts), (chunk, 1, hidden))
+        parts = torch.bmm(a, b, out_dtype=torch.float32)
+    return RouterLogitPartials(
+        parts, programmatic=dsv4_router_partials.TRTLLM_ENABLE_PDL and not is_blackwell_datacenter()
+    )

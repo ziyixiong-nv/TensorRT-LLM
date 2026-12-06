@@ -610,10 +610,11 @@ class _TwoOwners:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
 def test_paged_indexer_arena_is_refreshed_per_graph_copy_and_owner(monkeypatch):
-    """Graph copies of one metadata share the paged-indexer arena, which holds one owner's
-    descriptors at a time. A copy whose forward serial repeats another copy's (both copied from
-    one base) must not take the arena's descriptors -- the last owner's, here of another ratio and
-    width -- for its own owner's. A repeated prepare of one owner in one forward keeps them."""
+    """Graph copies of one metadata share the paged-indexer arena, which holds one descriptor set
+    per owner compression ratio. Deriving another ratio's owner (of another width) keeps an owner's
+    derivation of the same forward, so descriptors derived for every owner at the forward start are
+    the ones each layer binds; a copy repeating the serial (both copied from one base) binds its own
+    owner's, and a captured forward derives each ratio's owner once."""
     import copy
 
     torch.manual_seed(4319)
@@ -662,31 +663,31 @@ def test_paged_indexer_arena_is_refreshed_per_graph_copy_and_owner(monkeypatch):
         bound = copy_.prepare_indexer(layer)
         return bound.csa2_indexer_context_lengths.flatten().clone(), bound.csa2_indexer_max_seq_len
 
-    # Copy A: one forward over both owners leaves owner 1's (ratio 1) descriptors in the arena.
+    # Copy A: one forward derives both owners, as the forward start does.
     metadata._csa2_forward_serial = 7
     own, width = prepare(metadata, 0)
     assert int(own.max()) <= width
-    prepare(metadata, 1)
-    assert len(fills) == 2
-    # Copy B, copied from the same base, repeats copy A's serial.
+    other, other_width = prepare(metadata, 1)
+    assert len(fills) == 2 and other_width > width
+    # Copy B, copied from the same base, repeats copy A's serial: owner 1's derivation kept
+    # owner 0's, and each owner binds its own.
     second = copy.copy(metadata)
     second._csa2_forward_serial = 7
     assert second._csa2_indexer_workspaces is metadata._csa2_indexer_workspaces
     lengths, width = prepare(second, 0)
-    assert len(fills) == 3
     assert torch.equal(lengths, own) and int(lengths.max()) <= width
-    # The same owner again in the same forward keeps the arena.
-    prepare(second, 0)
-    assert len(fills) == 3
-    # A captured forward derives each owner once per stretch it holds the arena (the serial is
-    # constant within the forward) and its replays follow the live visibility.
+    lengths, width = prepare(second, 1)
+    assert torch.equal(lengths, other) and width == other_width
+    assert len(fills) == 2
+    # A captured forward derives each ratio's owner once (the serial is constant within the
+    # forward) and its replays follow the live visibility.
     second._csa2_forward_serial = 8
     fills.clear()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for layer in (0, 0, 1, 0):
             second.prepare_indexer(layer)
-    assert len(fills) == 3
+    assert len(fills) == 2
     for layer, shift in ((0, 40), (1, 80)):
         metadata.csa2_visible_lengths[layer].sub_(shift)
     graph.replay()
@@ -980,6 +981,108 @@ def test_multi_rank_candidate_publication_and_reindex(count, chunk_size, mixed, 
             _canonical(consumer_result), _canonical(expected_consumer), atol=0, rtol=0
         )
         assert bool((gathered_candidates >= 0).any(1).all())
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_wide_prefill_candidates_select_in_bf16(monkeypatch):
+    """A candidate consumer's prefill over 8192 candidate columns selects scores equal to the
+    FP32 copy's from DeepGEMM's BF16 logits where BF16 prefill Top-K applies, on engines the
+    serving warm-up compiled."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
+    from tensorrt_llm._torch.kernels.blackwell.top_k import (
+        gvr_topk_decode_self_sampling_host as host,
+    )
+
+    if not _sparse_kernels_available():
+        pytest.skip("DeepGEMM sparse MQA logits required")
+    torch.manual_seed(4327)
+    layout = CSA2Layout(
+        (1, 1), (0,), (0, 1), 0, candidate_topk_blocks=128, candidate_block_size=64, index_topk=512
+    )
+    positions, start, count = 9216, 9100, 4
+    manager = _StridedOwner(
+        layout, pack_rows(torch.randn(positions, 128, device="cuda", dtype=torch.bfloat16), "index")
+    )
+    q, _, weights = _projected(count)
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=count)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.csa2_kv_sources = {0: 0, 1: 0}
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_query_ranges = [(0, count)]
+    metadata.csa2_request_start_positions = [start]
+    metadata.csa2_request_lengths = [count]
+    metadata.csa2_global_max_positions = {0: positions}
+    metadata.csa2_global_page_sizes = {0: 128}
+    metadata.csa2_global_page_tables = {
+        0: torch.arange(positions // 128, device="cuda", dtype=torch.int32)[None]
+    }
+    visible = torch.arange(start + 1, start + 1 + count, device="cuda", dtype=torch.int32)
+    metadata.csa2_visible_lengths = {0: visible, 1: visible}
+    metadata.csa2_token_requests = torch.zeros(count, device="cuda", dtype=torch.int64)
+    metadata.csa2_indices = {}
+    metadata.csa2_candidates = {}
+    metadata.csa2_candidate_blocks = {}
+    metadata.csa2_candidate_counts = {}
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    state = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(count, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q,
+        index_weights=weights,
+    )
+    CSA2Indexer(layout, 0, 32, 128)(state, 0, count)
+    metadata.wait_candidates(0)
+    consumer = CSA2Indexer(layout, 1, 32, 128)
+    assert consumer.top_k.prefill_implementation == TopKImplementation.CUTE_DSL_GVR
+    logits, columns = [], []
+    score = consumer._sparse_candidate_logits
+    map_selection = csa2_indexer.map_selection_
+
+    def recorded_score(*args, **kwargs):
+        logits.append(score(*args, **kwargs))
+        return logits[-1]
+
+    def recorded_map(output_indices, logical_positions, valid_counts):
+        columns.append(output_indices.clone())
+        return map_selection(output_indices, logical_positions, valid_counts)
+
+    launcher = host._prefill_launcher
+    compiles = []
+
+    def counted_launcher(*args, **kwargs):
+        compiles.append(args)
+        return launcher(*args, **kwargs)
+
+    runs = []
+    for bf16 in (False, True):
+        logits.clear()
+        columns.clear()
+        with monkeypatch.context() as context:
+            context.setattr(csa2_indexer, "_bf16_prefill_topk", lambda bf16=bf16: bf16)
+            if bf16:
+                # The serving warm-up compiles the BF16 engines, so the forward compiles none.
+                csa2_indexer.prewarm_prefill_topk([consumer.top_k], max_cols=8192)
+                context.setattr(host, "_prefill_launcher", counted_launcher)
+            context.setattr(consumer, "_sparse_candidate_logits", recorded_score)
+            context.setattr(csa2_indexer, "map_selection_", recorded_map)
+            consumer(state, 0, count)
+        assert len(logits) == len(columns) == 1 and logits[0].shape[1] >= 8192
+        runs.append((logits[0], columns[0]))
+    assert not compiles
+    (plain, plain_columns), (bf16, bf16_columns) = runs
+    assert plain.dtype == torch.float32 and bf16.dtype == torch.bfloat16
+    # Only the order among tied scores may differ: each row selects the same scores.
+    for row in range(count):
+        picks = [picked[row][picked[row] >= 0].long() for picked in (plain_columns, bf16_columns)]
+        assert all(p.unique().numel() == p.numel() == 512 for p in picks)
+        chosen = [
+            torch.sort(scores[row].float()[p]).values for scores, p in zip((plain, bf16), picks)
+        ]
+        torch.testing.assert_close(chosen[1], chosen[0], atol=0, rtol=0)
 
 
 @skip_pre_blackwell
@@ -1303,8 +1406,7 @@ def test_gathered_decode_graph_grows_past_warmup_prefix(monkeypatch):
 def test_paged_metadata_eager_growth_reuses_bounded_arena():
     layout, manager, metadata, state = _single_request_state(32, two_owners=True)
     metadata.is_cuda_graph = False
-    previous = None
-    previous_capacity = 0
+    previous = {}
     for visible in (1, 2, 31, 32, 63, 64, 65, 66, 96, 127, 128):
         metadata.csa2_request_start_positions = [visible * 2 - 1]
         metadata.csa2_visible_lengths[0].fill_(visible)
@@ -1312,17 +1414,19 @@ def test_paged_metadata_eager_growth_reuses_bounded_arena():
         for owner in layout.kv_source_layer_ids:
             binding = metadata.prepare_indexer(owner)
             assert len(metadata._csa2_indexer_workspaces) == 1
-            # Index pages are read in place; only descriptors are retained,
-            # and not per exact sequence length or per owner.
+            # Index pages are read in place; only descriptors are retained, one set per owner
+            # compression ratio, not per exact sequence length.
             assert (
                 binding.csa2_indexer_k_cache.data_ptr() == manager.get_index_pages(owner).data_ptr()
             )
             capacity = binding.csa2_indexer_block_table.numel()
             pointer = binding.csa2_indexer_block_table.data_ptr()
-            if previous is not None and capacity == previous_capacity:
-                assert pointer == previous
-            previous, previous_capacity = pointer, capacity
-    assert previous_capacity <= 4
+            ratio = layout.compress_ratios[owner]
+            if ratio in previous and capacity == previous[ratio][1]:
+                assert pointer == previous[ratio][0]
+            previous[ratio] = (pointer, capacity)
+    assert len({pointer for pointer, _ in previous.values()}) == 2
+    assert max(capacity for _, capacity in previous.values()) <= 4
     # A changed packed-query geometry must replace its eager arena too.
     metadata.csa2_request_query_ranges = [(0, 2)]
     metadata.csa2_request_lengths = [2]
@@ -1347,8 +1451,8 @@ def test_native_graph_switches_ratio_two_and_one_owner():
     indexers = [CSA2Indexer(layout, owner, 32, 128) for owner in layout.kv_source_layer_ids]
 
     def run():
-        # Each output is independently owned even though both calls reuse
-        # the same descriptor buffers; each owner reads its own index pages.
+        # Each output is independently owned; the owners' ratios keep separate
+        # descriptor sets and each owner reads its own index pages.
         return tuple(indexer(state, 0, 1) for indexer in indexers)
 
     for _ in range(3):
@@ -1363,7 +1467,7 @@ def test_native_graph_switches_ratio_two_and_one_owner():
                 metadata.csa2_indexer_scheduler_metadata.data_ptr(),
             )
         )
-    assert pointers[0][1] == pointers[1][1]
+    assert pointers[0][1] != pointers[1][1]
     assert pointers[0][0] == manager.get_index_pages(0).data_ptr()
     assert pointers[1][0] == manager.get_index_pages(1).data_ptr()
     graph = torch.cuda.CUDAGraph()

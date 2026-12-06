@@ -147,6 +147,13 @@ def _get_mega_mhc():
     return mega_mhc
 
 
+@lru_cache(maxsize=None)
+def mega_mhc_pulls_x() -> bool:
+    """Whether ``mega_mhc`` on this device reads X as a two-rank pull combine's partials (SM107)."""
+    mega_mhc = _get_mega_mhc()
+    return get_sm_version() == 107 and mega_mhc is not None and "x_own" in (mega_mhc.__doc__ or "")
+
+
 # Streams on which ``mega_mhc`` already allocated its split barriers, so a capture there may take it.
 _MEGA_MHC_CAPTURE_STREAMS: set[int] = set()
 
@@ -277,9 +284,19 @@ _BIGFUSE_BLOCK_SIZE_OPTIONS = (128, 256, 512)
 # DeepGEMM leaves them free. Isolated profiling cannot see that and prefers
 # FMA.
 _PRE_MAPPING_DG_ONLY_MAX_M = 16
+# The same for SM107's attention-TP decode steps, which reach 64 tokens.
+_PRE_MAPPING_DG_ONLY_MAX_M_SM107 = 64
 # Its bigfuse width for lagged (V4.1) pre-mappings on SM100/SM103: widths tied in isolation do not
 # tie in the decode graph; 128 wins.
 _PRE_MAPPING_DG_ONLY_BIGFUSE_BS = 128
+
+
+@lru_cache(maxsize=None)
+def _dg_only_max_m(attention_tp: bool = False) -> int:
+    """Most tokens for which the pre-mapping offers only the split-K DeepGEMM on this device."""
+    if attention_tp and get_sm_version() == 107:
+        return _PRE_MAPPING_DG_ONLY_MAX_M_SM107
+    return _PRE_MAPPING_DG_ONLY_MAX_M
 
 
 def _dg_only_bigfuse_widths(lagged: bool) -> tuple[int, ...]:
@@ -343,6 +360,7 @@ class MhcPreMappingRunner(TunableRunner):
         hc_sinkhorn_eps: float,
         hc_post_mult_value: float,
         sinkhorn_repeat: int,
+        attention_tp: bool = False,
     ):
         self.n = n
         self.hidden_size = hidden_size
@@ -351,11 +369,12 @@ class MhcPreMappingRunner(TunableRunner):
         self.hc_sinkhorn_eps = hc_sinkhorn_eps
         self.hc_post_mult_value = hc_post_mult_value
         self.sinkhorn_repeat = sinkhorn_repeat
+        self.dg_only_max_m = _dg_only_max_m(attention_tp)
 
     def unique_id(self):
         # The small-M backend policy is part of the tactic space, so tactics
         # cached under another policy are not reused.
-        return (self.n, self.hidden_size, _PRE_MAPPING_DG_ONLY_MAX_M)
+        return (self.n, self.hidden_size, self.dg_only_max_m)
 
     def get_valid_tactics(
         self, inputs: List[torch.Tensor], profile: OptimizationProfile, **kwargs
@@ -363,7 +382,7 @@ class MhcPreMappingRunner(TunableRunner):
         N = inputs[1].shape[0]  # w_t is [N, K]
         valid_tile_n = tuple(tn for tn in _FMA_TILE_N_OPTIONS if N % tn == 0)
 
-        if inputs[0].shape[0] <= _PRE_MAPPING_DG_ONLY_MAX_M and _get_dg_fn() is not None:
+        if inputs[0].shape[0] <= self.dg_only_max_m and _get_dg_fn() is not None:
             widths = _dg_only_bigfuse_widths(kwargs.get("pre_mix_ext") is not None)
             return [("dg_splitk", 0, 0, bs) for bs in widths]
 
@@ -405,7 +424,7 @@ class MhcPreMappingRunner(TunableRunner):
             )
             # A cached tactic may carry a width these calls do not tune.
             widths = _dg_only_bigfuse_widths(kwargs.get("pre_mix_ext") is not None)
-            if M <= _PRE_MAPPING_DG_ONLY_MAX_M and bigfuse_bs not in widths:
+            if M <= self.dg_only_max_m and bigfuse_bs not in widths:
                 bigfuse_bs = _PRE_MAPPING_DG_ONLY_BIGFUSE_BS
         elif backend == "dg_nosplit":
             y_acc, r_acc, num_splits = mhc_gemm_rms_dg_cuda(x, w_t, M, N, K, num_splits=1)
@@ -491,6 +510,7 @@ def _get_pre_mapping_runner(
     hc_sinkhorn_eps: float,
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
+    attention_tp: bool = False,
 ) -> "MhcPreMappingRunner":
     key = (
         n,
@@ -500,6 +520,7 @@ def _get_pre_mapping_runner(
         hc_sinkhorn_eps,
         hc_post_mult_value,
         sinkhorn_repeat,
+        attention_tp,
     )
     runner = _pre_mapping_runner_cache.get(key)
     if runner is None:
@@ -511,6 +532,7 @@ def _get_pre_mapping_runner(
             hc_sinkhorn_eps=hc_sinkhorn_eps,
             hc_post_mult_value=hc_post_mult_value,
             sinkhorn_repeat=sinkhorn_repeat,
+            attention_tp=attention_tp,
         )
         _pre_mapping_runner_cache[key] = runner
     return runner
@@ -533,6 +555,7 @@ def mhc_pre_mapping_fused(
     norm_eps: float = 0.0,
     pre_mix_ext: torch.Tensor | None = None,
     bigfuse_residual: torch.Tensor | None = None,
+    attention_tp: bool = False,
 ):
     """Full pre-mapping pipeline: GEMM+sqrsum -> big_fuse.
 
@@ -555,6 +578,7 @@ def mhc_pre_mapping_fused(
         hc_sinkhorn_eps=hc_sinkhorn_eps,
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
+        attention_tp=attention_tp,
     )
 
     tuner = AutoTuner.get()
@@ -1333,10 +1357,10 @@ def _get_fused_hc_runner(
 
 
 def mhc_fused_hc(
-    x_prev: torch.Tensor,
+    x_prev: torch.Tensor | None,
     residual_prev: torch.Tensor,
-    post_mix_prev: torch.Tensor,
-    comb_mix_prev: torch.Tensor,
+    post_mix_prev: torch.Tensor | None,
+    comb_mix_prev: torch.Tensor | None,
     w_t_cur: torch.Tensor,
     hc_scale_cur: torch.Tensor,
     hc_base_cur: torch.Tensor,
@@ -1352,6 +1376,8 @@ def mhc_fused_hc(
     pre_mix_ext: torch.Tensor | None = None,
     deterministic: bool = False,
     mxfp8: bool = False,
+    nvfp4_scale: torch.Tensor | None = None,
+    fp8_1x128: bool = False,
 ):
     """Fuse the previous block's post_mapping with the current block's pre_mapping.
 
@@ -1402,8 +1428,22 @@ def mhc_fused_hc(
         layer_input_cur:   [B, hidden]    bf16 (input to this block's attn/MoE;
                                                 RMSNorm-normalized when norm_weight is given)
     ``mxfp8`` appends ``layer_input_cur`` as ``torch.ops.trtllm.mxfp8_quantize(layer_input_cur,
-    True)`` returns it when ``mega_mhc`` ran and writes swizzled scales, else None.
+    True)`` returns it when ``mega_mhc`` ran and writes swizzled scales, else None. An FP32
+    ``nvfp4_scale [1]`` appends ``fp4_quantize(layer_input_cur, nvfp4_scale, 16, False, False)`` as
+    ``(fp4, scales, fp8)`` when ``mega_mhc`` ran on SM107 without ``mxfp8``, else None; ``fp8`` is
+    ``fp8_quantize_1x128_packed_ue8m0(layer_input_cur, False)`` with ``fp8_1x128`` and a hidden size
+    that is a multiple of 512, else None.
+
+    ``x_prev``, ``post_mix_prev`` and ``comb_mix_prev`` all None map ``residual_prev`` as it is (only
+    the pre-mapping; ``residual_cur`` is ``residual_prev``). Only ``mega_mhc`` on SM107 runs that;
+    otherwise None is returned.
+
+    ``x_prev`` may also be an EP2 pull combine's output left to this boundary (``PulledMoeOutput``):
+    ``mega_mhc`` on SM107 reads its two partials and addend; every other path its ``finalize()``.
     """
+    pre_only = x_prev is None
+    pulled = None if pre_only or isinstance(x_prev, torch.Tensor) else x_prev
+    moe_quantized_slot = (None,) if nvfp4_scale is not None else ()
     force_deterministic = (
         os.getenv("FORCE_DETERMINISTIC", "0") == "1"
         or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
@@ -1416,41 +1456,63 @@ def mhc_fused_hc(
         and hidden_size % 1024 == 0
         and hidden_size <= _MEGA_MHC_MAX_HIDDEN
         and (1 if deterministic else 1024) <= residual_prev.shape[0] <= 1 << 20
-        and get_sm_version() in (100, 103, 107)
+        and get_sm_version() in ((107,) if pre_only else (100, 103, 107))
         and not AutoTuner.get().is_tuning_mode
         and (
             not torch.cuda.is_current_stream_capturing()
             or torch.cuda.current_stream().cuda_stream in _MEGA_MHC_CAPTURE_STREAMS
         )
         and _get_mega_mhc() is not None
+        and (pulled is None or mega_mhc_pulls_x())
     ):
         B = residual_prev.shape[0]
-        residual_cur = torch.empty_like(residual_prev)
-        post_mix_cur = torch.empty((B, n), dtype=torch.float32, device=x_prev.device)
-        comb_mix_cur = torch.empty((B, n * n), dtype=torch.float32, device=x_prev.device)
-        layer_input_cur = torch.empty_like(x_prev)
-        pre_mix_out = torch.empty((B, n), dtype=torch.float32, device=x_prev.device)
+        device = residual_prev.device
+        residual_cur = residual_prev if pre_only else torch.empty_like(residual_prev)
+        post_mix_cur = torch.empty((B, n), dtype=torch.float32, device=device)
+        comb_mix_cur = torch.empty((B, n * n), dtype=torch.float32, device=device)
+        layer_input_cur = torch.empty((B, hidden_size), dtype=residual_prev.dtype, device=device)
+        pre_mix_out = torch.empty((B, n), dtype=torch.float32, device=device)
         layer_input_mxfp8 = None
-        fp8_outputs = {}
+        quant_outputs = {}
         if mxfp8:
             sf_row_bytes = hidden_size // 32
-            values = torch.empty_like(x_prev, dtype=torch.float8_e4m3fn)
+            values = torch.empty_like(layer_input_cur, dtype=torch.float8_e4m3fn)
             scales = torch.empty(
-                -(-B // 128) * 128 * sf_row_bytes, dtype=torch.uint8, device=x_prev.device
+                -(-B // 128) * 128 * sf_row_bytes, dtype=torch.uint8, device=device
             )
             if B % 128:
                 # The kernel leaves the padding rows of the last 128-row tile; their scales are 0.
                 scales[B // 128 * 128 * sf_row_bytes :].zero_()
             layer_input_mxfp8 = values, scales
-            fp8_outputs = dict(y_fp8=values, y_tiled_sf=scales)
+            quant_outputs = dict(y_fp8=values, y_tiled_sf=scales)
+        moe_quantized = None
+        if nvfp4_scale is not None and not mxfp8 and get_sm_version() == 107:
+            # The NVFP4 MoE's input and, for its FP8 shared expert, the 1x128 copy from the same kernel.
+            fp4 = torch.empty(B, hidden_size // 2, dtype=torch.uint8, device=device)
+            fp4_scales = torch.empty(B, hidden_size // 16, dtype=torch.uint8, device=device)
+            quant_outputs = dict(y_nvfp4=fp4, y_nvfp4_sf=fp4_scales, nvfp4_global_scale=nvfp4_scale)
+            fp8_1x128_outputs = None
+            if fp8_1x128 and hidden_size % 512 == 0:
+                rows_padded = (B + 3) // 4 * 4
+                values = torch.empty_like(layer_input_cur, dtype=torch.float8_e4m3fn)
+                packed = torch.empty(
+                    hidden_size // 512, rows_padded, dtype=torch.int32, device=device
+                )
+                if rows_padded > B:
+                    packed[:, B:].zero_()
+                fp8_1x128_outputs = values, packed.t()[:B]
+                quant_outputs.update(y_fp8_1x128=values, y_fp8_1x128_sf=fp8_1x128_outputs[1])
+            moe_quantized = fp4, fp4_scales, fp8_1x128_outputs
+
+        pulled_inputs = {} if pulled is None else dict(x_own=pulled.own, x_peer=pulled.peer)
 
         def launch():
             _get_mega_mhc()(
-                x=x_prev,
+                x=x_prev if pulled is None else pulled.addend,
                 residual=residual_prev,
                 shifted_prev_mix=pre_mix_ext.contiguous().view(B, n, 1),
-                post_mix=post_mix_prev.contiguous().view(B, n, 1),
-                comb_res_mix=comb_mix_prev.contiguous().view(B, n, n),
+                post_mix=None if pre_only else post_mix_prev.contiguous().view(B, n, 1),
+                comb_res_mix=None if pre_only else comb_mix_prev.contiguous().view(B, n, n),
                 fn=w_t_cur,
                 mix_scales=hc_scale_cur,
                 mix_bases=hc_base_cur,
@@ -1463,12 +1525,13 @@ def mhc_fused_hc(
                 rmsnorm_weight=norm_weight,
                 rmsnorm_eps=norm_eps,
                 rmsnorm_scale=1.0,
-                new_residual=residual_cur,
+                new_residual=None if pre_only else residual_cur,
                 new_prev_mix=pre_mix_out.view(B, n, 1),
                 new_post_mix=post_mix_cur.view(B, n, 1),
                 new_comb_res_mix=comb_mix_cur.view(B, n, n),
                 y_bf16=layer_input_cur,
-                **fp8_outputs,
+                **quant_outputs,
+                **pulled_inputs,
             )
 
         launch()
@@ -1487,7 +1550,14 @@ def mhc_fused_hc(
             torch.cuda.current_stream().wait_stream(capture_stream)
             _MEGA_MHC_CAPTURE_STREAMS.add(capture_stream.cuda_stream)
         outputs = residual_cur, post_mix_cur, comb_mix_cur, layer_input_cur, pre_mix_out
-        return (*outputs, layer_input_mxfp8) if mxfp8 else outputs
+        if mxfp8:
+            outputs = (*outputs, layer_input_mxfp8)
+        return (*outputs, moe_quantized) if nvfp4_scale is not None else outputs
+
+    if pre_only:
+        return None
+    if pulled is not None:
+        x_prev = pulled.finalize()
 
     if deterministic and not force_deterministic:
         residual_cur = mhc_post_mapping_cuda(
@@ -1512,9 +1582,11 @@ def mhc_fused_hc(
                 norm_weight=norm_weight,
                 norm_eps=norm_eps,
                 pre_mix_ext=pre_mix_ext,
+                # Deterministic boundaries are the attention-TP replicas.
+                attention_tp=True,
             ),
         )
-        return (*outputs, None) if mxfp8 else outputs
+        return (*outputs, *((None,) if mxfp8 else ()), *moe_quantized_slot)
 
     runner = _get_fused_hc_runner(
         n=n,
@@ -1566,7 +1638,7 @@ def mhc_fused_hc(
         norm_eps=norm_eps,
         pre_mix_ext=pre_mix_ext,
     )
-    return (*outputs, None) if mxfp8 else outputs
+    return (*outputs, *((None,) if mxfp8 else ()), *moe_quantized_slot)
 
 
 # ---------------------------------------------------------------------------

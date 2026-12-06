@@ -21,7 +21,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream, private_stream
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -172,6 +172,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 num_sms,
                 num_owners=len(owners),
                 attention_dp=mapping is not None and mapping.enable_attention_dp,
+                descriptor_sets=len({layout.compress_ratios[i] for i in owners}),
             )
 
         # Eager arenas grow to a power-of-two page capacity. The graph arena
@@ -359,6 +360,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         state = getattr(args.sparse_backend_args, "state", None)
         if state is not None and state.query_rope is not None:
             raise ValueError("Only the CSA2 direct decode applies the query RoPE itself")
+        if state is not None and state.mega_rope is not None:
+            return self._forward_gen_mega(q, metadata, args, state)
         if self.gen_fmha_applies(q, metadata, args):
             return self._forward_gen_fmha(q, metadata, args)
         if args.attention_input_type == AttentionInputType.context_only:
@@ -382,8 +385,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
         The single decision point, a pure function of what a captured graph fixes: generation
         tiles of forwards without context tokens (which keeps the decoder passes of context
-        workers out) with at most ``MAX_ROWS`` query rows on this rank. Every layer of such a
-        forward takes it, so a staging group never sees part of a forward staged.
+        workers out) with at most ``direct_decode_max_rows`` query rows on this rank. Every layer
+        of such a forward takes it, so a staging group never sees part of a forward staged.
         """
         inputs = forward_args.sparse_backend_args
         state = getattr(inputs, "state", None)
@@ -404,13 +407,17 @@ class CSA2TrtllmAttention(TrtllmAttention):
     def direct_decode_serves(self, rows, context_tokens, main_width, device) -> bool:
         """The forward-level part of ``direct_decode_applies``: the module asks it before
         projecting, to leave the query RoPE to the launch."""
-        from .direct_decode import MAX_ROWS, direct_decode_device_supported, direct_decode_fits
+        from .direct_decode import (
+            direct_decode_device_supported,
+            direct_decode_fits,
+            direct_decode_max_rows,
+        )
 
         return (
             self.native_fp8
             and not self.sparse_params.use_packed_sparse_attention
             and context_tokens == 0
-            and 0 < rows <= MAX_ROWS
+            and 0 < rows <= direct_decode_max_rows(self.num_heads, device)
             and direct_decode_fits(self.num_heads, _SWA_TILE, main_width)
             and direct_decode_device_supported(device)
         )
@@ -462,6 +469,85 @@ class CSA2TrtllmAttention(TrtllmAttention):
             )
         )
 
+    def _forward_gen_mega(self, q, metadata, forward_args, state):
+        """Write this layer's cache rows and run its indexer as staging would, then attend with
+        MegaAttention on the unrotated query (``mega_attention``), leaving the O-A input in
+        ``state.output_mega``."""
+        from .mega_attention import drop_ready_rows, main_slots, mega_decode
+
+        if (
+            forward_args.attention_input_type != AttentionInputType.generation_only
+            or metadata.num_contexts
+        ):
+            raise ValueError("CSA2 MegaAttention serves generation tiles only")
+        # A candidate source's consumer schedule builds after MegaAttention (below), not beside it.
+        state.metadata._csa2_defer_sparse_schedule = True
+        try:
+            inputs = self.prepare_sparse_inputs(q, metadata, forward_args)
+        finally:
+            state.metadata._csa2_defer_sparse_schedule = False
+        query_ready = forward_args.sparse_backend_args.query_ready
+        if query_ready is not None:
+            query_ready.wait()
+        source = state.metadata
+        start = forward_args.sparse_backend_args.query_start
+        count = metadata.num_tokens
+        layer = self.sparse_params.layout.layer(self.layer_idx)
+        epoch = (
+            getattr(source, "_csa2_stage_epoch", 0),
+            getattr(source, "csa2_swa_version", 0),
+            torch.cuda.is_current_stream_capturing(),
+        )
+        cache = source.__dict__.setdefault("_csa2_mega_slots", {})
+        # Every layer reads its own SWA rows; one cast per forward serves them all.
+        reads = getattr(source, "csa2_swa_reads", None)
+        swa = None
+        if reads is not None and inputs.swa_indices.untyped_storage().data_ptr() == (
+            reads.untyped_storage().data_ptr()
+        ):
+            # Keyed by shape too: each captured graph keeps its own copy alive.
+            key = ("swa", tuple(reads.shape))
+            entry = cache.get(key)
+            if entry is None or entry[0] != epoch:
+                entry = cache[key] = (epoch, reads.int())
+            swa = entry[1][self.layer_idx][start : start + count]
+        if swa is None:
+            swa = inputs.swa_indices.int()
+        rows = None
+        if inputs.main_pool is not None:
+            # Layers sharing a KV owner and an index source select the same rows.
+            key = ("main", layer.kv_source, layer.index_source, start, count)
+            entry = cache.get(key)
+            if entry is None or entry[0] != epoch:
+                if inputs.main_mapping is not None:
+                    rows = main_slots(inputs.topk_indices, inputs.main_mapping)
+                else:
+                    rows = inputs.topk_indices.int()
+                entry = cache[key] = (epoch, rows)
+            rows = entry[1]
+        sinks = forward_args.attention_sinks
+        positions, cos_sin = state.mega_rope
+        block_ready = {} if state.mega_ready is None else {"ready": state.mega_ready}
+        state.output_mega = mega_decode(
+            q,
+            inputs.swa_pool,
+            swa,
+            inputs.main_pool,
+            rows,
+            positions[start : start + count],
+            cos_sin,
+            sinks if sinks.dtype == torch.float32 else sinks.float(),
+            1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            **block_ready,
+        )
+        try:
+            source.flush_sparse_schedule()
+        except BaseException:
+            drop_ready_rows(state.mega_ready)
+            raise
+        state.output_fp8_written = True
+        return forward_args.output
+
     def _forward_gen_fmha(self, q, metadata, forward_args):
         """Stage this tile with its indices as bank rows, then attend with the ``gen_fmha`` core."""
         from .gen_fmha import gen_sparse_attention
@@ -504,17 +590,15 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # A Reuse layer's main rows, selections and exported slots come from earlier layers: final
         # once the cache write launched here has passed its own dependency wait, query ready or not.
         main_ready = (
-            (ready or (rows_written and is_blackwell_datacenter()))
-            and reuse
-            and inputs.main_mapping is not None
+            (ready or (rows_written and is_sm_100f())) and reuse and inputs.main_mapping is not None
         )
-        # SM100/SM103 attention TP: a Full layer's decode starts once its selections are final; a
+        # SM100-family attention TP: a Full layer's decode starts once its selections are final; a
         # programmatic edge from the indexer's stream would start it early but resume it late.
         mapping = getattr(state.metadata if state is not None else metadata, "mapping", None)
         plain_edge = (
             layout is not None
             and layout.layer(self.layer_idx).mode == CSA2Mode.FULL
-            and is_blackwell_datacenter()
+            and is_sm_100f()
             and not (mapping is not None and mapping.enable_attention_dp)
         )
         row_image_bytes = 0
@@ -668,10 +752,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             or metadata.num_query_heads != self.num_heads
         ):
             raise ValueError("CSA2 Q geometry/dtype must match its BF16 metadata")
-        # SM100/SM103: the row write releases a direct decode early; it reads rows after its wait.
-        release = is_blackwell_datacenter() and self.direct_decode_applies(
-            q, metadata, forward_args
-        )
+        # SM100 family: the row write releases a direct decode early; it reads rows after its wait.
+        release = is_sm_100f() and self.direct_decode_applies(q, metadata, forward_args)
         inputs = self._resolve_sparse_inputs(count, forward_args, release_after_wait=release)
         if metadata.swa_pool.device != q.device:
             raise ValueError("CSA2 Q and metadata must be on the same CUDA device")
@@ -798,6 +880,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             inputs = CSA2BackendForwardArgs(
                 projected_quant_q=inputs.projected_quant_q,
                 projected_q_unit_scale=inputs.projected_q_unit_scale,
+                projected_q_rescale=inputs.projected_q_rescale,
                 projected_q_amax=inputs.projected_q_amax,
                 swa_pool=manager.get_swa_buffer(self.layer_idx),
                 swa_indices=source.csa2_swa_indices[self.layer_idx][start:end],
@@ -941,7 +1024,18 @@ class CSA2TrtllmAttention(TrtllmAttention):
             # The fused context kernel reads BMM1's dequant product from its own buffer, so a
             # context Q projected straight to unit-scale E4M3 keeps that scale: BMM1 takes the
             # staged KV scale alone, Q pays nothing, and the KV range is not capped by Q.
-            if fp8_q:
+            unit_q = context and inputs.projected_q_unit_scale
+            # Native staging moves a context tile's unit-scale Q to the live scale too, when that
+            # staging serves the tile (no shared bank).
+            rescale_q = (
+                context
+                and inputs.projected_q_rescale
+                and not unit_q
+                and inputs.projected_quant_q is not None
+                and metadata.shared_plan is None
+                and metadata.num_sparse_topk <= 4096
+            )
+            if fp8_q or rescale_q:
                 projected = inputs.projected_quant_q
                 if (
                     projected.numel() != q.numel()
@@ -949,8 +1043,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     or projected.device != q.device
                     or not projected.is_contiguous()
                 ):
-                    raise ValueError("CSA2 generation FP8 Q must match its BF16 query")
-            unit_q = context and inputs.projected_q_unit_scale
+                    raise ValueError("CSA2 projected FP8 Q must match its BF16 query")
             if unit_q and (
                 inputs.projected_quant_q is None or not self.runs_fused_context(metadata)
             ):
@@ -978,11 +1071,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 else None
             )
             q_fixup = None
-            if fp8_q:
+            if fp8_q or rescale_q:
                 # The staging moves the unit-scale Q to the live scale (rescale_fp8_query).
-                quant_q = inputs.projected_quant_q
-                q_fixup = (quant_q, forward_args.kv_scale_quant_orig)
-                forward_args.quant_q_buffer = quant_q.view(
+                q_fixup = (inputs.projected_quant_q, forward_args.kv_scale_quant_orig)
+            if fp8_q:
+                forward_args.quant_q_buffer = inputs.projected_quant_q.view(
                     metadata.num_tokens, self.num_heads, _HEAD_DIM
                 )
             elif generation:
@@ -1028,7 +1121,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                         raise ValueError(
                             "CSA2 projected FP8 Q must match its contiguous BF16 query"
                         )
-                    if not unit_q:
+                    if not unit_q and not rescale_q:
                         from .query_projection import fixup_fp8_query
 
                         fixup_fp8_query(q, quant_q, forward_args.quant_scale_qkv)

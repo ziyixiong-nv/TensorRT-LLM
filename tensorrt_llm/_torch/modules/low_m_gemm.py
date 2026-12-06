@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import pad_up
 
@@ -1045,14 +1045,17 @@ def lowm_fp8_mma_fits(m: int, n: int, k: int) -> bool:
 @functools.lru_cache(maxsize=None)
 def lowm_mma_options() -> Tuple[bool, bool]:
     """``(bf16_dequant, swap_ab)`` of the MMA kernel; both give the plain kernel's bits."""
-    return is_blackwell_datacenter(), is_blackwell_datacenter()
+    return is_sm_100f(), is_sm_100f()
 
 
 def lowm_tiles(n: int, rows: int, group_n: int = 0) -> int:
-    """8-column tiles per CTA that let the MMA kernel swap its operands at <= 8 rows, else 1."""
-    if 0 < rows <= 8 and lowm_mma_options()[1] and n % 16 == 0 and group_n % 16 == 0:
+    """8-column tiles per CTA: two to swap the MMA operands at <= 8 rows, and on SM107 above 16 rows."""
+    if n % 16 or group_n % 16:
+        return 1
+    if 0 < rows <= 8 and lowm_mma_options()[1]:
         return 2
-    return 1
+    # Above one row tile, half the CTAs keep SM107's large grids (O-A: 256 CTAs) in one wave.
+    return 2 if rows > 16 and get_sm_version() == 107 else 1
 
 
 @functools.lru_cache(maxsize=None)
@@ -1511,9 +1514,11 @@ def mxfp8_lowm_index_query(
     scale_swizzled: torch.Tensor,
     positions: torch.Tensor,
     cos_sin: torch.Tensor,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """RoPE'd index queries ``x @ dequant(weight).T`` as ``(data int8 [M, H, 64], scales uint8
-    [M, H, 4])``, bit for bit ``pack_index_queries_split`` of the plain ``mxfp8_lowm_linear``."""
+    [M, H, 4])``, bit for bit ``pack_index_queries_split`` of the plain ``mxfp8_lowm_linear``
+    (with the same ``rms_norm``)."""
     m, k = x.shape
     n = weight.shape[0]
     if n % 128:
@@ -1530,6 +1535,7 @@ def mxfp8_lowm_index_query(
         128,
         cos_sin.shape[0],
         scale_swizzled=True,
+        a_rms_eps=None if rms_norm is None else float(rms_norm[1]),
         n_tiles=4,
         bf16_dequant=bf16_dequant,
         swap_ab=swap_ab,
@@ -1547,7 +1553,7 @@ def mxfp8_lowm_index_query(
         graph_safe_from_dlpack(scales.view(rows, heads * 4)),
         graph_safe_from_dlpack(_pad_rows(positions.reshape(-1).to(torch.int32), rows)),
         _cute_view(cos_sin),
-        _cute_view(_no_gamma(x.device)),
+        _cute_view(_no_gamma(x.device) if rms_norm is None else rms_norm[0].view(1, k)),
         stream,
     )
     if rows != m:

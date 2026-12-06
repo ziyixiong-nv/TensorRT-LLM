@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -18,6 +19,19 @@ from tensorrt_llm._utils import (
 
 _STAGING_RING = 2
 _COPY_BLOCK = 1024
+
+_CURRENT_STREAMS: dict[tuple[int, int], torch.cuda.Stream] = {}
+
+
+def current_stream(device_index: int | None = None) -> torch.cuda.Stream:
+    """``torch.cuda.current_stream()`` without a per-call device lookup or Stream construction."""
+    if device_index is None:
+        device_index = torch._C._cuda_getDevice()
+    key = (device_index, torch._C._cuda_getCurrentRawStream(device_index))
+    stream = _CURRENT_STREAMS.get(key)
+    if stream is None:
+        stream = _CURRENT_STREAMS[key] = torch.cuda.current_stream(device_index)
+    return stream
 
 
 def copy_host_to_device(store: dict, key, destination: torch.Tensor, value: torch.Tensor) -> None:
@@ -73,6 +87,60 @@ def copy_host_to_device(store: dict, key, destination: torch.Tensor, value: torc
     if event is None:
         event = ring["events"][index] = torch.cuda.Event()
     event.record(current_cuda_stream(destination.device.index))
+
+
+class PinnedUpload:
+    """Two pinned host buffers feeding device buffers with raw copies.
+
+    A buffer is refilled or replaced only after the copies that last read it have completed, so
+    the raw copies need no pinned-allocator record.
+    """
+
+    def __init__(self) -> None:
+        self._buffers = [None, None]
+        self._arrays = [None, None]
+        self._read = [None, None]
+        self._next = 0
+
+    def take(self, nbytes: int) -> np.ndarray:
+        """The next buffer's first ``nbytes`` bytes, to fill before ``copy_to`` and ``release``."""
+        index = self._next
+        read = self._read[index]
+        if read is not None:
+            read.synchronize()
+        array = self._arrays[index]
+        if array is None or array.size < nbytes:
+            # A normal tensor: callers run both inside and outside inference mode.
+            with torch.inference_mode(False):
+                buffer = torch.empty(
+                    max(nbytes, 2 * (0 if array is None else array.size)),
+                    dtype=torch.uint8,
+                    pin_memory=prefer_pinned(),
+                )
+            self._buffers[index] = buffer
+            array = self._arrays[index] = buffer.numpy()
+        return array[:nbytes]
+
+    def copy_to(self, destination: torch.Tensor, offset: int, nbytes: int, stream) -> None:
+        """Copy bytes ``[offset, offset + nbytes)`` of the taken buffer into contiguous ``destination``."""
+        CUASSERT(
+            cudart.cudaMemcpyAsync(
+                destination.data_ptr(),
+                self._buffers[self._next].data_ptr() + offset,
+                nbytes,
+                cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                stream.cuda_stream,
+            )
+        )
+
+    def release(self, stream) -> None:
+        """Mark the taken buffer read by the copies issued on ``stream``; the next take uses the other."""
+        index = self._next
+        self._next = 1 - index
+        read = self._read[index]
+        if read is None:
+            read = self._read[index] = torch.cuda.Event()
+        read.record(stream)
 
 
 @triton.jit(do_not_specialize=["count"], do_not_specialize_on_alignment=["count"])

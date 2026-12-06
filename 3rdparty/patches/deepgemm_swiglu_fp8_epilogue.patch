@@ -1,0 +1,613 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# fp8_gemm_nt_swiglu: the SM100 1D1D FP8 GEMM of a [gate; up] weight with SwiGLU (optional clamp) and the 1x128
+# UE8M0 FP8 quantization of the result in the epilogue; N block j pairs gate rows [128j, +128) with the same up rows.
+# The accumulators are rounded into BF16 first, so D and its packed MN-major scales match the BF16 GEMM followed by
+# TensorRT-LLM's silu_and_mul_fp8_quantize_1x128_packed_ue8m0 bit for bit.
+# The epilogue keeps a row's BF16 values in shared memory (both TMA store stages) until its scale is known, and
+# the kernel keeps the plain GEMM's 56 registers per thread, so other kernels' CTAs still fit beside it.
+diff --git a/csrc/apis/gemm.hpp b/csrc/apis/gemm.hpp
+--- a/csrc/apis/gemm.hpp
++++ b/csrc/apis/gemm.hpp
+@@ -173,6 +173,44 @@
+     }
+ }
+ 
++// D = SwiGLU(A @ B.T) in E4M3 with per-row, per-128-column UE8M0 SFs packed into `int32` words (`sfd`:
++// `[m, ceil(d_n / 512)]`, MN-major with a 4-aligned M stride). B's rows are the gate rows then the up rows,
++// so `B.shape[0] == 2 * D.shape[1]`; `swiglu_limit` clamps gate from above and up to `[-limit, limit]`
++static void fp8_gemm_nt_swiglu(const std::pair<torch::Tensor, torch::Tensor>& a,
++                               const std::pair<torch::Tensor, torch::Tensor>& b,
++                               const torch::Tensor& d, const torch::Tensor& sfd,
++                               const std::optional<float>& swiglu_limit,
++                               const std::string& compiled_dims,
++                               const bool& disable_ue8m0_cast) {
++    const auto arch_major = jit->device.get_arch_major();
++    DG_HOST_ASSERT(arch_major == 10);
++    const auto major_a = get_major_type_ab(a.first);
++    const auto major_b = get_major_type_ab(b.first);
++    DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
++    check_major_type_cd(d);
++
++    const auto [m , k ] = check_ab_fp8_fp4(a.first, major_a, arch_major);
++    const auto [n , k_] = check_ab_fp8_fp4(b.first, major_b, arch_major);
++    const auto [m_, d_n] = get_shape<2>(d);
++    DG_HOST_ASSERT(m == m_ and k == k_ and n == 2 * d_n and d_n % 128 == 0);
++    DG_HOST_ASSERT(a.first.scalar_type() == torch::kFloat8_e4m3fn and b.first.scalar_type() == torch::kFloat8_e4m3fn);
++    DG_HOST_ASSERT(d.scalar_type() == torch::kFloat8_e4m3fn);
++    DG_HOST_ASSERT(sfd.scalar_type() == torch::kInt and sfd.dim() == 2);
++    DG_HOST_ASSERT(sfd.size(0) == m and sfd.size(1) == ceil_div(d_n, 512));
++    DG_HOST_ASSERT(sfd.stride(0) == 1 and sfd.stride(1) == align(m, 4));
++    for (const auto& tensor: {a.second, b.first, b.second, d, sfd})
++        DG_HOST_ASSERT(tensor.is_cuda() and tensor.device() == a.first.device());
++    if (m == 0)
++        return;
++
++    std::optional<std::tuple<int, int, int>> recipe = std::nullopt;
++    const auto [sfa, sfb, gran_k_a, gran_k_b] = layout::transform_sf_pair_into_required_layout(
++        a.second, b.second, m, n, k, recipe, std::nullopt, std::nullopt, std::nullopt, std::nullopt, disable_ue8m0_cast);
++    DG_HOST_ASSERT(sfa.scalar_type() == torch::kInt);
++    sm100_fp8_gemm_1d1d_swiglu(a.first, sfa, b.first, sfb, d, sfd, m, n, k, gran_k_a, gran_k_b,
++                               major_a, major_b, compiled_dims, swiglu_limit);
++}
++
+ static void fp8_fp4_gemm_nn(const std::pair<torch::Tensor, torch::Tensor>& a,
+                             const std::pair<torch::Tensor, torch::Tensor>& b,
+                             const torch::Tensor& d,
+@@ -998,6 +1036,11 @@
+           py::arg("compiled_dims") = "nk",
+           py::arg("disable_ue8m0_cast") = false,
+           py::arg("alpha") = std::nullopt);
++    m.def("fp8_gemm_nt_swiglu", &fp8_gemm_nt_swiglu,
++          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("sfd"),
++          py::arg("swiglu_limit") = std::nullopt,
++          py::arg("compiled_dims") = "nk",
++          py::arg("disable_ue8m0_cast") = false);
+     m.def("fp8_fp4_gemm_nn", &fp8_fp4_gemm_nn,
+           py::arg("a"), py::arg("b"), py::arg("d"),
+           py::arg("c") = std::nullopt, py::arg("recipe") = std::nullopt,
+diff --git a/csrc/jit_kernels/heuristics/config.hpp b/csrc/jit_kernels/heuristics/config.hpp
+--- a/csrc/jit_kernels/heuristics/config.hpp
++++ b/csrc/jit_kernels/heuristics/config.hpp
+@@ -25,6 +25,9 @@
+     // SM100 m-grouped psum layout padding contract
+     bool ensure_zero_padding = true;
+ 
++    // FP8 D of the SwiGLU of `[gate | up]` N blocks (`EpilogueSwiGLUFP8`); `n` counts both halves
++    bool swiglu = false;
++
+     // Shape for heuristic generation
+     int expected_m = 0, expected_n = 0, expected_k = 0, expected_num_groups = 0;
+     int get_expected_m() const { return expected_m > 0 ? expected_m : m; }
+@@ -53,10 +56,12 @@
+             DG_HOST_ASSERT(a_dtype == torch::kFloat8_e4m3fn or a_dtype == kPackedFP4);
+             DG_HOST_ASSERT(b_dtype == torch::kFloat8_e4m3fn or b_dtype == kPackedFP4);
+         }
+-        // FP8 D implies casting with dynamic per-32 UE8M0 SFD output, only exposed for batched GEMMs
++        // FP8 D implies casting with dynamic per-32 UE8M0 SFD output, only exposed for batched GEMMs,
++        // or the SwiGLU epilogue of normal GEMMs
+         DG_HOST_ASSERT(cd_dtype == torch::kBFloat16 or cd_dtype == torch::kFloat or
+-                       (cd_dtype == torch::kFloat8_e4m3fn and gemm_type == GemmType::Batched and
+-                        not with_accumulation));
++                       (cd_dtype == torch::kFloat8_e4m3fn and not with_accumulation and
++                        gemm_type == (swiglu ? GemmType::Normal : GemmType::Batched)));
++        DG_HOST_ASSERT(not swiglu or (cd_dtype == torch::kFloat8_e4m3fn and n % 256 == 0));
+         DG_HOST_ASSERT(num_sms % 2 == 0);
+     }
+ 
+@@ -77,6 +82,7 @@
+            << ", tc_util=" << desc.tc_util
+            << ", compiled_dims=" << desc.compiled_dims
+            << ", ensure_zero_padding=" << static_cast<int>(desc.ensure_zero_padding)
++           << ", swiglu=" << static_cast<int>(desc.swiglu)
+            << ", expected_m=" << desc.expected_m
+            << ", expected_n=" << desc.expected_n
+            << ", expected_k=" << desc.expected_k
+diff --git a/csrc/jit_kernels/heuristics/sm100.hpp b/csrc/jit_kernels/heuristics/sm100.hpp
+--- a/csrc/jit_kernels/heuristics/sm100.hpp
++++ b/csrc/jit_kernels/heuristics/sm100.hpp
+@@ -158,6 +158,15 @@
+                              candidates.end());
+         }
+ 
++        // SwiGLU pairs the two 128-row halves of a 256-column block, each half loaded by one TMA
++        if (desc.swiglu) {
++            const auto not_swiglu_layout = [](const Layout& layout) {
++                return layout.swap_ab or layout.block_m != 128 or layout.block_n != 256 or layout.cluster_n != 1;
++            };
++            candidates.erase(std::remove_if(candidates.begin(), candidates.end(), not_swiglu_layout),
++                             candidates.end());
++        }
++
+         DG_HOST_ASSERT(not candidates.empty());
+         return candidates;
+     }
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_gemm_1d1d.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <bit>
+ #include <format>
+ #include <torch/python.h>
+ 
+@@ -168,6 +169,84 @@
+     });
+ }
+ 
++// D = SwiGLU(A @ B.T) as E4M3 with 1x128 UE8M0 SFD, where B's rows are `[gate; up]` (`n` = 2 x D's width)
++static void sm100_fp8_gemm_1d1d_swiglu(const torch::Tensor& a, const torch::Tensor& sfa,
++                                       const torch::Tensor& b, const torch::Tensor& sfb,
++                                       const torch::Tensor& d, const torch::Tensor& sfd,
++                                       const int& m, const int& n, const int& k,
++                                       const int& gran_k_a, const int& gran_k_b,
++                                       const cute::UMMA::Major& major_a, const cute::UMMA::Major& major_b,
++                                       const std::string& compiled_dims,
++                                       const std::optional<float>& swiglu_limit) {
++    const auto desc = GemmDesc {
++        .gemm_type = GemmType::Normal,
++        .kernel_type = KernelType::Kernel1D1D,
++        .m = m, .n = n, .k = k, .num_groups = 1,
++        .a_dtype = a.scalar_type(), .b_dtype = b.scalar_type(),
++        .cd_dtype = d.scalar_type(),
++        .major_a = major_a, .major_b = major_b,
++        .with_accumulation = false,
++        .num_sms = runtime->get_num_sms(),
++        .tc_util = runtime->get_tc_util(),
++        .compiled_dims = compiled_dims,
++        .swiglu = true
++    };
++    const auto config = get_best_config<SM100ArchSpec>(desc);
++    const int half_block_n = config.layout.block_n / 2;
++
++    const auto tensor_map_a = make_tma_a_desc(major_a, a, m, k,
++                                              config.storage_config.load_block_m,
++                                              config.layout.block_k,
++                                              static_cast<int>(a.stride(get_non_contiguous_dim(major_a))), 1,
++                                              config.storage_config.swizzle_a_mode);
++    // Each TMA loads one half (gate or up rows) of a block
++    const auto tensor_map_b = make_tma_b_desc(major_b, b, n, k,
++                                              half_block_n,
++                                              config.layout.block_k,
++                                              static_cast<int>(b.stride(get_non_contiguous_dim(major_b))), 1,
++                                              config.storage_config.swizzle_b_mode);
++    const auto tensor_map_cd = make_tma_cd_desc(d, m, n / 2,
++                                                config.storage_config.store_block_m,
++                                                half_block_n,
++                                                static_cast<int>(d.stride(-2)), 1,
++                                                config.storage_config.swizzle_cd_mode);
++    const auto [sf_block_mn_a, sf_block_mn_b, sf_block_k] = get_sf_block_config(config, desc);
++    const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
++                                                 sf_block_mn_a, gran_k_a, 1, 0, 0, false, sf_block_k);
++    const auto tensor_map_sfb = make_tma_sf_desc(cute::UMMA::Major::MN, sfb, n, k,
++                                                 sf_block_mn_b / 2, gran_k_b, 1, 0, 0, false, sf_block_k);
++
++    // The clamp is a template constant (FP32 bits; 0 means none)
++    const float limit = swiglu_limit.value_or(0.0f);
++    const uint32_t limit_bits = limit > 0.0f ? std::bit_cast<uint32_t>(limit) : 0u;
++    const auto epilogue = EpilogueInput {
++        std::format("epilogue::transform::EpilogueSwiGLUFP8<{}u>", limit_bits),
++        {.sfd = static_cast<uint32_t*>(sfd.data_ptr()),
++         .sfd_stride = static_cast<uint32_t>(sfd.stride(-1)),
++         .shape_m = static_cast<uint32_t>(m), .shape_n = static_cast<uint32_t>(n / 2)}};
++
++    SM100FP8FP4Gemm1D1DRuntime::compile_and_launch("sm100_fp8_gemm_1d1d_swiglu", {
++        .gemm_desc = desc,
++        .gemm_config = config,
++        .options = {
++            .num_smem_bytes = config.pipeline_config.smem_size,
++            .grid_dim = dim3(config.launch_config.num_sms, 1, 1),
++            .block_dim = dim3(config.launch_config.num_threads, 1, 1),
++            .cluster_dim = dim3(config.layout.get_cluster_size(), 1, 1),
++        },
++        .epilogue = epilogue,
++        .gran_k_a = gran_k_a,
++        .gran_k_b = gran_k_b,
++        .k_alignment = gran_k_a,
++        .grouped_layout = nullptr,
++        .tensor_map_a = tensor_map_a,
++        .tensor_map_b = tensor_map_b,
++        .tensor_map_sfa = tensor_map_sfa,
++        .tensor_map_sfb = tensor_map_sfb,
++        .tensor_map_cd = tensor_map_cd
++    });
++}
++
+ static void sm100_m_grouped_fp8_fp4_gemm_contiguous_1d1d(const torch::Tensor& a, const torch::Tensor& sfa,
+                                                          const torch::Tensor& b, const torch::Tensor& sfb,
+                                                          const torch::Tensor& d,
+diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
+--- a/deep_gemm/__init__.py
++++ b/deep_gemm/__init__.py
+@@ -48,6 +48,7 @@
+     fp8_gemm_nt, fp8_gemm_nn,
+     fp8_gemm_tn, fp8_gemm_tt,
+     fp8_gemm_nt_skip_head_mid,
++    fp8_gemm_nt_swiglu,
+     m_grouped_fp4_gemm_nt_contiguous,
+     m_grouped_fp8_gemm_nt_contiguous,
+     m_grouped_fp8_gemm_nn_contiguous,
+diff --git a/deep_gemm/include/deep_gemm/epilogue/sm100_store_cd_swiglu.cuh b/deep_gemm/include/deep_gemm/epilogue/sm100_store_cd_swiglu.cuh
+new file mode 100644
+--- /dev/null
++++ b/deep_gemm/include/deep_gemm/epilogue/sm100_store_cd_swiglu.cuh
+@@ -0,0 +1,197 @@
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cute/atom/copy_traits_sm100.hpp>
++
++#include <deep_gemm/common/math.cuh>
++#include <deep_gemm/common/types.cuh>
++#include <deep_gemm/epilogue/transform.cuh>
++#include <deep_gemm/ptx/ld_st.cuh>
++#include <deep_gemm/ptx/tcgen05.cuh>
++
++namespace deep_gemm::epilogue {
++
++// SwiGLU of 8 gate/up accumulators into 4 BF16 pairs, in the operations of TensorRT-LLM's
++// `silu_and_mul_fp8_quantize_1x128_packed_ue8m0` on a BF16 D: BF16 rounding, clamp, x / (1 + __expf(-x)) * up and
++// BF16 rounding. The group's exponentials come first, as each IEEE division is a branch of its own.
++template <typename epilogue_op_t>
++CUTLASS_DEVICE void swiglu_of_8(uint32_t* gate, uint32_t* up, nv_bfloat162* values) {
++    float g[8], u[8], d[8];
++    #pragma unroll
++    for (uint32_t j = 0; j < 8; j += 2) {
++        const auto g2 = __bfloat1622float2(math::cast_into_bf16x2(gate[j], gate[j + 1]));
++        const auto u2 = __bfloat1622float2(math::cast_into_bf16x2(up[j], up[j + 1]));
++        g[j] = g2.x, g[j + 1] = g2.y, u[j] = u2.x, u[j + 1] = u2.y;
++    }
++    #pragma unroll
++    for (uint32_t j = 0; j < 8; ++ j) {
++        if constexpr (epilogue_op_t::kHasLimit) {
++            g[j] = fminf(g[j], epilogue_op_t::limit());
++            u[j] = fminf(fmaxf(u[j], -epilogue_op_t::limit()), epilogue_op_t::limit());
++        }
++        d[j] = 1.0f + __expf(-g[j]);
++    }
++    #pragma unroll
++    for (uint32_t j = 0; j < 8; j += 2)
++        values[j / 2] = __floats2bfloat162_rn(g[j] / d[j] * u[j], g[j + 1] / d[j + 1] * u[j + 1]);
++}
++
++// SwiGLU of `kNumPairs * 2` columns of this thread's row, read from TMEM `kNumElemsPerLoad` gate and up columns at
++// a time; `after_loads` runs after the last load
++template <uint32_t kNumOutCols, uint32_t kNumElemsPerLoad, typename epilogue_op_t, uint32_t kNumPairs,
++          typename after_loads_t>
++CUTLASS_DEVICE void tmem_swiglu(const uint32_t& tmem_addr, nv_bfloat162 (&values)[kNumPairs],
++                                const after_loads_t& after_loads) {
++    DG_STATIC_ASSERT(kNumElemsPerLoad == 8 or kNumElemsPerLoad == 16, "Invalid load width");
++    using tmem_load_t = cute::conditional_t<kNumElemsPerLoad == 16, cute::SM100_TMEM_LOAD_32dp32b16x,
++                                                                    cute::SM100_TMEM_LOAD_32dp32b8x>;
++    constexpr uint32_t kNumLoads = kNumPairs * 2 / kNumElemsPerLoad;
++    #pragma unroll
++    for (uint32_t k = 0; k < kNumLoads; ++ k) {
++        uint32_t gate[kNumElemsPerLoad], up[kNumElemsPerLoad];
++        [&]<size_t... Is>(cute::index_sequence<Is...>) {
++            tmem_load_t::copy(tmem_addr + k * kNumElemsPerLoad, gate[Is]...);
++            tmem_load_t::copy(tmem_addr + kNumOutCols + k * kNumElemsPerLoad, up[Is]...);
++        }(cute::make_index_sequence<kNumElemsPerLoad>{});
++        cutlass::arch::fence_view_async_tmem_load();
++        if (k == kNumLoads - 1)
++            after_loads();
++
++        #pragma unroll
++        for (uint32_t j = 0; j < kNumElemsPerLoad; j += 8)
++            swiglu_of_8<epilogue_op_t>(gate + j, up + j, values + (k * kNumElemsPerLoad + j) / 2);
++    }
++}
++
++// Non-swap-AB store of `EpilogueSwiGLUFP8`: each thread owns one row of the `[gate | up]` accumulator tile and
++// writes its 128 E4M3 SwiGLU values and their UE8M0 SF
++// NOTES: the row's BF16 values wait for the SF in shared memory (both TMA store stages), not in registers, so that
++// the kernel keeps the register budget of a plain GEMM and other kernels' CTAs can still run beside it
++template <uint32_t BLOCK_M, uint32_t BLOCK_N,
++          uint32_t STORE_BLOCK_M, uint32_t STORE_BLOCK_N,
++          uint32_t kSwizzleCDMode,
++          uint32_t kNumTMAStoreStages,
++          uint32_t kNumUMMAStoreThreads,
++          uint32_t kNumOverlappedTmemCols,
++          typename epilogue_op_t,
++          typename smem_t>
++CUTLASS_DEVICE void
++sm100_store_cd_swiglu(smem_t& smem, uint32_t& tma_stage_idx,
++                      const uint32_t& tmem_base_addr,
++                      const uint32_t& base_m_idx, const uint32_t& out_n_idx,
++                      const uint32_t& epilogue_warp_idx, const uint32_t& lane_idx,
++                      const epilogue_op_t& epilogue_op,
++                      const bool& reverse_load_order,
++                      const cutlass::arch::ClusterTransactionBarrier* tmem_overlap_barrier,
++                      const cutlass::arch::ClusterTransactionBarrier* tmem_empty_barrier,
++                      const cute::TmaDescriptor& tensor_map_cd) {
++    using cd_dtype_t = typename smem_t::cd_dtype;
++    constexpr uint32_t kNumOutCols = BLOCK_N / 2;
++    // One chunk is one 16B bank group of the E4M3 row; its BF16 values take one bank group in each stage's row
++    constexpr uint32_t kNumBankGroupBytes = 16;
++    constexpr uint32_t kNumElemsPerChunk = kNumBankGroupBytes / sizeof(cd_dtype_t);
++    constexpr uint32_t kNumPairsPerChunk = kNumElemsPerChunk / 2;
++    constexpr uint32_t kNumChunks = kNumOutCols / kNumElemsPerChunk;
++    DG_STATIC_ASSERT(cute::is_same_v<cd_dtype_t, cutlass::float_e4m3_t>, "SwiGLU D must be E4M3");
++    DG_STATIC_ASSERT(BLOCK_M == STORE_BLOCK_M and STORE_BLOCK_M == kNumUMMAStoreThreads, "One row per thread");
++    DG_STATIC_ASSERT(kNumOutCols == STORE_BLOCK_N and kNumOutCols == epilogue_op_t::kSFGranN,
++                     "A block must store exactly one SF group per row");
++    DG_STATIC_ASSERT(kSwizzleCDMode == kNumOutCols * sizeof(cd_dtype_t), "One swizzled atom row per output row");
++    DG_STATIC_ASSERT(kNumOverlappedTmemCols <= kNumElemsPerChunk, "Overlapped columns must come with the first chunk");
++    DG_STATIC_ASSERT(kNumTMAStoreStages == 2 and kNumPairsPerChunk == 8, "The BF16 row takes both stages' rows");
++
++    // Wait for both stages to be released: the other stage holds half of the BF16 row
++    if (epilogue_warp_idx == 0)
++        cute::tma_store_wait<0>();
++    cutlass::arch::NamedBarrier::sync(kNumUMMAStoreThreads, 0);
++
++    // Gate columns are `[0, kNumOutCols)` of the accumulator, up columns the next `kNumOutCols`
++    // NOTES: overlapped columns are the last ones of a reversed stage (up) and the first ones of the other (gate),
++    // so they come with the first chunk
++    const auto chunk_col = [&](const uint32_t& i) {
++        return (reverse_load_order ? kNumChunks - 1 - i : i) * kNumElemsPerChunk;
++    };
++    const auto row_offset = (epilogue_warp_idx * 32 + lane_idx) * kSwizzleCDMode;
++    const auto out_row = reinterpret_cast<uint8_t*>(smem.cd[tma_stage_idx]) + row_offset;
++    const auto other_stage_idx = (tma_stage_idx + 1) % kNumTMAStoreStages;
++    const auto other_row = reinterpret_cast<uint8_t*>(smem.cd[other_stage_idx]) + row_offset;
++    const auto bank_group = [&](uint8_t* row, const uint32_t& col) {
++        const auto group = (col / kNumElemsPerChunk) ^ (lane_idx % (kSwizzleCDMode / kNumBankGroupBytes));
++        return row + group * kNumBankGroupBytes;
++    };
++
++    // Pass 1: SwiGLU of each chunk from TMEM, the row's amax, and the BF16 values into shared memory
++    nv_bfloat162 amax_pair = __float2bfloat162_rn(0.0f);
++    const auto keep_chunk = [&](const uint32_t& i, const nv_bfloat162 (&values)[kNumPairsPerChunk]) {
++        const auto words = reinterpret_cast<const uint32_t*>(values);
++        #pragma unroll
++        for (uint32_t j = 0; j < kNumPairsPerChunk; ++ j)
++            amax_pair = __hmax2(amax_pair, __habs2(values[j]));
++        ptx::st_shared(bank_group(other_row, chunk_col(i)), words[0], words[1], words[2], words[3]);
++        ptx::st_shared(bank_group(out_row, chunk_col(i)), words[4], words[5], words[6], words[7]);
++    };
++    {
++        // The first chunk takes one load, which releases the overlapped columns
++        nv_bfloat162 values[kNumPairsPerChunk];
++        tmem_swiglu<kNumOutCols, kNumElemsPerChunk, epilogue_op_t>(tmem_base_addr + chunk_col(0), values, [&]() {
++            if constexpr (kNumOverlappedTmemCols > 0) {
++                ptx::tcgen05_before_thread_sync();
++                tmem_overlap_barrier->arrive(0u);
++            }
++        });
++        keep_chunk(0, values);
++    }
++    #pragma unroll 1
++    for (uint32_t i = 1; i < kNumChunks; ++ i) {
++        nv_bfloat162 values[kNumPairsPerChunk];
++        tmem_swiglu<kNumOutCols, kNumElemsPerChunk / 2, epilogue_op_t>(tmem_base_addr + chunk_col(i), values, [&]() {
++            if (i == kNumChunks - 1) {
++                ptx::tcgen05_before_thread_sync();
++                tmem_empty_barrier->arrive(0u);
++            }
++        });
++        keep_chunk(i, values);
++    }
++
++    // The UE8M0 SF of the row's 128 values, as the standalone kernel derives it
++    const float amax = fmaxf(fmaxf(__low2float(amax_pair), __high2float(amax_pair)), 1e-10f);
++    __nv_fp8_e8m0 sf;
++    sf.__x = __nv_cvt_float_to_e8m0(amax * math::fast_rcp(448.0f), __NV_SATFINITE, cudaRoundPosInf);
++    const float sf_inv = sf.__x == 0 ? 1.0f : exp2f(127.0f - static_cast<float>(sf.__x));
++
++    // Pass 2: cast each chunk into E4M3, in place of its second half in the output row's 128B-swizzled atom
++    #pragma unroll 1
++    for (uint32_t c = 0; c < kNumOutCols; c += kNumElemsPerChunk) {
++        uint4 halves[2] = {ptx::ld_shared(reinterpret_cast<const uint4*>(bank_group(other_row, c))),
++                           ptx::ld_shared(reinterpret_cast<const uint4*>(bank_group(out_row, c)))};
++        const auto pairs = reinterpret_cast<const nv_bfloat162*>(halves);
++        uint32_t words[4];
++        #pragma unroll
++        for (uint32_t w = 0; w < 4; ++ w) {
++            uint16_t fp8x2[2];
++            #pragma unroll
++            for (uint32_t h = 0; h < 2; ++ h) {
++                float2 scaled = __bfloat1622float2(pairs[w * 2 + h]);
++                scaled.x *= sf_inv;
++                scaled.y *= sf_inv;
++                fp8x2[h] = __nv_fp8x2_e4m3(scaled).__x;
++            }
++            words[w] = static_cast<uint32_t>(fp8x2[0]) | (static_cast<uint32_t>(fp8x2[1]) << 16);
++        }
++        ptx::st_shared(bank_group(out_row, c), words[0], words[1], words[2], words[3]);
++    }
++    epilogue_op.store_sf(base_m_idx + epilogue_warp_idx * 32 + lane_idx, out_n_idx, sf.__x);
++
++    // Synchronize all threads and issue TMA
++    cute::tma_store_fence();
++    cutlass::arch::NamedBarrier::sync(kNumUMMAStoreThreads, 0);
++    if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
++        cute::SM90_TMA_STORE_2D::copy(&tensor_map_cd, smem.cd[tma_stage_idx], out_n_idx, base_m_idx);
++        cute::tma_store_arrive();
++    }
++    __syncwarp();
++    tma_stage_idx = (tma_stage_idx + 1) % kNumTMAStoreStages;
++}
++
++} // namespace deep_gemm::epilogue
+diff --git a/deep_gemm/include/deep_gemm/epilogue/transform.cuh b/deep_gemm/include/deep_gemm/epilogue/transform.cuh
+--- a/deep_gemm/include/deep_gemm/epilogue/transform.cuh
++++ b/deep_gemm/include/deep_gemm/epilogue/transform.cuh
+@@ -72,4 +72,48 @@
+     }
+ };
+ 
++// SwiGLU of a GEMM whose N block `j` holds gate rows `[j * BLOCK_N / 2, +BLOCK_N / 2)` and the same up
++// rows `shape_n` further down B, cast into E4M3 with one UE8M0 SF per row and 128 output columns, packed
++// into `uint32_t` words in the MN-major SFA layout. `kLimitBits` holds the FP32 clamp (0: none), `shape_n`
++// the output width and `sfd_stride` the TMA-aligned M, whose padding rows get zero SFs
++// NOTES: the accumulators are rounded into BF16 first, so the bytes match a BF16 D followed by
++//        TensorRT-LLM's `silu_and_mul_fp8_quantize_1x128_packed_ue8m0`
++template <uint32_t kLimitBits>
++struct EpilogueSwiGLUFP8: EpilogueIdentity {
++    static constexpr uint32_t kSFGranN = 128;
++    static constexpr bool kHasLimit = kLimitBits != 0;
++
++    CUTLASS_DEVICE static float limit() {
++        return __uint_as_float(kLimitBits);
++    }
++
++    // The SF byte of output columns `[n_idx, n_idx + kSFGranN)`; the last group also clears the unused bytes
++    // of its word, as the standalone kernel stores whole words
++    CUTLASS_DEVICE void store_sf(const uint32_t& row_idx, const uint32_t& n_idx, const uint8_t& sf) const {
++        if (row_idx >= sfd_stride or n_idx >= shape_n)
++            return;
++        const auto sf_idx = n_idx / kSFGranN;
++        const auto sf_bytes = reinterpret_cast<uint8_t*>(sfd + (sf_idx / 4) * sfd_stride + row_idx);
++        sf_bytes[sf_idx % 4] = row_idx < shape_m ? sf : static_cast<uint8_t>(0);
++        if (n_idx + kSFGranN >= shape_n) {
++            for (uint32_t i = sf_idx % 4 + 1; i < 4; ++ i)
++                sf_bytes[i] = 0;
++        }
++    }
++};
++
++template <typename epilogue_op_t>
++constexpr bool kIsSwiGLUFP8 = false;
++
++template <uint32_t kLimitBits>
++constexpr bool kIsSwiGLUFP8<EpilogueSwiGLUFP8<kLimitBits>> = true;
++
++// `__launch_bounds__` of a GEMM with this epilogue: for SwiGLU, 4 blocks of one more warp than the 256 threads cap
++// registers at 56, the plain GEMM's budget, so that other kernels' CTAs still fit beside it
++template <typename epilogue_op_t, uint32_t kNumThreads>
++constexpr uint32_t kLaunchBoundThreads = kIsSwiGLUFP8<epilogue_op_t> ? kNumThreads + 32 : kNumThreads;
++
++template <typename epilogue_op_t>
++constexpr uint32_t kLaunchBoundMinBlocks = kIsSwiGLUFP8<epilogue_op_t> ? 4 : 1;
++
+ } // namespace deep_gemm::epilogue::transform
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh
+@@ -12,6 +12,7 @@
+ #include <deep_gemm/epilogue/transform.cuh>
+ #include <deep_gemm/epilogue/sm100_store_cd.cuh>
+ #include <deep_gemm/epilogue/sm100_store_cd_swap_ab.cuh>
++#include <deep_gemm/epilogue/sm100_store_cd_swiglu.cuh>
+ #include <deep_gemm/layout/gemm.cuh>
+ #include <deep_gemm/mma/sm100.cuh>
+ #include <deep_gemm/ptx/ld_st.cuh>
+@@ -35,7 +36,9 @@
+           GemmType kGemmType, bool kWithAccumulation,
+           typename a_dtype_t, typename b_dtype_t, typename cd_dtype_t,
+           typename epilogue_op_t>
+-CUTLASS_GLOBAL void __launch_bounds__(kNumNonEpilogueThreads + kNumEpilogueThreads, 1)
++CUTLASS_GLOBAL void __launch_bounds__(
++    (epilogue::transform::kLaunchBoundThreads<epilogue_op_t, kNumNonEpilogueThreads + kNumEpilogueThreads>),
++    epilogue::transform::kLaunchBoundMinBlocks<epilogue_op_t>)
+ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+                              uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
+                              const __grid_constant__ epilogue_op_t epilogue_op,
+@@ -58,11 +61,15 @@
+                      "Epilogue operators must not add state to `EpilogueArgs`");
+ 
+     // C/D type: BF16 and FP32 are supported, with or without accumulation; FP8 C/D requires the
+-    // dynamically-scaled epilogue with per-32 UE8M0 SFD output, batched only, without accumulation
++    // dynamically-scaled epilogue with per-32 UE8M0 SFD output, batched only, without accumulation,
++    // or the SwiGLU epilogue (normal GEMMs, without accumulation)
+     constexpr bool kWithOutputSF = cute::is_same_v<epilogue_op_t, epilogue::transform::EpilogueDynamicScaledFP8>;
++    constexpr bool kWithSwiGLU = epilogue::transform::kIsSwiGLUFP8<epilogue_op_t>;
+     DG_STATIC_ASSERT(kWithOutputSF ? (cute::is_same_v<cd_dtype_t, cutlass::float_e4m3_t> and
+                                       kGemmType == GemmType::Batched and not kWithAccumulation) :
+-                                     (cute::is_same_v<cd_dtype_t, float> or cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>),
++                     kWithSwiGLU ? (cute::is_same_v<cd_dtype_t, cutlass::float_e4m3_t> and
++                                    kGemmType == GemmType::Normal and not kWithAccumulation) :
++                                   (cute::is_same_v<cd_dtype_t, float> or cute::is_same_v<cd_dtype_t, cutlass::bfloat16_t>),
+                      "Invalid C/D data dtype");
+ 
+     // MMA Configs
+@@ -131,6 +138,15 @@
+                      "Non-swap overlapped tensor memory columns must fit in the first epilogue store");
+     DG_STATIC_ASSERT(32 <= kNumTmemCols and kNumTmemCols <= 512, "Invalid tensor memory columns");
+ 
++    // SwiGLU: each CTA loads one half of a block's B rows, or both halves with two TMAs
++    constexpr uint32_t kSwiGLUHalfN = BLOCK_N / 2;
++    DG_STATIC_ASSERT(not kWithSwiGLU or (not kSwapAB and BLOCK_M == LAYOUT_AD_M and BLOCK_N == 256 and
++                                        kMajorB == cute::UMMA::Major::K and not kIsMXF4 and
++                                        (LOAD_BLOCK_N == kSwiGLUHalfN or LOAD_BLOCK_N == BLOCK_N) and
++                                        SF_BLOCK_N == BLOCK_N and SF_BLOCK_K == 1 and
++                                        kNumNonEpilogueThreads + kNumEpilogueThreads == 256),
++                     "Invalid SwiGLU configs");
++
+     // Synchronize the cluster before 2-CTA TMEM allocation
+     kNumMulticast > 1 ? comm::cluster_sync_with_relaxed_arrive() : void();
+ 
+@@ -271,7 +287,15 @@
+                     uint32_t sfb_n_idx = n_block_idx * BLOCK_N;
+                     uint32_t sfb_k_idx = scheduler.template get_global_idx<true, sched::IndexType::SF_K>(
+                         shape_sfb_k, SF_BLOCK_K, k_block_idx / kNumSFBStagesPerLoad, m_block_idx);
+-                    tma::copy<SF_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], smem.sfb[stage_idx], sfb_n_idx, sfb_k_idx);
++                    if constexpr (kWithSwiGLU) {
++                        const uint32_t gate_n_idx = n_block_idx * kSwiGLUHalfN;
++                        tma::copy<kSwiGLUHalfN, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], smem.sfb[stage_idx],
++                                                               gate_n_idx, sfb_k_idx);
++                        tma::copy<kSwiGLUHalfN, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], smem.sfb[stage_idx] + kSwiGLUHalfN,
++                                                               shape_n / 2 + gate_n_idx, sfb_k_idx);
++                    } else {
++                        tma::copy<SF_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], smem.sfb[stage_idx], sfb_n_idx, sfb_k_idx);
++                    }
+                     sf_arrival_bytes += sizeof(smem.sfb[0]);
+                 }
+                 smem.sf_full_barriers[stage_idx].arrive_and_expect_tx(sf_arrival_bytes);
+@@ -283,7 +307,20 @@
+                 if constexpr (kMajorA == cute::UMMA::Major::MN)
+                     tma::copy<LOAD_BLOCK_M, BLOCK_K, kSwizzleAMode, a_dtype_t, kIsBatchedMM>(
+                         &tensor_map_a, &smem.full_barriers[stage_idx], smem.a[stage_idx], m_idx, k_a_idx, kNumMulticast, batch_idx);
+-                if constexpr (kMajorB == cute::UMMA::Major::K)
++                if constexpr (kWithSwiGLU) {
++                    // Gate rows of the block, then the same up rows
++                    const uint32_t gate_n_idx = n_block_idx * kSwiGLUHalfN, up_n_idx = shape_n / 2 + gate_n_idx;
++                    if constexpr (LOAD_BLOCK_N == kSwiGLUHalfN) {
++                        tma::copy<BLOCK_K, kSwiGLUHalfN, kSwizzleBMode, b_dtype_t>(
++                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], k_b_idx,
++                            cute::block_rank_in_cluster() == 0 ? gate_n_idx : up_n_idx, kNumMulticast);
++                    } else {
++                        tma::copy<BLOCK_K, kSwiGLUHalfN, kSwizzleBMode, b_dtype_t>(
++                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], k_b_idx, gate_n_idx, kNumMulticast);
++                        tma::copy<BLOCK_K, kSwiGLUHalfN, kSwizzleBMode, b_dtype_t>(
++                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx] + kSwiGLUHalfN * BLOCK_K, k_b_idx, up_n_idx, kNumMulticast);
++                    }
++                } else if constexpr (kMajorB == cute::UMMA::Major::K)
+                     tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, kIsBatchedMM>(
+                         &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], k_b_idx, n_idx, kNumMulticast, batch_idx);
+                 if constexpr (kMajorB == cute::UMMA::Major::MN)
+@@ -525,7 +562,20 @@
+             const auto base_n_idx = n_block_idx * BLOCK_N;
+             const bool is_empty_group = is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0;
+ 
+-            if constexpr (kSwapAB) {
++            if constexpr (kWithSwiGLU) {
++                epilogue::sm100_store_cd_swiglu<
++                    BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
++                    kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
++                    kNumOverlappedTmemCols>
++                (smem, tma_stage_idx, tmem_base_addr,
++                 base_m_idx, n_block_idx * kSwiGLUHalfN,
++                 epilogue_warp_idx, lane_idx,
++                 epilogue_op,
++                 reverse_store_order,
++                 &smem.tmem_overlap_barriers[accum_stage_idx],
++                 &smem.tmem_empty_barriers[accum_stage_idx],
++                 tensor_map_cd);
++            } else if constexpr (kSwapAB) {
+                 const auto effective_m = scheduler.get_aligned_effective_m_in_block(m_block_idx);
+                 epilogue::sm100_store_cd_swap_ab<
+                     BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,

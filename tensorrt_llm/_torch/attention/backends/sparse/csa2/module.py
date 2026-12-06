@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -65,6 +67,12 @@ _LOWM_QUERY_TILES = 2
 _LOWM_TWO_TILE_MIN_ROWS = 16
 
 
+def _decoder_fp8_query() -> bool:
+    """Precision opt-in (TRTLLM_V41_DECODER_FP8_QUERY=1, off by default): V4.1 context decoder-pass
+    graphs project Q with its RoPE to the unit-scale E4M3 copy that context FMHA tiles attend."""
+    return os.environ.get("TRTLLM_V41_DECODER_FP8_QUERY", "0") == "1"
+
+
 def _lowm_tiles(n: int, rows: int) -> int:
     if rows >= _LOWM_TWO_TILE_MIN_ROWS and n % (8 * _LOWM_QUERY_TILES) == 0:
         return _LOWM_QUERY_TILES
@@ -90,15 +98,24 @@ def _o_a_input_buffers(
     device: torch.device, groups: int, rows: int, width: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """E4M3 ``[groups, rows, width]`` and FP32 ``[groups, width / 128, pad4(rows)]`` O-A input
-    buffers; per call while the stream captures (the graph pool owns them)."""
+    buffers; per call while the stream captures (the graph pool owns them). On SM107, from the
+    rows that take the 256x256-tile block-128 O-A, the FP32 scales are stored token-major (unit
+    block stride): the context kernel, whose four-slot ring leaves 8 KB of L1, writes a token's
+    scales as whole 128-B runs, and that O-A reads each row's scales in 16-B loads."""
+    from .projection import _N256_MIN_ROWS
+
+    token_major = get_sm_version() == 107 and rows >= _N256_MIN_ROWS
     data_shape = (groups, rows, width)
-    scale_shape = (groups, width // 128, (rows + 3) // 4 * 4)
+    rows4 = (rows + 3) // 4 * 4
+    scale_shape = (groups, rows4, width // 128) if token_major else (groups, width // 128, rows4)
     if torch.cuda.is_current_stream_capturing():
+        scale = torch.empty(scale_shape, dtype=torch.float32, device=device)
         return (
             torch.empty(data_shape, dtype=torch.float8_e4m3fn, device=device),
-            torch.empty(scale_shape, dtype=torch.float32, device=device),
+            scale.transpose(1, 2) if token_major else scale,
         )
-    data_size, scale_size = groups * rows * width, scale_shape[0] * scale_shape[1] * scale_shape[2]
+    data_size = groups * rows * width
+    scale_size = math.prod(scale_shape)
     key = (device.index, torch.cuda.current_stream(device).cuda_stream)
     data, scale = _O_A_INPUT_WORKSPACES.get(key, (None, None))
     if data is None or data.numel() < data_size or scale.numel() < scale_size:
@@ -106,7 +123,8 @@ def _o_a_input_buffers(
         data = torch.empty(data_size, dtype=torch.float8_e4m3fn, device=device)
         scale = torch.empty(scale_size, dtype=torch.float32, device=device)
         _O_A_INPUT_WORKSPACES[key] = (data, scale)
-    return data[:data_size].view(data_shape), scale[:scale_size].view(scale_shape)
+    scale = scale[:scale_size].view(scale_shape)
+    return data[:data_size].view(data_shape), scale.transpose(1, 2) if token_major else scale
 
 
 _NAN_ROWS: dict[tuple[int, int], torch.Tensor] = {}
@@ -325,10 +343,16 @@ class DeepseekV41Attention(nn.Module):
         self._fp8_q_projection = True
         self._fp8_q_min_tokens = 32
         self._fp8_q_word = None
-        # Steps of at most SMALL_M_ROWS rows run the Q-B and index-Q projections on the small-M
+        # Steps of at most ``_small_m_rows`` rows run the Q-B and index-Q projections on the small-M
         # warp-MMA kernel, and the grouped O-A projection as a split-K kernel on the BF16
         # attention output that streams the weight across all SMs.
         self._small_m_projection = True
+        from .projection import SMALL_M_MAX_ROWS, SMALL_M_ROWS
+
+        # Attention TP on SM107 has no MegaAttention to take the larger decode steps.
+        self._small_m_rows = (
+            SMALL_M_MAX_ROWS if get_sm_version() == 107 and self.num_heads_tp < 64 else SMALL_M_ROWS
+        )
         # Such decode-graph steps also project Q-A and KV with one small-M GEMM over the fused
         # weight, on the BF16 rows instead of their MXFP8 quantization, and an SWA or Reuse
         # layer's small-M Q-B then folds q_norm in.
@@ -503,6 +527,39 @@ class DeepseekV41Attention(nn.Module):
             from .projection import mxfp8_weight_scale
 
             self._o_a_mxfp8_scale = mxfp8_weight_scale(self.o_a_proj_scale)
+        self._mega_ready = self._mega_attention_fits()
+
+    def _mega_attention_fits(self) -> bool:
+        """Whether this layer's geometry and weight formats suit MegaAttention (``mega_attention``),
+        whose MXFP8 output the grouped MXFP8 O-A projects. SM107 only: SM100/SM103 decode these rows
+        with the fused decode kernel."""
+        return (
+            getattr(self, "_o_a_mxfp8_scale", None) is not None
+            and self.projection_quantization != "bf16"
+            and get_sm_version() == 107
+            and self.num_heads_tp == 64
+            and self.n_local_groups == 8
+            and self.qk_head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and not self.rotary_emb.is_neox
+            and self.o_a_proj.dtype == torch.float8_e4m3fn
+        )
+
+    def _mega_serves(self, rows: int, attn_metadata) -> bool:
+        """Whether this decode forward runs MegaAttention instead of staging and the core."""
+        from .mega_attention import mega_serves
+        from .projection import SMALL_M_ROWS
+
+        return (
+            getattr(self, "_mega_ready", False)
+            and attn_metadata.num_ctx_tokens == 0
+            and rows > SMALL_M_ROWS
+            and self._flash_attention is None
+            and self.backend.compute_backend == "trtllm"
+            and self.backend.native_fp8
+            and not self.backend.sparse_params.use_packed_sparse_attention
+            and mega_serves(rows)
+        )
 
     @property
     def takes_mxfp8_input(self) -> bool:
@@ -519,12 +576,14 @@ class DeepseekV41Attention(nn.Module):
             and self.wq_a.mxfp8_allowed_backends == self.wkv.mxfp8_allowed_backends
         )
 
-    def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
+    def takes_prefill_mxfp8_input(self, rows: int) -> bool:
+        """Whether a context forward of ``rows`` BF16 rows projects the query and SWA rows with the
+        fused prefill MXFP8 GEMM, whose quantized input the caller may supply
+        (``forward(hidden_states_mxfp8=...)``)."""
         return (
-            getattr(self, "_fused_qkv_weight", None) is not None
+            rows > 0
+            and getattr(self, "_fused_qkv_weight", None) is not None
             and self._fuse_prefill_projection
-            and hidden_states.shape[0] > 0
-            and hidden_states.dtype == torch.bfloat16
             and not is_torch_compiling()
             and not _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
             and not _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
@@ -534,6 +593,28 @@ class DeepseekV41Attention(nn.Module):
                 and linear.quant_method.backend in ("trtllm", "auto")
                 for linear in (self.wq_a, self.wq_b, self.wkv)
             )
+        )
+
+    def _can_fuse_prefill_projection(self, hidden_states: torch.Tensor) -> bool:
+        return hidden_states.dtype == torch.bfloat16 and self.takes_prefill_mxfp8_input(
+            hidden_states.shape[0]
+        )
+
+    def _fuses_query_rope(self, hidden_states: torch.Tensor) -> bool:
+        """Whether one Q-B GEMM can apply the query RoPE and also write Q's unit-scale E4M3 copy."""
+        return (
+            self._fuse_q_rope_projection
+            and self.qk_head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and not self.rotary_emb.is_neox
+            and self.wq_a.weight.shape[0] % 128 == 0
+            and self.wq_a.weight.shape[0] <= 8192
+            and self._fuse_q_norm_quant
+            and self.backend.compute_backend == "trtllm"
+            and self.backend.native_fp8
+            and not self.backend.sparse_params.use_packed_sparse_attention
+            and self._can_fuse_prefill_projection(hidden_states)
+            and is_sm_100f()
         )
 
     def _project_query_and_swa(
@@ -547,11 +628,13 @@ class DeepseekV41Attention(nn.Module):
         prequantized: MxFp8QuantizedTensor | None = None,
         swa_ready: torch.cuda.Event | None = None,
         smem_carveout: int = 0,
+        index_q: list | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """``(qr, q, swa)``; ``swa_ready`` is recorded right after a small decode step's Q-A + KV
-        projection (``_lowm_projects_qkv``); ``smem_carveout``: of the small-M GEMMs."""
+        projection (``_lowm_projects_qkv``); ``smem_carveout``: of the small-M GEMMs; ``index_q``
+        (``[positions]``): see ``_project_query_latent``."""
         if not decode_only and self._can_fuse_prefill_projection(hidden_states):
-            return self._project_prefill_query_and_swa(hidden_states)
+            return self._project_prefill_query_and_swa(hidden_states, prequantized=prequantized)
         if (
             decode_only
             and hidden_states.dtype == torch.bfloat16
@@ -580,6 +663,7 @@ class DeepseekV41Attention(nn.Module):
                 late_stream=late_stream,
                 fp8_query=fp8_query,
                 smem_carveout=smem_carveout,
+                index_q=index_q,
             )
         fused = decode_only and hidden_states.shape[0] > 0 and self.takes_mxfp8_input
         if not fused:
@@ -644,6 +728,7 @@ class DeepseekV41Attention(nn.Module):
         late_stream: torch.cuda.Stream | None,
         fp8_query: _FP8Query | None,
         smem_carveout: int = 0,
+        index_q: list | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         """``(qr, q, swa)`` of a decode step from its Q-A latent, on ``query_stream`` if given."""
         from .query_projection import fp8_query_single_tile_row
@@ -669,6 +754,7 @@ class DeepseekV41Attention(nn.Module):
                 late_stream=late_stream,
                 fp8_query=fp8_query,
                 smem_carveout=smem_carveout,
+                index_q=index_q,
             )
         return qr, q, swa
 
@@ -694,14 +780,15 @@ class DeepseekV41Attention(nn.Module):
     def _small_m(self, rows: int) -> bool:
         from .projection import SMALL_M_ROWS
 
-        return getattr(self, "_small_m_projection", False) and 0 < rows <= SMALL_M_ROWS
+        limit = getattr(self, "_small_m_rows", SMALL_M_ROWS)
+        return getattr(self, "_small_m_projection", False) and 0 < rows <= limit
 
     def _lowm_projects(self, linear: Linear, rows: int) -> bool:
         """Whether a decode-graph small step projects ``rows`` BF16 rows through ``linear`` on
         the small-M warp-MMA kernel, which reads the MXFP8 weights and their swizzled scales."""
         from tensorrt_llm._torch.modules.low_m_gemm import lowm_fp8_mma_fits
 
-        from .projection import LOWM_MAX_WEIGHT_BYTES
+        from .projection import lowm_max_weight_bytes
 
         method = linear.quant_method
         return (
@@ -711,7 +798,7 @@ class DeepseekV41Attention(nn.Module):
             and method.use_cutlass
             and linear.bias is None
             and linear.weight_scale.dim() == 1
-            and linear.weight.numel() <= LOWM_MAX_WEIGHT_BYTES
+            and linear.weight.numel() <= lowm_max_weight_bytes(rows)
             and lowm_fp8_mma_fits(rows, *linear.weight.shape)
         )
 
@@ -724,6 +811,7 @@ class DeepseekV41Attention(nn.Module):
         q_out: torch.Tensor | None = None,
         fp8_only: bool = False,
         latent_mxfp8: bool = False,
+        prequantized: MxFp8QuantizedTensor | None = None,
     ) -> tuple[
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None, torch.Tensor
     ]:
@@ -733,10 +821,14 @@ class DeepseekV41Attention(nn.Module):
         (allocated when None) plus its unit-scale E4M3 into ``quant_q`` when given. With
         ``latent_mxfp8`` (and the fused norm), ``qr`` is the normalized latent's MXFP8
         values and scales, as the index-Q projection consumes it, instead of BF16.
+        ``prequantized``: ``hidden_states`` already quantized (``forward(hidden_states_mxfp8=...)``).
         """
         from .projection import dense_or_native_mxfp8_gemm, native_mxfp8_gemm, rms_norm_mxfp8
 
-        quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
+        if prequantized is None:
+            quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
+        else:
+            quantized, scales = prequantized.fp8_tensor, prequantized.scaling_factor
         combined = native_mxfp8_gemm(
             self.wq_a,
             quantized,
@@ -802,20 +894,41 @@ class DeepseekV41Attention(nn.Module):
         late_stream: torch.cuda.Stream | None = None,
         fp8_query: _FP8Query | None = None,
         smem_carveout: int = 0,
+        index_q: list | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return ``(qr, q)``; ``q`` is None once ``fp8_query`` received the projection."""
+        """Return ``(qr, q)``; ``q`` is None once ``fp8_query`` received the projection. With
+        ``index_q`` (``[positions]``) and ``late_stream``, the index query projects on this stream
+        first (appended to ``index_q``) and Q-B on ``late_stream`` after it: Q-B only feeds the
+        attention, which waits for the index selection anyway."""
         rank = latent.shape[1]
         fused = self._fuse_q_norm_quant and rank % 128 == 0 and rank <= 8192
         # A small step's Q-B runs the small-M kernel on the BF16 rows, which the norm writes alone.
         small_m = fused and fp8_query is None and self._lowm_projects(self.wq_b, latent.shape[0])
         # Only the indexer reads the normalized latent; without it the small-M Q-B kernel
-        # normalizes the rows itself.
-        norm_in_q_b = (
-            small_m
-            and self.layer.mode not in (CSA2Mode.FULL, CSA2Mode.REINDEX)
-            and latent.is_contiguous()
-            and self.q_norm.weight.dtype == torch.bfloat16
+        # normalizes the rows itself. The packing index-query kernel can normalize too.
+        norm_ok = small_m and latent.is_contiguous() and self.q_norm.weight.dtype == torch.bfloat16
+        fold_index = (
+            norm_ok
+            and index_q is not None
+            and late_stream is not None
+            and self._packs_index_q(latent.shape[0], index_q[0])
         )
+        norm_in_q_b = norm_ok and (
+            fold_index or self.layer.mode not in (CSA2Mode.FULL, CSA2Mode.REINDEX)
+        )
+        if fold_index:
+            from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_index_query
+
+            index_q.append(
+                mxfp8_lowm_index_query(
+                    latent,
+                    self.index_wq_b.weight,
+                    self.index_wq_b.weight_scale,
+                    index_q[0],
+                    self.rotary_emb.rotary_cos_sin.view(-1, 2, self.qk_rope_head_dim // 2),
+                    rms_norm=(self.q_norm.weight, self.q_norm.variance_epsilon),
+                )
+            )
         if norm_in_q_b:
             qr = None
             inputs = (latent,)
@@ -842,6 +955,8 @@ class DeepseekV41Attention(nn.Module):
         else:
             qr = self.q_norm(latent)
             inputs = (qr,)
+        if index_q is not None and late_stream is not None and qr is not None:
+            index_q.append(self._project_index_q(qr, index_q[0]))
         if late_stream is not None:
             late_stream.wait_stream(torch.cuda.current_stream(latent.device))
             for tensor in inputs:
@@ -1210,7 +1325,7 @@ class DeepseekV41Attention(nn.Module):
             self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
             and not self._fuse_index_q
             and not self.mapping.enable_attention_dp
-            and is_blackwell_datacenter()
+            and is_sm_100f()
             and not self.rotary_emb.is_neox
             and self.index_head_dim == 128
             and self.qk_rope_head_dim == 64
@@ -1283,7 +1398,7 @@ class DeepseekV41Attention(nn.Module):
         rotates each head's RoPE channels back as it loads them."""
         from tensorrt_llm._torch.modules.low_m_gemm import default_k_warps, lowm_fp8_mma_fits
 
-        from .projection import LOWM_MAX_WEIGHT_BYTES
+        from .projection import lowm_max_weight_bytes
 
         groups, rank, depth = self.o_a_proj.shape
         # The kernel multiplies FP8 weights by their block scales in BF16, which is exact only
@@ -1291,7 +1406,7 @@ class DeepseekV41Attention(nn.Module):
         return (
             _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
             and self._o_a_mxfp8_scale is not None
-            and self.o_a_proj.numel() <= LOWM_MAX_WEIGHT_BYTES
+            and self.o_a_proj.numel() <= lowm_max_weight_bytes(rows)
             and lowm_fp8_mma_fits(rows, groups * rank, depth)
             and depth % self.qk_head_dim == 0
             and (depth // default_k_warps(depth)) % self.qk_head_dim == 0
@@ -1340,9 +1455,9 @@ class DeepseekV41Attention(nn.Module):
 
     def _o_a_takes_rotated_back(self, output, positions) -> bool:
         """Whether the direct decode writes ``output`` rotated back for an O-A on the small-M
-        warp-MMA kernel, which then skips its inverse RoPE on load (SM100/SM103)."""
+        warp-MMA kernel, which then skips its inverse RoPE on load (SM100 family)."""
         return (
-            is_blackwell_datacenter()
+            is_sm_100f()
             and self.projection_quantization != "bf16"
             and self._o_a_fp8_block128
             and output.dtype == torch.bfloat16
@@ -1364,6 +1479,7 @@ class DeepseekV41Attention(nn.Module):
                 raise ValueError("CSA2 rotated-back attention output needs the small-M O-A")
             return None
         from .projection import (
+            SMALL_M_ROWS,
             inverse_rope_block128_small_m,
             mxfp8_linear_quantized,
             projection_backends,
@@ -1418,6 +1534,7 @@ class DeepseekV41Attention(nn.Module):
             self.o_a_proj_scale,
             name="csa2_o_a",
             quantize_output=quantize,
+            max_rows=getattr(self, "_small_m_rows", SMALL_M_ROWS),
         )
         if not quantize:
             return self._o_b(o_lora)
@@ -1428,15 +1545,11 @@ class DeepseekV41Attention(nn.Module):
         )
         return self._reduce_o_b(projected)
 
-    def _project_output_mxfp8(self, output, positions, prequantized=None):
-        """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
-
-        ``prequantized`` is the MXFP8 O-A input already made of ``output`` (which is then not read).
-        """
+    def _mxfp8_o_a_fits(self, output, positions) -> bool:
+        """Whether ``_project_output_mxfp8`` takes ``output``."""
         rows = output.shape[0]
-        positions = positions.reshape(-1)
         groups, rank, depth = self.o_a_proj.shape
-        if not (
+        return (
             getattr(self, "_o_a_mxfp8_scale", None) is not None
             and rows > 0
             and self.qk_nope_head_dim == 448
@@ -1444,13 +1557,23 @@ class DeepseekV41Attention(nn.Module):
             and not self.inverse_rotary_emb.is_neox
             and output.numel() == rows * groups * depth
             and positions.numel() == rows
-        ):
-            return None
-        from .projection import grouped_output_mxfp8
+        )
 
-        # Without a TP reduction, O-B consumes the latent quantized in the O-A epilogue.
+    def o_a_masks_rows(self, output, positions) -> bool:
+        """Whether ``_project_output`` projects ``output`` with the grouped MXFP8 O-A, which can
+        quantize rows past a device-side live count as zeros without reading them."""
+        return (
+            self.projection_quantization != "bf16"
+            and self._o_a_fp8_block128
+            and not self._small_m_o_a_fits(output, positions)
+            and self._mxfp8_o_a_fits(output, positions)
+        )
+
+    def _o_a_quantizes_output(self) -> bool:
+        """Whether the grouped MXFP8 O-A emits O-B's MXFP8 input: without a TP reduction, O-B
+        consumes the latent quantized in the O-A epilogue."""
         linear = self.o_b_proj
-        quantize = (
+        return (
             isinstance(linear.quant_method, MXFP8LinearMethod)
             and linear.quant_method.use_cutlass
             and not linear.reduce_output
@@ -1458,6 +1581,54 @@ class DeepseekV41Attention(nn.Module):
             and getattr(linear, "lora", None) is None
             and not is_torch_compiling()
         )
+
+    def _mega_block_ready_state(self, q):
+        """The block-ready O-A over this decode's MegaAttention output
+        (``mega_attention.BlockReady``), or None where the sequential O-A is faster."""
+        from .mega_attention import BlockReady, ready_counters
+        from .projection import block_ready_split
+
+        rows = q.shape[0]
+        groups, rank, _ = self.o_a_proj.shape
+        split = block_ready_split(rows, groups, rank, q.device)
+        counters = ready_counters(q.device) if split is not None else None
+        if counters is None:
+            return None
+        # The O-A's CTAs store while MegaAttention may still run, so their output is allocated
+        # now, before MegaAttention: it cannot alias anything MegaAttention reads.
+        if self._o_a_quantizes_output():
+            projected = (
+                q.new_empty((rows, groups * rank), dtype=torch.float8_e4m3fn),
+                q.new_empty(pad_up(rows, 128) * groups * rank // 32, dtype=torch.uint8),
+            )
+        else:
+            values = q.new_empty((rows, groups * rank), dtype=torch.bfloat16)
+            projected = (values, values)
+        return BlockReady(counters, *split, projected)
+
+    def _project_output_mxfp8(
+        self,
+        output,
+        positions,
+        prequantized=None,
+        token_major=False,
+        live=None,
+        ready=None,
+    ):
+        """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
+
+        ``prequantized`` is the MXFP8 O-A input already made of ``output`` (which is then not read;
+        ``token_major``: its values as ``[M, groups, D]``); ``live`` and ``ready`` as
+        ``grouped_output_mxfp8``.
+        """
+        rows = output.shape[0]
+        positions = positions.reshape(-1)
+        if not self._mxfp8_o_a_fits(output, positions):
+            return None
+        from .projection import grouped_output_mxfp8
+
+        linear = self.o_b_proj
+        quantize = self._o_a_quantizes_output()
         o_lora = grouped_output_mxfp8(
             output.reshape(rows, -1),
             positions.contiguous(),
@@ -1467,6 +1638,9 @@ class DeepseekV41Attention(nn.Module):
             self._fp8_alpha,
             quantize_output=quantize,
             prequantized=prequantized,
+            token_major=token_major,
+            live=live,
+            ready=ready,
         )
         if o_lora is None:
             return None
@@ -1523,7 +1697,14 @@ class DeepseekV41Attention(nn.Module):
         prequantized=None,
         out=None,
         rotated_back: bool = False,
+        live=None,
     ):
+        if live is not None:
+            # The caller checked ``o_a_masks_rows``: rows past ``live`` are not read.
+            projected = self._project_output_mxfp8(output, positions, live=live)
+            if projected is None:
+                raise ValueError("CSA2 O-A of live rows needs its grouped MXFP8 GEMM compiled")
+            return projected
         if prequantized is not None:
             projected = self._project_prequantized_output(*prequantized, out=out)
             if projected is not None:
@@ -1599,14 +1780,35 @@ class DeepseekV41Attention(nn.Module):
         )
 
     def project_rows(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states_mxfp8: MxFp8QuantizedTensor | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         """Row-wise projections of ``forward``; they read no metadata, so CUDA graphs can hold them.
 
-        Returns ``(q, swa, index_q, index_q_scale, index_weights)`` for ``attend_rows``.
+        Returns ``(q, swa, index_q, index_q_scale, index_weights, quant_q)`` for ``attend_rows``;
+        ``quant_q``, Q's unit-scale E4M3 copy, is None unless ``_decoder_fp8_query()``.
         """
-        qr, q, swa = self._project_query_and_swa(hidden_states, decode_only=False)
-        q, _ = self._rope_query(q.reshape(-1, self.num_heads_tp, self.qk_head_dim), positions)
+        quant_q = None
+        if _decoder_fp8_query() and self._fuses_query_rope(hidden_states):
+            quant_q = torch.empty(
+                (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=hidden_states.device,
+            )
+            qr, q, swa = self._project_prefill_query_and_swa(
+                hidden_states,
+                positions=positions,
+                quant_q=quant_q,
+                prequantized=hidden_states_mxfp8,
+            )
+            q = q.view(-1, self.num_heads_tp, self.qk_head_dim)
+        else:
+            qr, q, swa = self._project_query_and_swa(
+                hidden_states, decode_only=False, prequantized=hidden_states_mxfp8
+            )
+            q, _ = self._rope_query(q.reshape(-1, self.num_heads_tp, self.qk_head_dim), positions)
         if swa is None:
             swa = self.wkv(hidden_states)
         if self.rotary_emb.is_neox:
@@ -1619,6 +1821,7 @@ class DeepseekV41Attention(nn.Module):
             index_q,
             index_q_scale,
             index_weights[0],
+            quant_q,
         )
 
     def attend_rows(
@@ -1630,11 +1833,14 @@ class DeepseekV41Attention(nn.Module):
         index_q: torch.Tensor | None,
         index_q_scale: torch.Tensor | None,
         index_weights: torch.Tensor | None,
+        quant_q: torch.Tensor | None,
         output: torch.Tensor,
         attn_metadata: CSA2TrtllmMetadata | None,
         rows: int,
+        zero_until: int | None = None,
     ) -> None:
-        """Sparse attention of the first ``rows`` projected rows into ``output``; zero the rest.
+        """Sparse attention of the first ``rows`` projected rows into ``output``; zero the rest, or
+        with ``zero_until`` only those before it (the O-A input reads no row past it).
 
         The metadata-driven remainder of ``forward``, including a Full layer's own global
         projection when it was not precomputed.
@@ -1693,6 +1899,13 @@ class DeepseekV41Attention(nn.Module):
                     staging_dtype=self.backend.staging_dtype,
                     layer_idx=layer_idx,
                 )
+                # Context FMHA tiles attend the unit-scale E4M3 Q; the fused context kernel
+                # quantizes the BF16 Q itself.
+                fp8_q = (
+                    quant_q is not None
+                    and bool(metadata.num_contexts)
+                    and not self.backend.runs_fused_context(metadata)
+                )
                 args = AttentionForwardArgs(
                     attention_input_type=(
                         AttentionInputType.context_only
@@ -1701,11 +1914,17 @@ class DeepseekV41Attention(nn.Module):
                     ),
                     attention_sinks=self.attn_sink,
                     output=output[start:end].flatten(1),
-                    sparse_backend_args=CSA2BackendForwardArgs(state=state, query_start=start),
+                    sparse_backend_args=CSA2BackendForwardArgs(
+                        state=state,
+                        query_start=start,
+                        projected_quant_q=quant_q[start:end] if fp8_q else None,
+                        projected_q_rescale=fp8_q,
+                    ),
                 )
                 self.backend.forward(tile.flatten(1), None, None, metadata, forward_args=args)
-        if rows < output.shape[0]:
-            output[rows:].zero_()
+        end = output.shape[0] if zero_until is None else min(zero_until, output.shape[0])
+        if rows < end:
+            output[rows:end].zero_()
 
     def forward(
         self,
@@ -1726,7 +1945,7 @@ class DeepseekV41Attention(nn.Module):
         decoder global KV is prepared from more rows than its SWA replay.
         ``hidden_states_mxfp8`` is ``hidden_states`` quantized as
         ``torch.ops.trtllm.mxfp8_quantize(hidden_states, True)`` would, for the fused MXFP8
-        projection (:attr:`takes_mxfp8_input`).
+        projection (:attr:`takes_mxfp8_input`, :meth:`takes_prefill_mxfp8_input`).
         """
         precomputed = self.layer.layer_idx in attn_metadata.csa2_precomputed_kv_layers
         compression = attn_metadata.get_compression_batch(self.layer.layer_idx)
@@ -1831,21 +2050,10 @@ class DeepseekV41Attention(nn.Module):
         # Captured context tiles use generation FMHA instead of the shared Q/KV context scale.
         fused_query = (
             hidden_states.shape[0] >= 1024
-            and self._fuse_q_rope_projection
             and attn_metadata.num_ctx_tokens >= 1024
             and not attn_metadata.is_cuda_graph
-            and self.qk_head_dim == 512
-            and self.qk_rope_head_dim == 64
-            and not self.rotary_emb.is_neox
-            and self.wq_a.weight.shape[0] % 128 == 0
-            and self.wq_a.weight.shape[0] <= 8192
-            and self._fuse_q_norm_quant
-            and self.backend.compute_backend == "trtllm"
-            and self.backend.native_fp8
-            and not self.backend.sparse_params.use_packed_sparse_attention
-            and self._can_fuse_prefill_projection(hidden_states)
             and not torch.cuda.is_current_stream_capturing()
-            and is_sm_100f()
+            and self._fuses_query_rope(hidden_states)
         )
         # A direct-decode forward leaves the query RoPE to its attention launch.
         extra_width = 0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk
@@ -1877,8 +2085,13 @@ class DeepseekV41Attention(nn.Module):
         if publish_rows:
             # On this stream: a slot resolution it may launch precedes the side stream's fork.
             attn_metadata.enter_layer(self.layer)
+        # MegaAttention: decode-sized generation steps between the direct decode and ``gen_fmha``.
+        mega = (
+            not direct and not gen_fmha and self._mega_serves(hidden_states.shape[0], attn_metadata)
+        )
         quant_q = q_amax = None
         unit_q = touched = False
+        index_first = None
         if fused_query:
             shape = (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim)
             quant_q = torch.empty(shape, dtype=torch.float8_e4m3fn, device=hidden_states.device)
@@ -1911,11 +2124,19 @@ class DeepseekV41Attention(nn.Module):
                 q_out=q,
                 fp8_only=unit_q,
                 latent_mxfp8=getattr(self, "_mxfp8_query_latent", False),
+                prequantized=hidden_states_mxfp8,
             )
         else:
-            # The direct decode attends the BF16 Q and applies its RoPE itself.
+            # The direct decode and MegaAttention attend the BF16 Q and apply its RoPE themselves.
             fp8_query = (
-                None if direct else self._fp8_query_request(hidden_states, positions, attn_metadata)
+                None
+                if direct or mega
+                else self._fp8_query_request(hidden_states, positions, attn_metadata)
+            )
+            index_first = (
+                [positions]
+                if late_query and not self.mapping.enable_attention_dp and fp8_query is None
+                else None
             )
             qr, q, swa = self._project_query_and_swa(
                 hidden_states,
@@ -1926,6 +2147,7 @@ class DeepseekV41Attention(nn.Module):
                 prequantized=hidden_states_mxfp8,
                 swa_ready=self._qkv_done if publish_rows else None,
                 smem_carveout=projection_carveout,
+                index_q=index_first,
             )
             if publish_rows:
                 self._publish_rows(attn_metadata, swa, positions, compressed_positions, auxiliary)
@@ -1937,7 +2159,7 @@ class DeepseekV41Attention(nn.Module):
         # CSA2 never applies V4's projected-Q per-head normalization.
         with torch.cuda.stream(self.aux_stream if query_overlap or late_query else None):
             q = q.reshape(-1, self.num_heads_tp, self.qk_head_dim)
-            if not fused_query and quant_q is None and not direct:
+            if not fused_query and quant_q is None and not direct and not mega:
                 word = (
                     self._q_amax_word(q.device)
                     if self._stages_native_fp8_generation(attn_metadata)
@@ -1965,7 +2187,10 @@ class DeepseekV41Attention(nn.Module):
                 positions, norm=(self.kv_norm.weight, self.kv_norm.variance_epsilon)
             )
         main_transform, index_transform = self.global_transforms(compressed_positions)
-        index_q, index_q_scale = self._project_index_q(qr, positions)
+        if not fused_query and index_first is not None and len(index_first) == 2:
+            index_q, index_q_scale = index_first[1]
+        else:
+            index_q, index_q_scale = self._project_index_q(qr, positions)
         if overlap:
             # The cache write needs the compressor's rows (and the index weights unless they
             # were split onto the second side stream, which the indexer joins: ``index_ready``).
@@ -2025,6 +2250,7 @@ class DeepseekV41Attention(nn.Module):
         if (
             attn_metadata.num_ctx_tokens == 0
             and not direct
+            and not mega
             and (
                 self.backend.fused_decode
                 if not gen_fmha
@@ -2052,6 +2278,7 @@ class DeepseekV41Attention(nn.Module):
         )
         if prefetch_ctas and self._prefetch_events is None:
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
+        mega_ready = self._mega_block_ready_state(q) if mega else None
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
         state = CSA2ForwardState(
             metadata=attn_metadata,
@@ -2075,6 +2302,15 @@ class DeepseekV41Attention(nn.Module):
             output_rope=rotated_back,
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
             rows_published=publish_rows,
+            mega_rope=(
+                (
+                    positions.reshape(-1),
+                    self.rotary_emb.rotary_cos_sin.view(-1, self.qk_rope_head_dim),
+                )
+                if mega
+                else None
+            ),
+            mega_ready=mega_ready,
         )
         if unit_q and output_fp8 is not None:
             # The fused context kernel writes the O-A input instead of the BF16 output.
@@ -2096,6 +2332,7 @@ class DeepseekV41Attention(nn.Module):
                 start >= attn_metadata.num_ctx_tokens
                 and not direct
                 and not gen_fmha
+                and not mega
                 and self.backend.fused_decode
             )
             metadata = (
@@ -2150,7 +2387,25 @@ class DeepseekV41Attention(nn.Module):
                 self.backend.forward(tile.flatten(1), None, None, metadata, forward_args=args)
         if prefetch_ctas:
             self._prefetch_output_weights(prefetch_ctas)
-        if state.output_fp8_written:
+        if state.output_mega is not None:
+            try:
+                projected = self._project_output_mxfp8(
+                    output,
+                    positions,
+                    prequantized=state.output_mega,
+                    token_major=True,
+                    ready=state.mega_ready,
+                )
+                if projected is None:
+                    raise RuntimeError(
+                        "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"
+                    )
+            except BaseException:
+                from .mega_attention import drop_ready_rows
+
+                drop_ready_rows(state.mega_ready)
+                raise
+        elif state.output_fp8_written:
             projected = self._project_output(
                 output, positions, prequantized=output_fp8[:2], out=out
             )

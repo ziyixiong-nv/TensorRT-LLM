@@ -53,6 +53,8 @@ from tensorrt_llm.math_utils import ceil_div, pad_up
 
 #: Largest query-row count per rank the direct decode serves (a cluster of up to 8 CTAs per row).
 MAX_ROWS = 16
+#: The same on SM107 below 64 heads per rank, where no fused decode kernel takes larger steps.
+WIDE_MAX_ROWS = 64
 HEAD_DIM = 512
 SWA_ROW_BYTES = 528
 MAIN_ROW_BYTES = 288
@@ -65,17 +67,28 @@ def direct_decode_device_supported(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
 
 
+def direct_decode_max_rows(heads: int, device: torch.device) -> int:
+    """Most query rows per rank the direct decode serves at ``heads`` query heads per rank."""
+    if heads < 64 and torch.cuda.get_device_capability(device) == (10, 7):
+        return WIDE_MAX_ROWS
+    return MAX_ROWS
+
+
 #: Conservative dynamic shared-memory budget per CTA on the supported devices.
 _SMEM_LIMIT = 227 * 1024
 
 
 @functools.cache
 def _datacenter_blackwell(index: int) -> bool:
-    """``is_blackwell_datacenter`` of device ``index`` (SM100 / SM103, not SM107): its launches take
-    the keys-as-M geometry rule and carveout, the paired decode and the pre-wait and main-row
-    image variants."""
+    """``is_blackwell_datacenter`` of device ``index`` (SM100 / SM103, not SM107)."""
     major, minor = torch.cuda.get_device_capability(index)
     return is_blackwell_datacenter(major * 10 + minor)
+
+
+@functools.cache
+def _sm100_family(index: int) -> bool:
+    """SM100 / SM103 / SM107, where this launch's optional variants run."""
+    return torch.cuda.get_device_capability(index)[0] == 10
 
 
 def plan_split(swa_width: int, main_width: int) -> int:
@@ -189,7 +202,7 @@ def _keys_as_m_smem_layout(keys: int) -> dict:
 @functools.cache
 def _uses_keys_as_m(q_heads: int, swa_width: int, main_width: int, device_index: int) -> bool:
     """Whether a launch takes the keys-as-M attention instead of the two-part one."""
-    if q_heads != 8:
+    if q_heads != 8 or not _sm100_family(device_index):
         return False
     if _datacenter_blackwell(device_index):
         cluster = plan_split(swa_width, main_width)
@@ -208,7 +221,7 @@ def main_rows_bytes(q_heads: int, swa_width: int, main_width: int, device: torch
     SM100/SM103 keys-as-M launches have one)."""
     if not (
         main_width
-        and _datacenter_blackwell(device.index)
+        and _sm100_family(device.index)
         and _uses_keys_as_m(q_heads, swa_width, main_width, device.index)
     ):
         return 0
@@ -1720,6 +1733,9 @@ def _kernel_type():
                     mbar_init_expect(mbar_addr, 8 * (block - 64))
                     mbar_init_expect(mbar_addr + 8, 8 * 64)
                 cluster_arrive_relaxed()
+            elif const_expr(not self.bulk and lay["dedicated"]):
+                # Phase 1, waited before the first store into a peer's receive buffer.
+                cluster_arrive_relaxed()
             cta_image_bytes: cutlass.Constexpr = main_keys * _KEY_ROW
             image_src = Int64(main_rows.toint()) + Int64(row * cluster + rank) * Int64(
                 cta_image_bytes
@@ -2079,6 +2095,9 @@ def _kernel_type():
                 cute.arch.sync_threads()
 
                 # ---- merge the parts, then send this CTA's partial to the channel owners ----
+                if const_expr(not self.bulk and lay["dedicated"]):
+                    # Every CTA of the cluster has started before its receive buffer is written.
+                    cute.arch.cluster_wait()
                 ht = warp % head_tiles
                 ds = warp // head_tiles
                 # This CTA's block in every destination's receive buffer.
@@ -2639,9 +2658,10 @@ def direct_sparse_decode(
     if dim != HEAD_DIM or q.dtype != torch.bfloat16 or not q.is_contiguous():
         raise ValueError("CSA2 direct decode needs a contiguous BF16 query [T, H, 512]")
     heads = mma_heads(q_heads)
-    if not 0 < rows <= MAX_ROWS or not heads:
+    max_rows = direct_decode_max_rows(q_heads, q.device)
+    if not 0 < rows <= max_rows or not heads:
         raise ValueError(
-            f"CSA2 direct decode serves 1-{MAX_ROWS} query rows of 8, 16, 32 or 64 heads"
+            f"CSA2 direct decode serves 1-{max_rows} query rows of 8, 16, 32 or 64 heads"
         )
     has_main = main_indices is not None and main_indices.shape[1] > 0
     for pool, width in (
@@ -2748,10 +2768,10 @@ def direct_sparse_decode(
             raise ValueError(f"CSA2 direct decode {name} must be contiguous and 16-byte aligned")
     use_pdl = get_env_enable_pdl()
     datacenter = _datacenter_blackwell(q.device.index)
+    sm100f = _sm100_family(q.device.index)
     keys_as_m = _uses_keys_as_m(q_heads, swa_width, main_width, q.device.index)
-    # Paired FP32 decode and late sink/RoPE coefficients: SM100/SM103, and SM107's keys-as-M.
-    fmul2 = late_coefs = datacenter or keys_as_m
-    main_prewait = bool(main_ready) and not inputs_ready and datacenter
+    fmul2 = late_coefs = sm100f
+    main_prewait = bool(main_ready) and not inputs_ready and sm100f
     config = (
         heads,
         swa_width,
@@ -2840,6 +2860,7 @@ def direct_sparse_decode(
 __all__ = [
     "MAX_ROWS",
     "direct_decode_device_supported",
+    "direct_decode_max_rows",
     "direct_sparse_decode",
     "main_rows_bytes",
 ]

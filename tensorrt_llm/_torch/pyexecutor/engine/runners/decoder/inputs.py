@@ -9,7 +9,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from itertools import accumulate
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -1062,16 +1062,17 @@ class DecoderInputPreparer:
         promoted_context_request_ids: frozenset[int],
         runtime_draft_len: int,
         is_dummy: bool,
-    ) -> Literal["steady", "admit"] | None:
+    ) -> tuple[str, int] | None:
         """Check whether the recorded steady one-model MTP decode prepare applies.
 
         The record is only kept by a full pass whose batch consisted of generation
         requests that all verified their previous device drafts or all took their
         first step, plus any CUDA graph padding rows (see _record_steady_mtp).
-        Returns "steady" when the step runs the same requests on the same slots and
-        metadata, "admit" when the model has ``steady_decode_prepare`` and the step's
-        requests all join on that metadata and padding rows (SteadyMtpPrepare.admits),
-        else None.
+        Returns ("steady", 0) when the step runs the same requests on the same slots
+        and metadata, ("admit", 0) when the model has ``steady_decode_prepare`` and the
+        step's requests all join on that metadata and padding rows
+        (SteadyMtpPrepare.admits), ("turnover", joining requests) when requests left the
+        recorded batch and others joined in front (SteadyMtpPrepare.turns_over), else None.
         """
         if (
             steady_mtp is None
@@ -1086,12 +1087,15 @@ class DecoderInputPreparer:
         if steady_mtp.matches(
             requests, attn_metadata, spec_metadata, new_tensors_device, runtime_draft_len
         ):
-            return "steady"
-        if self._config.steady_decode_prepare and steady_mtp.admits(
-            requests, attn_metadata, spec_metadata, runtime_draft_len
-        ):
-            return "admit"
-        return None
+            return "steady", 0
+        if not self._config.steady_decode_prepare:
+            return None
+        if steady_mtp.admits(requests, attn_metadata, spec_metadata, runtime_draft_len):
+            return "admit", 0
+        joined = steady_mtp.turns_over(
+            requests, attn_metadata, spec_metadata, new_tensors_device, runtime_draft_len
+        )
+        return None if joined is None else ("turnover", joined)
 
     @nvtx_range("_apply_steady_mtp_fast_prepare")
     def _apply_steady_mtp_fast_prepare(
@@ -1106,9 +1110,10 @@ class DecoderInputPreparer:
         runtime_draft_len: int,
         gather_context_logits: bool,
         admit: bool = False,
+        joined: int | None = None,
     ) -> PreparedInputs:
-        """Prepare inputs for an unchanged one-model MTP decode batch, or with ``admit``
-        for requests that join on its metadata and padding rows.
+        """Prepare inputs for an unchanged one-model MTP decode batch, ``admit`` for joins on its
+        metadata and padding rows, or ``joined`` for a turnover whose first requests join.
 
         The speculative counterpart of _apply_steady_gen_fast_prepare: one
         kernel writes the device inputs the full pass writes (see
@@ -1125,6 +1130,10 @@ class DecoderInputPreparer:
         if admit:
             steady_mtp.admit(requests)
             for request in requests:
+                request.py_batch_idx = request.py_seq_slot
+        elif joined is not None:
+            steady_mtp.turnover(requests, joined)
+            for request in requests[:joined]:
                 request.py_batch_idx = request.py_seq_slot
         rng_state = None
         rng_rows = steady_mtp.rng_rows()
@@ -1153,6 +1162,7 @@ class DecoderInputPreparer:
                     if rng_state is not None
                     else None
                 ),
+                joined=joined,
             )
         )
         if not admit and steady_mtp.steady_decode_prepare:
@@ -1187,7 +1197,9 @@ class DecoderInputPreparer:
                     allow_final_window=self.replays_final_windows_only(),
                 )
         with nvtx_range("steady_mtp_metadata_prepare"):
-            steady_mtp.prepare_attention(attn_metadata, kv_lens, admitted=admit)
+            steady_mtp.prepare_attention(
+                attn_metadata, kv_lens, admitted=admit or joined is not None
+            )
 
         if not use_full_prepare:
             inputs = self._build_unchanged_mtp_inputs(
@@ -1242,14 +1254,14 @@ class DecoderInputPreparer:
             sampling_populated=rng_rows is not None,
         )
         self._record_iter_states(host, scheduled_requests)
-        if admit:
-            # What the full pass of these first steps leaves for the next one.
+        if admit or joined is not None:
+            # What the full pass of these steps leaves for the next one.
             self.previous_request_ids = list(record.request_ids)
             self.has_previous_device_draft = (
                 isinstance(new_tensors_device, SampleStateTensorsSpec)
                 and new_tensors_device.next_draft_tokens is not None
             )
-            self._dspark_prev_covers_batch = False
+            self._dspark_prev_covers_batch = joined == 0
         return PreparedInputs(
             inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
         )
@@ -1427,7 +1439,8 @@ class DecoderInputPreparer:
                     resource_manager,
                     runtime_draft_len,
                     gather_context_logits,
-                    admit=steady_mode == "admit",
+                    admit=steady_mode[0] == "admit",
+                    joined=steady_mode[1] if steady_mode[0] == "turnover" else None,
                 ),
                 scheduled_requests,
                 kv_cache_manager,

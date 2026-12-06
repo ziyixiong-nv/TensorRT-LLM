@@ -326,7 +326,8 @@ class RuntimeHooks:
     sampler_d2h_side_stream: bool = False
     # Time the iteration log's device step with one timing event per iteration boundary, recorded on a side
     # stream that waits for the current stream, instead of an end and a start event back to back on the
-    # current stream (the same instant, with no GPU work between them). The reported step times are unchanged.
+    # current stream (the same instant, with no GPU work between them); the iteration stats' forward timing
+    # events go to a side stream the same way. The reported step times are unchanged.
     iteration_timing_one_event: bool = False
     # Record the per-request perf-metrics timing events (return_perf_metrics) on a side stream that waits for
     # the current stream, so a timing record does not cost the current stream. The elapsed times are unchanged.
@@ -345,6 +346,12 @@ class RuntimeHooks:
     # remainder, and a request ordered as short whose first preparation shows a long remainder is
     # retried after the rest of the iteration. Without demotion it does nothing.
     exact_context_demotion: bool = False
+    # On a two-rank attention-DP context server whose scheduler chunks context requests, the ranks agree on
+    # each pass which of their next few passes to run, pairing passes of close cost (scheduler/ctx_pass_pairing.py).
+    ctx_pass_pairing: bool = False
+    # Plain requests (beam width 1, no guided decoding) take short paths through the executor's, the KV cache
+    # manager V2 scheduler's and the one-model speculative sampler's per-request loops, with the same results.
+    lean_request_loops: bool = False
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None

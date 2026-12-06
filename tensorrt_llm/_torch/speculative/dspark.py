@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, List, Optional
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import is_sm_100f, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -61,6 +61,11 @@ _GROUP_VERIFY_MAX_ROWS = 256
 
 # Widest draft the one-warp acceptance and next-token kernels serve: a lane per verified token.
 _ONE_WARP_MAX_DRAFT_LEN = 31
+
+
+def _backfills_main_kv() -> bool:
+    """Whether the forked back-fill also writes the bonus rows' main-KV frames."""
+    return is_sm_100f()
 
 
 # Unscored-slot fill: sigmoid saturates to 1.0, so an unwritten row schedules
@@ -885,6 +890,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         every member, gathered with their sampling parameters."""
         group = self.group_verify
         if group is None:
+            fused = self._head_with_sampling(lm_head, spec_metadata)
+            if fused is not None:
+                return fused
             return super().vocab_sharded_head(lm_head, spec_metadata)
         params = (None, None, None)
         if spec_metadata.is_all_temperature_only:
@@ -892,6 +900,27 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
             params = (spec_metadata.temperatures[:rows], seeds, offsets)
         return lambda normalized: group.logits(normalized, *params)
+
+    def _head_with_sampling(self, lm_head: nn.Module, spec_metadata):
+        """This rank's BF16 head fused with the sharded sampling: the head gives the target tokens
+        ``[rows, 1]`` instead of logits; None where it does not apply."""
+        sampler = self._vocab_sharded_sampler
+        rows = spec_metadata.gather_ids.shape[0]
+        if (
+            getattr(lm_head, "bias", None) is not None
+            or lm_head.output_dtype not in (None, torch.bfloat16)
+            or not sampler.supports_head(lm_head.weight, rows)
+        ):
+            return None
+        params = {}
+        if spec_metadata.is_all_temperature_only:
+            seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
+            params = dict(
+                temperatures=spec_metadata.temperatures[:rows], seeds=seeds, offsets=offsets
+            )
+        return lambda normalized: sampler.sample_head(
+            normalized.contiguous(), lm_head.weight, **params
+        ).view(-1, 1)
 
     def _publish_position_ceiling(self, draft_model, attn_metadata, block_size: int) -> None:
         """Size the drafter's RoPE table from the runtime bound, and bound positions by it.
@@ -1272,7 +1301,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         device = logits.device
         draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, num_gens, device)
-        if group is not None:
+        if vocab_sharded and not logits.is_floating_point():
+            # The head sampled them (_head_with_sampling).
+            target_tokens = logits.view(-1)
+        elif group is not None:
             target_tokens = group.sample(logits)
         elif vocab_sharded and spec_metadata.is_all_temperature_only:
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
@@ -1370,7 +1402,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         )
 
     def _can_backfill_main_kv(self, draft_model) -> bool:
-        return is_blackwell_datacenter()
+        return _backfills_main_kv()
 
     def _fork_backfill_projection(
         self, spec_metadata: "DSparkSpecMetadata", num_tokens: int
@@ -1415,6 +1447,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             done = torch.cuda.Event()
             done.record(side)
         self._prep_fork = (spec_metadata, num_gens, width, main_x, kv, done)
+
+    def _backfill_writes_main_kv(self) -> bool:
+        """Whether the forked back-fill projects every verified row and writes the bonus rows'
+        main-KV frames into the rolling windows."""
+        return _backfills_main_kv() and self._kv_windows is not None
 
     def _join_prep_fork(self) -> None:
         """Make the current stream wait for a pending forked projection and drop it."""
@@ -1955,7 +1992,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         markov_next = (
             num_contexts == 0
             and num_gens > 0
-            and is_blackwell_datacenter()
+            and is_sm_100f()
             and hasattr(draft_model, "take_next_new_tokens")
         )
         if num_gens > 0:

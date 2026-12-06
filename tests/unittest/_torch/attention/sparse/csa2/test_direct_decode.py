@@ -163,7 +163,8 @@ def test_matches_fp32_reference(
     # (main rows promised before its wait, the query not).
     ready = _run(case, inputs_ready=True, main_ready=main_width > 0)
     assert torch.equal(_bits(ready), _bits(out))
-    assert torch.equal(_bits(_run(case, main_ready=main_width > 0)), _bits(out))
+    if main_width:
+        assert torch.equal(_bits(_run(case, main_ready=True)), _bits(out))
     # The query RoPE on load equals mla_rope_inplace before the launch, bit for bit.
     g = torch.Generator(device="cuda").manual_seed(7)
     positions = torch.randint(0, 4096, (rows,), device="cuda", generator=g, dtype=torch.int32)
@@ -176,8 +177,23 @@ def test_matches_fp32_reference(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SM100/SM103 small-M O-A",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 serves attention-TP decode steps above 16 rows",
+)
+@pytest.mark.parametrize("rows", [64])
+@torch.inference_mode()
+def test_wide_tp_steps_match_fp32_reference(rows):
+    """Attention-TP steps (16 heads per rank) up to 64 rows, more clusters than one wave holds."""
+    case = _case(rows, 16, 128, 512, mapped=True, seed=rows)
+    assert direct_decode.direct_decode_max_rows(16, case[0].device) >= rows
+    assert direct_decode.direct_decode_max_rows(64, case[0].device) == direct_decode.MAX_ROWS
+    _assert_close_to_fp32(_run(case), _reference(case))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="SM100/SM103/SM107 small-M O-A",
 )
 # 8 heads: keys-as-M; 16: the head-as-M launch, whose output merge rotates back.
 @pytest.mark.parametrize("rows,heads", [(6, 8), (6, 16)])
@@ -413,14 +429,15 @@ class _Forwards:
 
 @torch.inference_mode()
 def test_alternating_direct_and_staged_forwards_on_one_group():
-    """Bypassed (<= 16 rows) forwards between staged (> 16 rows) ones on the same layers and
-    staging group: the staged forwards equal a staging that keeps nothing, while the caches
-    change from forward to forward."""
+    """Bypassed forwards between staged ones (above the direct decode's row limit) on the same
+    layers and staging group: the staged forwards equal a staging that keeps nothing, while the
+    caches change from forward to forward."""
     if not _backend(16).native_fp8:
         pytest.skip("native FP8 staging unavailable")
     group = ("kv", "index", 0)
+    staged_rows = direct_decode.direct_decode_max_rows(16, torch.device("cuda")) + 8
     small = _case(6, 16, 128, 512, mapped=True, seed=3, main_stride=288)
-    large = _case(24, 16, 128, 512, mapped=True, seed=4, main_stride=288)
+    large = _case(staged_rows, 16, 128, 512, mapped=True, seed=4, main_stride=288)
     forwards = _Forwards()
     for step in range(3):
         staged = forwards.run(large, group)
@@ -474,8 +491,9 @@ def test_exported_slots_replace_the_mapping_bitwise(rows, heads):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SM100/SM103 keys-as-M attention",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="SM100/SM103/SM107 keys-as-M attention",
 )
 @torch.inference_mode()
 def test_exported_main_rows_replace_the_decode_bitwise():

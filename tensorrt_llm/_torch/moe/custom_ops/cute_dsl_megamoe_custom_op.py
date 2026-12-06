@@ -987,7 +987,13 @@ _SM107_GENPHASE_TACTICS: dict[int, Tuple] = {
         (1, 1),
     ),
 }
-_SM107_GENPHASE_MAX_TOKENS_PER_RANK = 1024
+_SM107_GENPHASE_TACTICS[2048] = _SM107_GENPHASE_TACTICS[1024]
+_SM107_GENPHASE_MAX_TOKENS_PER_RANK = 2048
+# Above this many tokens per rank the gen-phase comm sends scale factors as one flagged plane, not LL words.
+_SM107_GENPHASE_SF_LL_MAX_TOKENS_PER_RANK = 1024  # 1K: below it the LL words are faster
+# Buckets above the gen-phase table without a shape-tuned tactic keep its phase-interleaved schedule, which beats the
+# token-bucket default through 4K rows per rank.
+_SM107_DECODE_SCHEDULE_MAX_TOKENS_PER_RANK = 4096  # 4K
 _SM107_GENERIC_KERNEL_BUCKETS: frozenset[int] = frozenset()
 _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS: frozenset[int] = frozenset({32})
 
@@ -1208,7 +1214,9 @@ def _default_megamoe_tactic_for_problem(
         expected_in_kernel_fc2_reduce = _sm107_use_in_kernel_fc2_reduce(
             max_tokens_per_rank, apply_topk_in_fc1
         )
-        if in_kernel_fc2_reduce != expected_in_kernel_fc2_reduce:
+        # The generation-phase kernel also runs its in-kernel-reduce buckets with the standalone
+        # reduce (the fused shared expert needs it); only an unexpected in-kernel reduce falls back.
+        if in_kernel_fc2_reduce and not expected_in_kernel_fc2_reduce:
             return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
         if genphase_shape_tactic is not None:
             return _unpack_tactic(genphase_shape_tactic)
@@ -1217,6 +1225,13 @@ def _default_megamoe_tactic_for_problem(
         return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
     if shape_tuned_tactic is not None:
         return _unpack_tactic(shape_tuned_tactic)
+    if (
+        sm_version == 107
+        and _SM107_GENPHASE_MAX_TOKENS_PER_RANK
+        < max_tokens_per_rank
+        <= _SM107_DECODE_SCHEDULE_MAX_TOKENS_PER_RANK
+    ):
+        return _unpack_tactic(_SM107_GENPHASE_TACTICS[_SM107_GENPHASE_MAX_TOKENS_PER_RANK])
     return default_megamoe_tactic(num_tokens)
 
 
@@ -1433,6 +1448,14 @@ def _construct_megamoe_kernel(
     )
 
     local_experts, intermediate_gateup_size, hidden_size = common["static_expert_shape"]
+    if (
+        sm_version == 107
+        and common.get("shared_intermediate_size") is not None
+        and common.get("shared_gate_up_clamp") != common.get("gate_up_clamp")
+    ):
+        raise NotImplementedError(
+            "Rubin fused shared expert requires shared_gate_up_clamp == gate_up_clamp."
+        )
     problem_desc = ProblemDesc(
         {
             "expert_count": int(local_experts) * int(common["world_size"]),
@@ -1453,12 +1476,23 @@ def _construct_megamoe_kernel(
             "max_tokens_per_rank": int(common["max_tokens_per_rank"]),
             "apply_topk_at_fc1": bool(common["apply_topk_in_fc1"]),
             **(
-                {
-                    "shared_intermediate_size": int(common["shared_intermediate_size"]),
-                    "shared_gate_up_clamp": common["shared_gate_up_clamp"],
-                }
-                if common.get("shared_intermediate_size") is not None
-                else {}
+                {}
+                if common.get("shared_intermediate_size") is None
+                else (
+                    {
+                        "shared_expert": True,
+                        "shared_quant_kind": QuantKind.mxfp8_e4m3.value,
+                        "shared_hidden_size": int(hidden_size),
+                        "shared_intermediate_gateup_size": 2 * int(common["shared_intermediate_size"]),
+                        "shared_output_size": int(hidden_size),
+                        "reduce_shared_output": True,
+                    }
+                    if sm_version == 107
+                    else {
+                        "shared_intermediate_size": int(common["shared_intermediate_size"]),
+                        "shared_gate_up_clamp": common["shared_gate_up_clamp"],
+                    }
+                )
             ),
         }
     )
@@ -1486,7 +1520,7 @@ def _construct_megamoe_kernel(
     }
     if common.get("ready_generation_from_device", False):
         impl_values["ready_generation_from_device"] = True
-    if common.get("shared_intermediate_size") is not None:
+    if common.get("shared_intermediate_size") is not None and sm_version != 107:
         # The fused shared expert covers the live rows of the forward's live-row word only (the op's
         # shared_live_row_word; every row when the caller passes none), as the staged routes do.
         impl_values["shared_live_rows"] = True
@@ -1528,18 +1562,25 @@ def _construct_megamoe_kernel(
             ugpu_kernel_cls = RubinInferenceMegaMoE
     impl_desc = ImplDesc(impl_values)
 
-    def construct(kernel_cls):
+    def construct(kernel_cls, kernel_impl_desc=impl_desc):
         # ProblemDesc.validate ignores undeclared keys, so a kernel without the SwiGLU
-        # constants would silently run plain SwiGLU.
-        if (
-            common["swiglu_alpha"] is not None
-            and "swiglu_alpha" not in kernel_cls.problem_desc_require()
+        # constants would silently run plain SwiGLU, and one without the shared expert drop it.
+        shared_req_key = "shared_expert" if sm_version == 107 else "shared_intermediate_size"
+        for common_key, req_key in (
+            ("swiglu_alpha", "swiglu_alpha"),
+            ("shared_intermediate_size", shared_req_key),
         ):
-            raise NotImplementedError(f"{kernel_cls.__name__} does not support swiglu_alpha.")
-        return kernel_cls(problem_desc, impl_desc)
+            if common.get(common_key) is not None and req_key not in kernel_cls.problem_desc_require():
+                raise NotImplementedError(f"{kernel_cls.__name__} does not support {req_key}.")
+        return kernel_cls(problem_desc, kernel_impl_desc)
 
     def construct_genphase():
-        kernel = construct(RubinInferenceGenphaseMegaMoE)
+        genphase_values = dict(impl_values)
+        if int(common["max_tokens_per_rank"]) > _SM107_GENPHASE_SF_LL_MAX_TOKENS_PER_RANK:
+            genphase_values["sf_plain_transport"] = True
+        if common.get("weight_scale_codes"):
+            genphase_values["weight_scale_codes"] = True
+        kernel = construct(RubinInferenceGenphaseMegaMoE, ImplDesc(genphase_values))
         # The gen kernel addresses activation rows by its padded strides, while the backend
         # stages compact rows (megamoe_activation_sf_bytes_per_row); with dynamic layouts a
         # mismatch is only caught by a trap at launch, so reject it here (e.g. hidden 2880).
@@ -1569,10 +1610,18 @@ def _construct_megamoe_kernel(
         try:
             return construct_genphase()
         except (ValueError, TypeError, NotImplementedError) as exc:
+            if common.get("weight_scale_codes"):
+                raise NotImplementedError(
+                    "weight scale codes need the SM107 generation-phase MegaMoE kernel"
+                ) from exc
             raise ValueError(
                 f"The generation-phase kernel refused {schedule_policy!r}: "
                 f"{type(exc).__name__}: {exc}"
             ) from exc
+    if common.get("weight_scale_codes"):
+        raise NotImplementedError(
+            "weight scale codes need the SM107 generation-phase MegaMoE kernel"
+        )
     kernel_cls = RubinInferenceMegaMoE if sm_version == 107 else BlackwellInferenceMegaMoE
     return construct(kernel_cls)
 
@@ -1598,6 +1647,17 @@ def _megamoe_tmp_buffer_span(kernel: Any) -> Tuple[int, int]:
         return 0, 0
     local_bytes, _ = kernel.get_workspace_sizes()
     return pad_up(int(local_bytes), 128), int(kernel.get_tmp_buffer_bytes())
+
+
+def megamoe_weight_scale_codes_supported(max_tokens_per_rank: int) -> bool:
+    """Whether a launch of this bucket builds the SM107 generation-phase kernel, the one that takes weight
+    scale codes."""
+    bucket = _sm107_tactic_bucket(int(max_tokens_per_rank))
+    return (
+        get_sm_version() == 107
+        and bucket is not None
+        and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
+    )
 
 
 def _megamoe_barrier_reset_slices(kernel) -> Tuple[int, int, int, int, str]:
@@ -2284,6 +2344,35 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ``topk_reduce=False`` launch on ``shared_workspace``."""
         return _MEGAMOE_UNREDUCED_VIEWS[int(shared_workspace.data_ptr())]
 
+    _MEGAMOE_POLLED_REDUCES: dict = {}
+
+    def run_megamoe_polled_reduce(
+        cells: torch.Tensor, topk_ids: torch.Tensor, num_experts: int, output: torch.Tensor
+    ) -> None:
+        """The polled top-k reduce an SM107 generation-phase launch without its ``TopkReduce`` left
+        undone: reads and clears the combine plane ``cells`` [M, top_k, H] into ``output`` [M, H]."""
+        from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.topk_reduce import TopkReduce
+        from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat
+
+        rows, top_k, hidden = cells.shape
+        if rows == 0:
+            return
+        to_cute, _, _, cute = _cute_launch_helpers()
+        args = (to_cute(cells), None, to_cute(output), None, _current_cu_stream())
+        ids = to_cute(topk_ids)
+        key = (hidden, top_k, int(num_experts), cells.device.index)
+        compiled = _MEGAMOE_POLLED_REDUCES.get(key)
+        if compiled is None:
+            reduce = TopkReduce(
+                hidden,
+                top_k,
+                CombineFormat.parse("bf16"),
+                ll_encoded=True,
+                num_experts=int(num_experts),
+            )
+            compiled = _MEGAMOE_POLLED_REDUCES[key] = cute.compile(reduce, *args, topk_indices=ids)
+        compiled(*args, topk_indices=ids)
+
     @functools.lru_cache(maxsize=1)
     def _cute_launch_helpers():
         """Import the cutlass-dsl launch surface once per process and build the
@@ -2873,10 +2962,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
         in_kernel_fc2_reduce: bool = False,
         combine_format: str = "bf16",
         ugpu_weight_layout: str = "none",
+        shared_intermediate_size: Optional[int] = None,
+        shared_gate_up_clamp: Optional[float] = None,
     ) -> MegaMoeKernelProperties:
-        """Probe the default kernel: its shared workspace bytes, whether it reads its inputs in
-        place (direct inputs), and whether its top-k reduce masks routes with an invalid expert
-        (``masks_invalid_combine_slots``), so that routes staged as -1 drop their rows."""
+        """Probe the default kernel: its shared workspace bytes, direct-input support and invalid-route masking."""
 
         sm_version = get_sm_version()
         if ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(max_tokens_per_rank):
@@ -2989,6 +3078,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 weight_evict_first=_megamoe_weight_evict_first(
                     sm_version, max_tokens_per_rank, num_topk, num_experts_per_rank
                 ),
+                shared_intermediate_size=shared_intermediate_size,
+                shared_gate_up_clamp=shared_gate_up_clamp,
                 **_LOCKED_KERNEL_KWARGS,
             )
             return _construct_megamoe_kernel(
@@ -3081,6 +3172,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             helper_expert_count: int = 0,
             ugpu_weight_layout: str = "none",
             ready_generation_from_device: bool = False,
+            weight_scale_codes: bool = False,
         ) -> None:
             super().__init__()
             if (sm_version := get_sm_version()) not in (100, 103, 107):
@@ -3138,8 +3230,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 self.sm_version, self.max_tokens_per_rank, self.num_topk, self.num_experts_per_rank
             )
             # The fused FP8 shared expert changes the generated kernel and its local workspace.
-            if shared_intermediate_size is not None and self.sm_version not in (100, 103):
-                raise ValueError("The fused shared expert requires SM100 or SM103.")
+            if shared_intermediate_size is not None and self.sm_version not in (100, 103, 107):
+                raise ValueError("The fused shared expert requires SM100, SM103 or SM107.")
             self.shared_intermediate_size = (
                 None if shared_intermediate_size is None else int(shared_intermediate_size)
             )
@@ -3162,6 +3254,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Per-launch live-row word of the fused shared expert (int32[1] on the device), set by the op like the
             # READY bundle; never a codegen input.
             self._shared_live_row_word = None
+            # The routed weights' scale factors as exponent-offset codes (SM107 generation-phase kernel only);
+            # their per-launch chunk buffers are set by the op like READY's.
+            if weight_scale_codes and (self.sm_version != 107 or helper_expert_count != 0):
+                raise ValueError(
+                    "weight scale codes need the SM107 generation-phase kernel without helper experts."
+                )
+            self.weight_scale_codes = bool(weight_scale_codes)
+            self._scale_codes = None
 
         def unique_id(self):
             # local_rank is intentionally excluded: every EP rank must run the
@@ -3175,6 +3275,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             return key
 
         def _build_unique_id(self):
+            key = self._workspace_unique_id()
+            if self.weight_scale_codes:
+                key = (*key, ("weight_scale_codes",))
+            return key
+
+        def _workspace_unique_id(self):
+            """``unique_id`` without ``weight_scale_codes``: the kernels with and without the codes share one
+            local workspace, so a bucket's calls advance one call epoch whichever kernel runs."""
             key = self._tactic_lookup_key()
             if self.shared_intermediate_size is not None:
                 key = (
@@ -3510,6 +3618,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_intermediate_size=self.shared_intermediate_size,
                 shared_gate_up_clamp=self.shared_gate_up_clamp,
                 helper_expert_count=self.helper_expert_count,
+                weight_scale_codes=self.weight_scale_codes,
                 **_LOCKED_KERNEL_KWARGS,
             )
             if self.ready_generation_from_device:
@@ -3523,13 +3632,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ugpu_weight_layout=self.ugpu_weight_layout,
             )
 
-        def _tactic_cache_key(self, tactic: Tuple) -> Tuple:
+        def _tactic_cache_key(self, tactic: Tuple, workspace: bool = False) -> Tuple:
             """Hashable cache key over ``unique_id()`` + the full tactic.
 
             Both the compile cache and the local-workspace cache MUST key on
             the full tactic: the local workspace SIZE varies with it (non-epi
             token_back / atomic_counter add large regions), so an under-keyed
             cache would reuse a wrong-sized buffer -> OOB / 100% SM hang.
+            ``workspace`` keys the local workspace (``_workspace_unique_id``).
             """
             (
                 mma_tiler,
@@ -3551,7 +3661,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 self.sm_version,
             )
             return (
-                self.unique_id(),
+                self._workspace_unique_id() if workspace else self.unique_id(),
                 tuple(mma_tiler),
                 tuple(cluster_shape),
                 (None if fallback_cluster_shape is None else tuple(fallback_cluster_shape)),
@@ -3668,10 +3778,18 @@ if IS_MEGAMOE_OP_AVAILABLE:
             cache_key = self._tactic_cache_key(tactic_t)
             local_workspace = _get_or_alloc_local_workspace(
                 kernel,
-                cache_key=cache_key,
+                cache_key=self._tactic_cache_key(tactic_t, workspace=True),
                 device=activation.device,
                 latch_in_tuning_mode=self.tactic_autotune,
             )
+            if (
+                self.weight_scale_codes
+                and local_workspace.numel() != kernel.get_workspace_sizes()[0]
+            ):
+                raise RuntimeError(
+                    "MegaMoE-CuteDSL: the weight-scale-code kernel's local workspace layout differs "
+                    "from the plain kernel's it shares"
+                )
             # ``shared_workspace`` is peer-mapped (symmetric heap) for
             # multi-rank or local CUDA for the single-rank degenerate
             # path. The MegaMoECuteDsl backend supplies it; for the rare
@@ -3860,28 +3978,61 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     shared_activation,
                     shared_activation_sf,
                 ) = inputs[12:18]
-                runtime_kwargs.update(
-                    shared_fc1_weight=_to_cute_w(shared_fc1_weight),
-                    shared_fc1_weight_sf=_to_cute_w(shared_fc1_weight_sf),
-                    shared_fc2_weight=_to_cute_w(shared_fc2_weight),
-                    shared_fc2_weight_sf=_to_cute_w(shared_fc2_weight_sf),
-                    shared_activation=_to_cute_w(shared_activation),
-                    shared_activation_sf=_to_cute_w(shared_activation_sf),
-                    # A runtime scalar, never a compile-time constant.
-                    shared_num_tokens=cutlass.Int32(int(shared_num_tokens)),
-                    # A fixed device address: a captured graph reads the word each replay writes.
-                    shared_live_word=cutlass.Int64(
-                        _shared_live_row_word_tensor(
-                            self._shared_live_row_word, local_workspace.device
-                        ).data_ptr()
-                    ),
+                live_word = cutlass.Int64(
+                    _shared_live_row_word_tensor(
+                        self._shared_live_row_word, local_workspace.device
+                    ).data_ptr()
                 )
+                if getattr(kernel, "shared_expert", False):
+                    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import (
+                        shared_output_buffer,
+                    )
+
+                    shared_out = shared_output_buffer(
+                        self.max_tokens_per_rank, self.hidden_size, local_workspace.device
+                    )
+                    runtime_kwargs.update(
+                        shared_fc1_weight=_to_cute_w(
+                            shared_fc1_weight.unsqueeze(0).transpose(1, 2)
+                        ),
+                        shared_fc1_weight_sf=_to_cute_w(
+                            shared_fc1_weight_sf.view(torch.float8_e8m0fnu).unsqueeze(0)
+                        ),
+                        shared_fc2_weight=_to_cute_w(
+                            shared_fc2_weight.unsqueeze(0).transpose(1, 2)
+                        ),
+                        shared_fc2_weight_sf=_to_cute_w(
+                            shared_fc2_weight_sf.view(torch.float8_e8m0fnu).unsqueeze(0)
+                        ),
+                        shared_activation=_to_cute_w(shared_activation),
+                        shared_activation_sf=_to_cute_w(
+                            shared_activation_sf.view(torch.float8_e8m0fnu)
+                        ),
+                        shared_output=_to_cute_w(shared_out, assumed_align=32),
+                        shared_live_word=live_word,
+                        shared_rows=cutlass.Int32(int(shared_num_tokens)),
+                    )
+                else:
+                    runtime_kwargs.update(
+                        shared_fc1_weight=_to_cute_w(shared_fc1_weight),
+                        shared_fc1_weight_sf=_to_cute_w(shared_fc1_weight_sf),
+                        shared_fc2_weight=_to_cute_w(shared_fc2_weight),
+                        shared_fc2_weight_sf=_to_cute_w(shared_fc2_weight_sf),
+                        shared_activation=_to_cute_w(shared_activation),
+                        shared_activation_sf=_to_cute_w(shared_activation_sf),
+                        # A runtime scalar, never a compile-time constant.
+                        shared_num_tokens=cutlass.Int32(int(shared_num_tokens)),
+                        # A fixed device address: a captured graph reads the word each replay writes.
+                        shared_live_word=live_word,
+                    )
             # The gen-phase entry has no tmp_buffer operand; the others require it.
             if hasattr(kernel, "get_tmp_buffer_bytes"):
                 tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
                 runtime_kwargs["tmp_buffer"] = (
                     _to_cute_ptr_cached(local_workspace[tmp_offset:]) if tmp_bytes else None
                 )
+                if len(inputs) > 18:
+                    runtime_kwargs.update(shared_input=_to_cute_ptr_cached(inputs[18]))
             runtime_kwargs.update(
                 topk_indices=cute_topk_idx,
                 topk_scores=cute_topk_weights,
@@ -3929,7 +4080,21 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     runtime_kwargs["hot_expert_weight_ready_generation"] = cutlass.Uint64(
                         int(self._helper_ready_generation)
                     )
+            if self.weight_scale_codes:
+                if self._scale_codes is None:
+                    raise RuntimeError(
+                        "MegaMoE-CuteDSL: a weight-scale-code kernel needs the code chunks"
+                    )
+                fc1_codes, fc2_codes = self._scale_codes
+                runtime_kwargs.update(
+                    fc1_scale_codes=_to_cute_ptr_cached(fc1_codes),
+                    fc2_scale_codes=_to_cute_ptr_cached(fc2_codes),
+                )
             if not topk_reduce:
+                if not hasattr(kernel, "launch_topk_reduce") or kernel.reduce_topk_in_kernel:
+                    raise NotImplementedError(
+                        f"{type(kernel).__name__} cannot leave its top-k reduce to the caller"
+                    )
                 # The same kernel and workspaces, launched without its TopkReduce.
                 kernel = copy.copy(kernel)
                 kernel.launch_topk_reduce = False
@@ -3954,17 +4119,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 compiled = self._eager_compiled(cache_key, kernel, runtime_kwargs)
             compiled(**runtime_kwargs)
             if not topk_reduce:
+                # The generation-phase kernel owns its combine plane; the others' token comm does.
+                owner = (
+                    kernel
+                    if hasattr(kernel, "pre_reduced_activation_region")
+                    else kernel.token_comm
+                )
                 _MEGAMOE_UNREDUCED_VIEWS[int(shared_workspace.data_ptr())] = (
                     _workspace_region_view(
                         shared_workspace,
                         kernel,
-                        kernel.token_comm.pre_reduced_activation_region,
+                        owner.pre_reduced_activation_region,
                         combine_output.dtype,
                     ),
                     _workspace_region_view(
                         local_workspace, kernel, kernel.shared_output_region, combine_output.dtype
                     )
-                    if kernel.fuse_shared
+                    if getattr(kernel, "fuse_shared", False)
                     else None,
                 )
             return combine_output
@@ -4005,6 +4176,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         shared_gate_up_clamp=None,
         ugpu_weight_layout="none",
         ready_generation_from_device=False,
+        weight_scale_codes=False,
     ):
         """Reuse a runner by its complete constructor key.
 
@@ -4033,6 +4205,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             shared_intermediate_size,
             shared_gate_up_clamp,
             ugpu_weight_layout,
+            bool(weight_scale_codes),
         ) + ((True,) if ready_generation_from_device else ())
 
         def _make():
@@ -4060,6 +4233,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_gate_up_clamp=shared_gate_up_clamp,
                 ugpu_weight_layout=ugpu_weight_layout,
                 ready_generation_from_device=ready_generation_from_device,
+                weight_scale_codes=bool(weight_scale_codes),
             )
 
         # A runner that may profile owns profiling scratch, so tuning-mode calls
@@ -4136,6 +4310,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         shared_live_row_word: Optional[torch.Tensor] = None,
         precomputed_tactic: Optional[str] = None,
         topk_reduce: bool = True,
+        shared_input: Optional[torch.Tensor] = None,
+        fc1_scale_codes: Optional[torch.Tensor] = None,
+        fc2_scale_codes: Optional[torch.Tensor] = None,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
@@ -4177,6 +4354,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
         Localized runs have no fallback tactic.
         ``topk_reduce=False`` (form-A only) skips the top-k sum and leaves ``combine_output``
         untouched; :func:`megamoe_unreduced_views` then returns the combine and shared expert rows.
+
+        ``fc1_scale_codes`` / ``fc2_scale_codes`` (uint8 code chunks of
+        ``mega_moe/weight_scale_codes.py``) replace the routed weights' scale factors on the SM107
+        generation-phase kernel; ``fc1_alpha`` / ``fc2_alpha`` must then carry the codes' base exponents.
         """
         if precomputed_tactic is not None and tactic_autotune:
             raise ValueError(
@@ -4184,6 +4365,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
 
         sm_version = get_sm_version()
+        weight_scale_codes = fc1_scale_codes is not None
+        if weight_scale_codes != (fc2_scale_codes is not None):
+            raise ValueError("fc1_scale_codes and fc2_scale_codes come together")
+        if weight_scale_codes and tactic_autotune:
+            raise NotImplementedError(
+                "weight scale codes take the default tactic, not an autotuned one"
+            )
         if sm_version not in (100, 103, 107):
             raise RuntimeError(
                 f"MegaMoE NVFP4 requires SM100, SM103, or SM107; got SM{sm_version}."
@@ -4238,6 +4426,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             shared_gate_up_clamp=shared_gate_up_clamp,
             ugpu_weight_layout=ugpu_weight_layout,
             ready_generation_from_device=ready_generation_from_device,
+            weight_scale_codes=weight_scale_codes,
         )
         # READY inputs belong to this launch. Never regenerate them or retain stale
         # values across calls, even when the runner itself is cached.
@@ -4245,6 +4434,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         runner._helper_ready_generation = int(hot_expert_weight_ready_generation)
         runner._helper_ready_generation_tensor = hot_expert_weight_ready_generation_tensor
         runner._shared_live_row_word = shared_live_row_word
+        runner._scale_codes = (fc1_scale_codes, fc2_scale_codes) if weight_scale_codes else None
         inputs = [
             activation,
             activation_sf,
@@ -4271,6 +4461,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if any(tensor is None for tensor in shared_inputs):
                 raise ValueError("The fused shared expert needs all six shared tensors.")
             inputs.extend(shared_inputs)
+            if shared_input is not None:
+                # The BF16 input that the kernel's own launch quantizes into shared_activation.
+                inputs.append(shared_input)
         if not tactic_autotune:
             # Opt-OUT (default; serving never opts in): skip the AutoTuner.
             # ``choose_one`` is NOT a safe no-op -- in tuning mode a cache miss
@@ -4294,6 +4487,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 runner._helper_ready_flags = None
                 runner._helper_ready_generation_tensor = None
                 runner._shared_live_row_word = None
+                runner._scale_codes = None
             return
         if not topk_reduce:
             raise NotImplementedError(
@@ -4438,5 +4632,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         shared_live_row_word: Optional[torch.Tensor] = None,
         precomputed_tactic: Optional[str] = None,
         topk_reduce: bool = True,
+        shared_input: Optional[torch.Tensor] = None,
+        fc1_scale_codes: Optional[torch.Tensor] = None,
+        fc2_scale_codes: Optional[torch.Tensor] = None,
     ) -> None:
         return None

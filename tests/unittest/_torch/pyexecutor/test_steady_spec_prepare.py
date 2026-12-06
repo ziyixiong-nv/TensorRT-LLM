@@ -18,6 +18,7 @@ from _torch.pyexecutor.engine_test_utils import DummyModel
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies.op import slot_scatter_supported
 from tensorrt_llm._torch.pyexecutor import steady_spec_prepare
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
@@ -359,6 +360,7 @@ def _request(rid, slot, **overrides):
         is_dummy=False,
         py_multimodal_data=None,
         py_needs_onehot_draft_probs=False,
+        py_prompt_len=0,
     )
     fields.update(overrides)
     return types.SimpleNamespace(**fields)
@@ -831,3 +833,317 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
         ], by_row
     finally:
         manager.shutdown()
+
+
+def test_prepare_inputs_turnover_steps_match_forced_full_passes():
+    """Steps where requests leave, the staying ones change order and new ones join in front (also on a
+    slot freed that step) hand the model what forced full passes hand it."""
+    draft_len, tokens_per_block, width = 3, 16, 6
+    t = draft_len + 1
+    config = decoder_config(
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len),
+        enable_attention_dp=True,
+        steady_decode_prepare=True,
+    )
+    model = DummyModel(config.dtype)
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_tokens=4096, enable_block_reuse=False),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=model.config.num_key_value_heads,
+        head_dim=model.config.head_dim,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=512,
+        max_batch_size=config.max_batch_size,
+        mapping=Mapping(),
+        dtype=tensorrt_llm.bindings.DataType.HALF,
+    )
+    rng = np.random.default_rng(1)
+    gen = torch.Generator(device="cuda").manual_seed(1)
+
+    def new_request(rid, slot):
+        (request,) = manager.add_dummy_requests(
+            [rid],
+            token_nums=[int(rng.integers(3, 60))],
+            is_gen=True,
+            max_num_draft_tokens=draft_len,
+        )
+        request.is_dummy_request = False
+        request.py_seq_slot = slot
+        request.py_draft_tokens = rng.integers(0, 1000, draft_len).tolist()
+        assert manager.kv_cache_map[rid].resize(request.max_beam_num_tokens + draft_len)
+        return request
+
+    try:
+        (padding,) = manager.add_dummy_requests(
+            [99], token_nums=[1], is_gen=True, max_num_draft_tokens=draft_len
+        )
+        padding.is_cuda_graph_dummy = True
+        active = [new_request(rid, slot) for rid, slot in zip([1, 2, 3, 4], [5, 2, 7, 0])]
+        for request in active:
+            request.py_batch_idx = request.py_seq_slot
+        resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+        arms = {}
+        for arm in ("steady", "full"):
+            buffers = DecoderInputBuffers.for_config(config, False)
+            for buffer in vars(buffers).values():
+                if isinstance(buffer, torch.Tensor):
+                    buffer.zero_()
+            preparer = input_preparer(config, model=model, buffers=buffers)
+            # The one-launch staging of overlap-scheduled speculative steps.
+            preparer._host_uploader = HostUploader()
+            preparer._spec_overlap_staging = True
+            preparer.dist = types.SimpleNamespace(
+                tp_cp_allgather_int64=lambda values: np.asarray([values], dtype=np.int64)
+            )
+            enabled_graph_runner = types.SimpleNamespace(
+                enabled=True,
+                shared_static_tensors={},
+                fusible_engram_hook=None,
+                take_agreed_replay_key=lambda _: None,
+            )
+            preparer.attach_cuda_graph_runners(enabled_graph_runner, None)
+            preparer._steady_mtp.turnover = Mock(wraps=preparer._steady_mtp.turnover)
+            metadata = DecoderMetadata(
+                config=config,
+                mapping=Mapping(),
+                model=model,
+                buffers=preparer._buffers,
+                attention_runtime_features=AttentionRuntimeFeatures(),
+            )
+            metadata.keep_steady_growth_blocks = preparer.steady_decode_prepare_enabled
+            attn_metadata = metadata.setup_attention(manager).create_cuda_graph_metadata(
+                width, False, draft_len
+            )
+            spec_metadata = Mock(
+                _force_non_greedy_for_capture=False,
+                context_prompt_lookahead_tokens=None,
+                supports_steady_prepare=False,
+                runtime_draft_len=draft_len,
+            )
+            spec_metadata.dp_num_tokens = lambda spec=spec_metadata: spec.num_tokens
+            arms[arm] = (preparer, attn_metadata, spec_metadata)
+        fields = [vars(arms[arm][1]) for arm in arms]
+        for name, value in fields[0].items():
+            if isinstance(value, torch.Tensor):
+                for other in fields[1:]:
+                    twin = other.get(name)
+                    if isinstance(twin, torch.Tensor) and value.data_ptr() != twin.data_ptr():
+                        value.zero_()
+                        twin.zero_()
+
+        # Per step: rows leaving (indices into the batch), whether the staying rows reverse their order,
+        # and new requests joining in front as (request id, slot); a slot of a leaving row is free for a
+        # joining one in the same step.
+        schedule = [
+            ((), False, ()),
+            ((), False, ()),
+            ((1,), False, ()),
+            ((), False, ()),
+            ((), False, ((11, 1),)),
+            ((), False, ()),
+            ((0,), False, ((12, 1),)),
+            ((), False, ()),
+            ((2,), False, ((13, 7), (14, 3))),
+            ((), False, ()),
+            ((), True, ()),
+            ((), False, ()),
+            ((0, 3), True, ()),
+            ((), True, ((15, 6),)),
+            ((), False, ()),
+        ]
+        modes = {arm: [] for arm in arms}
+        for step, (leaving, reverse, joining) in enumerate(schedule):
+            previous_slots = [request.py_seq_slot for request in active]
+            for request in active:
+                for _ in range(int(rng.integers(0, t))):
+                    request.add_new_token(1, 0)
+                assert manager.kv_cache_map[request.py_request_id].resize(
+                    request.max_beam_num_tokens + draft_len
+                )
+            for row in sorted(leaving, reverse=True):
+                manager.free_resources(active.pop(row))
+            if reverse:
+                active.reverse()
+            joined = [new_request(rid, slot) for rid, slot in joining]
+            active = joined + active
+            batch = ScheduledRequests()
+            batch.generation_requests = active + [padding] * (width - len(active))
+            stored = _previous_step_tensors(gen, t)
+            states = {}
+            for arm, (preparer, attn_metadata, spec_metadata) in arms.items():
+                if arm == "full":
+                    preparer._steady_mtp.invalidate()
+                for request in joined:
+                    request.py_batch_idx = None
+                with patch.object(
+                    preparer,
+                    "_apply_steady_mtp_fast_prepare",
+                    wraps=preparer._apply_steady_mtp_fast_prepare,
+                ) as steady:
+                    prepared = preparer.prepare_inputs(
+                        scheduled_requests=batch,
+                        kv_cache_manager=manager,
+                        attn_metadata=attn_metadata,
+                        spec_metadata=spec_metadata,
+                        new_tensors_device=_with_output_rows(stored, previous_slots),
+                        resource_manager=resource_manager,
+                        enable_spec_decode=True,
+                        runtime_draft_len=draft_len,
+                        is_dummy=False,
+                    )
+                    inputs = preparer.preprocess_inputs(
+                        prepared.kwargs, enable_spec_decode=True, runtime_draft_len=draft_len
+                    )
+                torch.cuda.synchronize()
+                # "full", the joining requests of a staged turnover, or None for another staged step.
+                modes[arm].append(steady.call_args.kwargs["joined"] if steady.called else "full")
+                states[arm] = _step_state(preparer, inputs, attn_metadata, spec_metadata, width, t)
+                # The block-table key a steady step keeps for its next step; a full pass that does not
+                # record (joins beside continuing rows) leaves the previous one.
+                states[arm].pop("attn._steady_block_table_keys")
+                # The one-launch staging of a full pass leaves these indices unwritten and no
+                # reader of this model uses them.
+                states[arm].pop("previous_pos_indices")
+            mismatches = sorted(
+                name
+                for name in states["steady"].keys() | states["full"].keys()
+                if not _same(states["steady"].get(name), states["full"].get(name))
+            )
+            assert not mismatches, (step, mismatches)
+        turnovers = [
+            step
+            for step, (leaving, reverse, joining) in enumerate(schedule)
+            if leaving or reverse or joining
+        ]
+        # Every turnover step is staged and the step after it is steady again.
+        assert [modes["steady"][step] for step in turnovers] == [
+            len(schedule[step][2]) for step in turnovers
+        ], modes["steady"]
+        assert all(
+            modes["steady"][step + 1] is None for step in turnovers if step + 1 not in turnovers
+        ), modes["steady"]
+        assert modes["full"] == ["full"] * len(schedule), modes["full"]
+        assert arms["steady"][0]._steady_mtp.turnover.call_count == len(turnovers)
+    finally:
+        manager.shutdown()
+
+
+def test_packed_staging_launch_writes_what_the_argument_launch_writes():
+    """The loads-first staging launch with every argument read from the slab's header words writes
+    what the launch with its argument list writes, bit for bit."""
+    from tensorrt_llm._utils import is_sm_100f
+
+    if not is_sm_100f():
+        pytest.skip("the Engram glue runs on the SM100 family")
+    # A turnover of two joining requests beside two padding rows, with RNG and the multi-program glue.
+    b, t, rows_out, cols, vocab, layers, ngram, heads = 3, 4, 16, 64, 50, 2, 3, 4
+    joined, padding = 2, 2
+    num_rows = b + padding
+    n = num_rows * t
+    gen = torch.Generator().manual_seed(7)
+
+    def ints(low, high, *shape, dtype=torch.int32):
+        return torch.randint(low, high, shape, generator=gen, dtype=dtype)
+
+    slots = [5, 2, 7]
+    words = slots + ints(0, cols - t - 2, n).tolist() + ints(1, 900, num_rows).tolist()
+    words += ints(-3, vocab + 5, joined * t).tolist() + ints(1, 500, num_rows).tolist()
+    # Distinct history rows; the joining requests' seed cells as (position, raw id, flag).
+    history_rows = torch.randperm(rows_out, generator=gen).tolist()
+    num_cells = joined * (ngram - 1)
+    rows_off = len(words)
+    words += history_rows[:b]
+    seeds_off = len(words)
+    cells = (ints(0, cols, num_cells), ints(0, vocab, num_cells), ints(-1, 2, num_cells))
+    words += torch.stack(cells, dim=1).flatten().tolist()
+    mp_glue = (rows_off, seeds_off, ngram - 1, history_rows[b], padding)
+    header = 2 * steady_spec_prepare._DECODE_HEADER
+    headed = torch.zeros(header + len(words), dtype=torch.int32).pin_memory()
+    slab = headed[header:]
+    slab.copy_(torch.tensor(words, dtype=torch.int32))
+    cuda = lambda x: x.cuda()  # noqa: E731
+    previous = types.SimpleNamespace(
+        new_tokens=cuda(ints(-3, vocab + 5, MAX_DRAFT + 1, SLOTS, 1)),
+        next_draft_tokens=cuda(ints(0, vocab, SLOTS, MAX_DRAFT)),
+        new_tokens_lens=cuda(ints(1, t + 1, SLOTS)),
+    )
+    rng_slab = ints(0, 1 << 40, 2 * num_rows, dtype=torch.int64).pin_memory()
+    engram = types.SimpleNamespace(
+        rows=cuda(ints(0, rows_out, n, dtype=torch.int64)),
+        lookup=cuda(ints(0, 1000, vocab + 1, dtype=torch.int64)),
+        history=cuda(ints(-1, 1000, rows_out, cols)),
+        multipliers=cuda(ints(1, 1 << 40, layers, ngram, dtype=torch.int64)),
+        moduli=cuda(ints(97, 4099, layers, ngram - 1, heads, dtype=torch.int64)),
+        hashes=cuda(torch.zeros((layers, n, (ngram - 1) * heads), dtype=torch.int64)),
+        pad_id=-7,
+        dead=-1,
+        n_head=heads,
+        max_ngram=ngram,
+    )
+    outputs = dict(
+        _buffers(num_rows),
+        prompt_lens=cuda(torch.full((num_rows,), -1, dtype=torch.int32)),
+        static_ids=cuda(torch.full((MAX_TOKENS,), -1, dtype=torch.int32)),
+        static_pos=cuda(torch.full((1, MAX_TOKENS), -1, dtype=torch.int32)),
+        hook_pos=cuda(torch.full((MAX_TOKENS,), -1, dtype=torch.int32)),
+        rng=[cuda(torch.full((m,), -1, dtype=torch.int64)) for m in (num_rows, num_rows, n, n)],
+    )
+    writer = steady_spec_prepare._DecodeStageHeader()
+    launched = {}
+    results = {}
+    for packed in (False, True):
+        out = {
+            name: [x.clone() for x in value] if isinstance(value, list) else value.clone()
+            for name, value in outputs.items()
+        }
+        plan = types.SimpleNamespace(**vars(engram))
+        for name in ("rows", "history", "hashes"):
+            setattr(plan, name, getattr(engram, name).clone())
+        launched[packed] = stage_steady_inputs(
+            slab,
+            b,
+            t,
+            previous,
+            input_ids=out["input_ids"],
+            draft_tokens=out["draft_tokens"],
+            prev_batch_idx=out["prev_batch_idx"],
+            prev_pos_idx=out["prev_pos_idx"],
+            prev_pos_offsets=out["prev_pos_offsets"],
+            prev_kv_offsets=out["prev_kv_offsets"],
+            positions=out["positions"],
+            mrope_positions=None,
+            gather_ids=out["gather_ids"],
+            kv_lens_cuda=out["kv_lens_cuda"],
+            static_input_ids=out["static_ids"],
+            static_position_ids=out["static_pos"],
+            block=_next_power_of_2(n),
+            rng_slab=rng_slab,
+            rng_buffers=tuple(out["rng"]),
+            rng_span=32,
+            loads_first=True,
+            num_rows=num_rows,
+            hook_positions=out["hook_pos"],
+            engram=plan,
+            prompt_lens_cuda=out["prompt_lens"],
+            joined=joined,
+            mp_glue=mp_glue,
+            packed=(
+                (writer, headed[:header].view(torch.int64).numpy(), headed, None)
+                if packed
+                else None
+            ),
+        )
+        torch.cuda.synchronize()
+        out["plan"] = [plan.rows, plan.history, plan.hashes]
+        results[packed] = out
+    assert launched == {False: False, True: True}
+    for name, value in results[False].items():
+        expected = value if isinstance(value, list) else [value]
+        actual = results[True][name] if isinstance(value, list) else [results[True][name]]
+        for k, (x, y) in enumerate(zip(expected, actual)):
+            assert torch.equal(x, y), (name, k)
+
+
+def _next_power_of_2(value: int) -> int:
+    return 1 << (value - 1).bit_length()

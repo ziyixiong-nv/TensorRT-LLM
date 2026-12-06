@@ -32,7 +32,8 @@ MXFP8_DEFAULT_BACKENDS = (
     "cutedsl_swap_ab",
     "trtllm_cutlass",
 )
-_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107")
+# "cutedsl_swap_ab_wf": the swap-AB GEMM loading its first weight stages before the PDL wait.
+_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107", "cutedsl_swap_ab_wf")
 # Decode-graph GEMMs read their weights from HBM on every use: profile with a cold L2.
 _COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
 
@@ -221,8 +222,18 @@ class TrtllmMXFP8GemmRunner(TunableRunner):
         return self._native().forward([*inputs, alpha], tactic=tactic)
 
 
+# Vocabulary-sized decode GEMMs (the DSpark draft head): the native tile below streams the
+# weight in near-constant time per call, where FlashInfer's tile time grows with the rows.
+_WIDE_DECODE_MIN_N = 65536  # 64K output columns
+# Rows (exclusive, inclusive): the tile's 2-CTA cluster needs more than 256 rows; up to the
+# largest decode-graph batch.
+_WIDE_DECODE_ROWS = (256, 1024)
+_WIDE_DECODE_TILE_SM107 = ((512, 256, 128), (256, 256, 64), (2, 1))
+
+
 class Sm107MXFP8GemmRunner(TunableRunner):
-    """Expose the native prefill tile for the SM107 CSA2 O-B projection."""
+    """Expose native SM107 tiles: the prefill tile for the CSA2 O-B projection and a decode tile
+    for vocabulary-sized GEMMs."""
 
     _ALPHA: ClassVar[dict] = {}
 
@@ -232,22 +243,43 @@ class Sm107MXFP8GemmRunner(TunableRunner):
     def unique_id(self) -> tuple:
         return (self.output_dtype,)
 
-    def _supports(self, inputs: list[torch.Tensor]) -> bool:
+    def _operands_ok(self, inputs: list[torch.Tensor]) -> bool:
+        """The native kernels' hard requirements on the operands (dtypes, layout, device, scales)."""
         act, act_scale, weight, weight_scale = inputs
-        return (
+        if not (
             self.output_dtype == torch.bfloat16
             and act.is_cuda
             and act.ndim == weight.ndim == 2
-            and 1024 <= act.shape[0] <= 2048
-            and tuple(weight.shape) == (5120, 8192)
-            and act.shape[1] == 8192
+            and act.shape[1] == weight.shape[1]
             and act.dtype == weight.dtype == torch.float8_e4m3fn
             and act_scale.dtype == weight_scale.dtype == torch.uint8
-            and act_scale.numel() == ((act.shape[0] + 127) // 128) * 128 * 256
-            and weight_scale.numel() == 5120 * 256
             and all(t.device == act.device and t.is_contiguous() for t in inputs)
             and torch.cuda.get_device_capability(act.device) == (10, 7)
+        ):
+            return False
+        rows, k = act.shape
+        scale_k = (k // 32 + 3) // 4 * 4
+        return (
+            k % 128 == 0
+            and act_scale.numel() == (rows + 127) // 128 * 128 * scale_k
+            and weight_scale.numel() == (weight.shape[0] + 127) // 128 * 128 * scale_k
         )
+
+    def _case(self, inputs: list[torch.Tensor]) -> str | None:
+        """``"prefill"``, ``"wide_decode"`` or None when no native tile is offered for these inputs."""
+        if not self._operands_ok(inputs):
+            return None
+        rows, k = inputs[0].shape
+        n = inputs[2].shape[0]
+        if 1024 <= rows <= 2048 and (n, k) == (5120, 8192):
+            return "prefill"
+        if (
+            _WIDE_DECODE_ROWS[0] < rows <= _WIDE_DECODE_ROWS[1]
+            and n >= _WIDE_DECODE_MIN_N
+            and n % 128 == 0
+        ):
+            return "wide_decode"
+        return None
 
     def _prepare(self, inputs: list[torch.Tensor]):
         from .cute_dsl_custom_ops import CuteDSLMXFP8RubinLinear
@@ -271,7 +303,8 @@ class Sm107MXFP8GemmRunner(TunableRunner):
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list:
-        if not self._supports(inputs):
+        case = self._case(inputs)
+        if case is None:
             return []
         from . import cute_dsl_custom_ops
 
@@ -280,17 +313,33 @@ class Sm107MXFP8GemmRunner(TunableRunner):
         from .cute_dsl_custom_ops import _mxfp8_prefill_tactic_sm107
 
         runner, prepared = self._prepare(inputs)
-        tactic = _mxfp8_prefill_tactic_sm107(runner, prepared)
-        return [tactic] if tactic is not None else []
+        if case == "prefill":
+            tactic = _mxfp8_prefill_tactic_sm107(runner, prepared)
+            return [tactic] if tactic is not None else []
+        tile, instruction, cluster = _WIDE_DECODE_TILE_SM107
+        return [
+            tactic
+            for tactic in runner.get_valid_tactics(prepared, profile)
+            if tactic[0] == "base"
+            and tuple(tactic[1]) == tile
+            and tuple(tactic[2]) == instruction
+            and tuple(tactic[3]) == cluster
+            and not tactic[4]
+            and not tactic[5]
+            and tactic[6] in ("clc_dynamic", "static")
+            and tactic[7:] == ("m", 1)
+        ]
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
-        if not self._supports(inputs):
-            raise ValueError("SM107 MXFP8 O-B GEMM does not support these inputs")
+        # A given tactic (e.g. a cached winner) needs only the operands the kernels accept, not
+        # the row and N windows that decide which tiles are offered.
         if tactic == -1:
             tactics = self.get_valid_tactics(inputs, None)
             if not tactics:
-                raise ValueError("SM107 MXFP8 O-B GEMM does not support these inputs")
+                raise ValueError("No SM107 native MXFP8 tile supports these inputs")
             tactic = tactics[0]
+        elif not self._operands_ok(inputs):
+            raise ValueError("SM107 native MXFP8 GEMM does not support these operands")
         runner, prepared = self._prepare(inputs)
         return runner(prepared, tactic=tactic)
 
@@ -317,8 +366,8 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
         self.allowed_backends = validate_mxfp8_backends(tuple(allowed_backends))
         self.runners = {
             backend: (
-                MXFP8SwapABGemmRunner(output_dtype)
-                if backend == "cutedsl_swap_ab"
+                MXFP8SwapABGemmRunner(output_dtype, weights_first=backend == "cutedsl_swap_ab_wf")
+                if backend in ("cutedsl_swap_ab", "cutedsl_swap_ab_wf")
                 else TrtllmMXFP8GemmRunner(output_dtype)
                 if backend == "trtllm_cutlass"
                 else Sm107MXFP8GemmRunner(output_dtype)
@@ -360,7 +409,8 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             for backend, runner in self.runners.items():
                 supported = (
                     bool(runner.get_valid_tactics(inputs, None))
-                    if backend in ("cutedsl_swap_ab", "trtllm_cutlass", "cutedsl_sm107")
+                    if backend
+                    in ("cutedsl_swap_ab", "cutedsl_swap_ab_wf", "trtllm_cutlass", "cutedsl_sm107")
                     else runner._supports(inputs)
                 )
                 if supported:

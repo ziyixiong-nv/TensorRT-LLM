@@ -84,6 +84,11 @@ class MoEExecutionContractMixin:
         """
         return False
 
+    def accepts_zeroed_moe_output(self) -> bool:
+        """Whether ``run_moe`` skips zeroing a workspace output that the plan marks as zeroed
+        (``MoECommPlan.moe_output_zeroed``)."""
+        return False
+
     def supports_unfinalized_output(self) -> bool:
         """Whether ``run_moe(do_finalize=False)`` returns the unfinalized triple.
 
