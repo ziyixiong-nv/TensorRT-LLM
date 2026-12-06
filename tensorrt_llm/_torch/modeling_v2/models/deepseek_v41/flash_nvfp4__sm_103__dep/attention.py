@@ -53,6 +53,15 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_descriptors import (
     csa2_indexer_descriptors,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mega_decode import (
+    csa2_mega_block_ready,
+    csa2_mega_decode,
+    csa2_mega_decode_supported,
+    csa2_mega_drop_ready,
+    csa2_mega_main_rows,
+    csa2_mega_ready_counters,
+    csa2_mega_ready_splits,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
     SMALL_M_ROWS,
     csa2_mxfp8_epilogue_rope,
@@ -127,6 +136,17 @@ _FP8_QUERY_MIN_ROWS = 32
 # shared-bank kernel); smaller ones keep `csa2_mxfp8_linear` with a separate RoPE.
 _QUERY_ROPE_GEMM_MIN_ROWS = 1024
 _SWA_ONLY = object()  # the staging-group key of the layers without compressed attention
+_MEGA_ROWS = (32, 2048)
+
+
+def _mega_ranges(dev: torch.device) -> Tuple[Tuple[int, int], ...]:
+    """Row ranges where MegaAttention beats csa2SparseDecode on SM107 (32..SMs and 2*SMs..2048)."""
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if torch.cuda.get_device_capability(idx) != (10, 7):
+        return ()
+    sms = torch.cuda.get_device_properties(idx).multi_processor_count
+    lo, hi = _MEGA_ROWS
+    return tuple((a, b) for a, b in ((lo, min(sms, hi)), (max(2 * sms, lo), hi)) if a <= b)
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
 
 
@@ -685,6 +705,18 @@ class _Attention(nn.Module):
         self.direct_decode = csa2_direct_decode_supported(self.hl, 1, dev)
         # whether the `gen_fmha` core serves this layer's heads and selection width here
         self.gen_fmha_core = csa2_gen_fmha_supported(self.hl, self.index_topk, dev)
+        # MegaAttention winning row bands and block-ready O-A table fixed once at prep
+        self.mega_ranges = (
+            _mega_ranges(dev) if self.gl == 8 and csa2_mega_decode_supported(self.hl, dev) else ()
+        )
+        self.mega_ready_splits = (
+            csa2_mega_ready_splits(self.mega_ranges, self.gl, self.o_rank, dev)
+            if self.mega_ranges
+            else {}
+        )
+        self.mega_ready_counters = (
+            csa2_mega_ready_counters(dev) if self.mega_ready_splits else None
+        )
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -1007,12 +1039,23 @@ class _Attention(nn.Module):
         # MV2-EXCEPTION(target): graph-captured vs eager is this step's input: the FP8 decode query runs where the
         # engine runs it, in its decode-graph warm-up and capture (`flashinfer_mxfp8_decode_graph_capture_active`), not
         # on eager steps.
-        fp8_q = fast and n >= _FP8_QUERY_MIN_ROWS and flashinfer_mxfp8_decode_graph_capture_active()
+        mega = bool(
+            fast
+            and ctx.floor is None
+            and any(lo <= n <= hi for lo, hi in self.mega_ranges)
+        )
+        fp8_q = (
+            fast
+            and not mega
+            and n >= _FP8_QUERY_MIN_ROWS
+            and flashinfer_mxfp8_decode_graph_capture_active()
+        )
         # a ratio-2 staging group's decode step of 1024+ rows attends on the engine's `gen_fmha` core (E4M3 staging into
         # one bank, GB300 sparse MLA) instead of the fused decode, as `CSA2TrtllmAttention.gen_fmha_serves` routes it
         # (graph or eager); the FP8 query GEMM then also raises Q's amax word, which caps the staging scale
         gen_fmha = (
             fast
+            and not mega
             and self.stage_group is not None
             and n >= _gen_fmha.MIN_ROWS
             and self.gl == 8
@@ -1062,7 +1105,7 @@ class _Attention(nn.Module):
                     self.sw["q_b"],
                     self.alpha,
                     0,
-                    None if rope_in_decode else (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
+                    None if rope_in_decode or mega else (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
                     None if qn is not None else (self.q_norm, self.eps),
                     qn,
                 ).view(n, self.hl, self.hd)
@@ -1153,13 +1196,20 @@ class _Attention(nn.Module):
         _note(
             self,
             ctx,
-            "gen_fmha" if gen_fmha else "sparse_decode" if sparse else "direct_decode",
+            "mega_attention" if mega else "gen_fmha" if gen_fmha else "sparse_decode" if sparse else "direct_decode",
             "fused-rows",
         )
         slots = (
             (reads[L], visible[L]) if ctx.paged else (None, None)
         )  # window rows / visible length of this layer
-        if sparse:
+        ready = None
+        if mega:
+            ready = self._mega_ready(n, dev)
+            att, att_mx = (
+                None,
+                self._mega_decode(ctx, q, rope_q, slots, main_pool, main_table, topk, ready),
+            )
+        elif sparse:
             # a generation step past the low-M rows: the combine writes the grouped O-A input itself (inverse RoPE +
             # MXFP8), as the engine's fused decode does, instead of a bf16
             # output and a separate inverse_rope_mxfp8 launch
@@ -1234,19 +1284,26 @@ class _Attention(nn.Module):
                 q_rope=(pos, rope_q) if rope_in_decode else None,
             )
         # inverse RoPE + grouped o_a + o_b over an MXFP8 latent (the engine's decode projection)
-        if att is None:  # the combine's MXFP8 O-A input
-            out = csa2_o_projection(
-                None,
-                pos,
-                rope_q,
-                self.o_a_w,
-                self.o_a_sf,
-                self.o_a_mx,
-                self.wo_b,
-                self.sw["o_b"],
-                self.alpha,
-                att_mxfp8=att_mx,
-            )
+        if att is None:  # the combine's (or MegaAttention's token-major) MXFP8 O-A input
+            try:
+                out = csa2_o_projection(
+                    None,
+                    pos,
+                    rope_q,
+                    self.o_a_w,
+                    self.o_a_sf,
+                    self.o_a_mx,
+                    self.wo_b,
+                    self.sw["o_b"],
+                    self.alpha,
+                    att_mxfp8=att_mx,
+                    token_major=mega,
+                    ready=ready,
+                )
+            except BaseException:
+                if ready is not None:
+                    csa2_mega_drop_ready(ready)
+                raise
         else:
             out = (
                 csa2_o_projection(
@@ -1264,6 +1321,44 @@ class _Attention(nn.Module):
                 else att.new_empty(0, self.dim)
             )
         return out
+
+    def _mega_ready(self, n, dev):
+        split = self.mega_ready_splits.get(n)
+        if split is None or self.mega_ready_counters is None:
+            return None
+        return csa2_mega_block_ready(n, self.gl, self.o_rank, dev, self.mega_ready_counters, split)
+
+    def _mega_decode(self, ctx, q, rope_q, slots, main_pool, main_table, topk, ready=None):
+        reads, visible = slots
+        key = ("mega_reads",)
+        hit = ctx.cache.get(key)
+        if hit is None or hit[0] is not ctx.swa:
+            hit = ctx.cache[key] = (ctx.swa, ctx.swa[0].int())
+        swa_rows = hit[1][self.layer]
+        main_rows = None
+        if topk is not None:
+            key = ("mega_main", self.owner)
+            hit = ctx.cache.get(key)
+            if hit is None or hit[0] is not topk:
+                k = topk.shape[1]
+                idx = torch.nn.functional.pad(topk, (0, -k % 64), value=-1) if k % 64 else topk
+                hit = ctx.cache[key] = (
+                    topk,
+                    csa2_mega_main_rows(idx.int(), ctx.rid, visible, main_table, self.ratio),
+                )
+            main_rows = hit[1]
+        return csa2_mega_decode(
+            q,
+            self.attn_sink,
+            ctx.pos,
+            rope_q,
+            _pool(ctx, self.layer, SWA),
+            swa_rows,
+            self.scale,
+            main_pool if topk is not None else None,
+            main_rows,
+            ready,
+        )
 
     def _shared_context(
         self, ctx, q, plan, local, main_pool, main_table, topk, rope_q

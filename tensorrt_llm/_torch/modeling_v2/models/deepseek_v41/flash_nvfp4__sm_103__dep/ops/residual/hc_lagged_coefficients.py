@@ -34,6 +34,7 @@ class HcCoefficientState:
     counters: torch.Tensor
     tc_weight: Optional[torch.Tensor] = None
     tc_counters: Optional[torch.Tensor] = None
+    wide: bool = False
 
 
 def _kernels():
@@ -60,7 +61,7 @@ class HcLaggedCoefficients(OpWrapper):
     (under a CUDA-graph capture only once the kernel is compiled, by the eager warm-up of the same shape).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="dep32 s8 decode, 48 rows: the small-batch kernel", spec=dict(n=48, d=5120)),
         Cell(why="17 rows: the small-batch kernel's first row count", spec=dict(n=17, d=5120)),
@@ -72,6 +73,10 @@ class HcLaggedCoefficients(OpWrapper):
             spec=dict(n=496, d=5120),
         ),
         Cell(why="512 rows: the tcgen05 kernel's first row count", spec=dict(n=512, d=5120)),
+        Cell(
+            why="SM107 HI decode, 528 rows: wide 2-launch coefficient kernel",
+            spec=dict(n=528, d=5120),
+        ),
         Cell(why="dep8 batch 320, 1280 rows: the tcgen05 kernel", spec=dict(n=1280, d=5120)),
         Cell(why="16 rows: the two-launch path", spec=dict(n=16, d=5120)),
     )
@@ -83,15 +88,19 @@ class HcLaggedCoefficients(OpWrapper):
 
     @staticmethod
     def prepare_state(device: torch.device) -> HcCoefficientState:
-        """Load-time: the counters of one boundary (the tcgen05 weight follows on first use)."""
+        """Load-time: the counters and arch dispatch flag of one boundary."""
         mhc_boundary, _ = _kernels()
-        return HcCoefficientState(counters=mhc_boundary.coefficient_counters(device))
+        dev = torch.device(device)
+        wide = torch.cuda.is_available() and torch.cuda.get_device_capability(dev) == (10, 7)
+        return HcCoefficientState(counters=mhc_boundary.coefficient_counters(dev), wide=wide)
 
     @staticmethod
     def kernel(n: int, state: HcCoefficientState) -> Optional[str]:
-        """`"small"`, `"mma"`, `"tc"` or None (the two-launch path) for `n` rows."""
+        """`"small"`, `"mma"`, `"tc"`, `"wide"` (SM107 65..1023 rows) or None (two-launch path)."""
         if SMALL_MIN_ROWS <= n <= SMALL_MAX_ROWS:
             return "small"
+        if SMALL_MAX_ROWS < n <= MMA_MAX_ROWS and state.wide:
+            return "wide"
         if TC_MIN_ROWS <= n <= TC_MAX_ROWS and state.tc_weight is not None:
             return "tc"
         if SMALL_MAX_ROWS < n <= MMA_MAX_ROWS:
@@ -110,7 +119,7 @@ class HcLaggedCoefficients(OpWrapper):
         512 rows on (`mHC.coefficient_kernel_ready`); inside one the kernel must already be compiled."""
         mhc_boundary, tc = _kernels()
         capturing = torch.cuda.is_current_stream_capturing()
-        if TC_MIN_ROWS <= n <= TC_MAX_ROWS and state.tc_weight is None and not capturing:
+        if TC_MIN_ROWS <= n <= TC_MAX_ROWS and (not state.wide or n > MMA_MAX_ROWS) and state.tc_weight is None and not capturing:
             if tc.MhcCoefficientTcKernel.supports(hidden):
                 state.tc_weight = mhc_boundary.prepare_coefficient_weight(hc_fn)
                 state.tc_counters = tc.coefficient_counters(hc_fn.device)
@@ -125,7 +134,7 @@ class HcLaggedCoefficients(OpWrapper):
             return mhc_boundary.small_coefficients_compiled(hidden, sinkhorn_iters)
         if kind == "tc":
             return tc.compiled(hidden, sinkhorn_iters)
-        return mhc_boundary.coefficients_compiled(hidden, sinkhorn_iters)
+        return mhc_boundary.coefficients_compiled(hidden, sinkhorn_iters, wide=kind == "wide")
 
     def __call__(
         self,
@@ -161,9 +170,9 @@ class HcLaggedCoefficients(OpWrapper):
             pre, post, comb = tc.mhc_coefficients_tc(
                 residual, state.tc_weight, *args, state.tc_counters
             )
-        elif kind == "mma":
+        elif kind in ("mma", "wide"):
             pre, post, comb = mhc_boundary.mhc_coefficients(
-                residual, boundary_weight, *args, state.counters
+                residual, boundary_weight, *args, state.counters, wide=kind == "wide"
             )
         else:
             return hc_coefficients(

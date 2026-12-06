@@ -50,8 +50,8 @@ from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 
 TARGET = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep"
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="sm_103 (GB300)",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="sm_103 (GB300) / sm_107 (VR200)",
 )
 att = importlib.import_module(f"{TARGET}.attention")
 rope_mod = importlib.import_module(

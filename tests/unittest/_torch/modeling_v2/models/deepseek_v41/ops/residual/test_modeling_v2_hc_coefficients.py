@@ -45,8 +45,8 @@ pytestmark = pytest.mark.skipif(
     reason="the mHC kernels are Blackwell (sm_10x) kernels",
 )
 _SM103 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="sm_103 (GB300)",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="sm_103 (GB300) / sm_107 (VR200)",
 )
 
 EPS, ITERS, HC = 1e-6, 20, 4
@@ -129,10 +129,10 @@ def test_lagged_cells(cell, certifying):  # noqa: F811
     _check_mixes(hc_lagged_coefficients(*args), hc_lagged_coefficients.reference(*args), n)
 
 
-@pytest.mark.parametrize("n", [24, 64, 96, 512, 1280])
+@pytest.mark.parametrize("n", [24, 64, 96, 512, 528, 1280])
 def test_lagged_against_the_paths_it_replaces(n):
-    """Up to 64 rows the two-launch `hc_coefficients`, past them the single-pass `hc_boundary` (mma.sync below 512
-    rows, tcgen05 from 512): fp32 summation order only."""
+    """Up to 64 rows the two-launch `hc_coefficients`, past them the single-pass `hc_boundary` (SM103: mma.sync below
+    512 rows, tcgen05 from 512; SM107: wide 2-launch for 65..1023 rows, tcgen05 past 1023): fp32 summation order only."""
     args = _lagged_inputs(n, 5120, hc_lagged_coefficients.CELLS[0])
     res, state, fn, bw, scale, base, *rest = args
     if n <= 64:
@@ -141,7 +141,8 @@ def test_lagged_against_the_paths_it_replaces(n):
         tol, comb_tol = dict(rtol=2e-6, atol=1e-6), dict(rtol=1e-5, atol=1e-6)
     else:
         assert hc_lagged_coefficients.ready(n, 5120, ITERS, state, fn)
-        assert hc_lagged_coefficients.kernel(n, state) == ("tc" if n >= 512 else "mma")
+        expected = "wide" if state.wide and n <= 1023 else ("tc" if n >= 512 else "mma")
+        assert hc_lagged_coefficients.kernel(n, state) == expected
         got = hc_lagged_coefficients(*args)
         pre_mix = torch.full((n, HC), 0.25, device=DEV)
         norm = torch.ones(res.shape[2], device=DEV).bfloat16()

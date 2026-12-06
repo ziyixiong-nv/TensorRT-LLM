@@ -314,3 +314,7 @@ l0_gr100:
   # DeepSeek-V4.1-Flash modeling_v2 SM107 single-GPU op tests (multi-rank matrices run on multi-GPU stages).
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2/ops/moe/test_modeling_v2_cute_dsl_moe_nvfp4.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_megamoe_routing.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mega_decode.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_coefficients.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_attention.py TIMEOUT (30)

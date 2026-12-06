@@ -82,7 +82,7 @@ class Csa2OProjection(OpWrapper):
     scales `[N, G*R/32]`: with it small steps take the low-M pair.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep8 decode, six rows: the small-M O-A launch",
@@ -113,6 +113,16 @@ class Csa2OProjection(OpWrapper):
         Cell(
             why="tep8, 16 rows: the low-M pair at its edge",
             spec=dict(m=16, g=1, r=1024, d=4096, n=5120, lowm=True, graph=True),
+        ),
+        Cell(
+            why="SM107 MegaAttention token-major att_mxfp8, 204 rows",
+            spec=dict(m=204, g=8, r=1024, d=4096, n=5120, token_major=True),
+        ),
+        Cell(
+            why="SM107 MegaAttention block-ready O-A, 528 rows",
+            spec=dict(
+                m=528, g=8, r=1024, d=4096, n=5120, token_major=True, block_ready=True, arch=Arch.SM_107
+            ),
         ),
         Cell(
             why=(
@@ -157,6 +167,8 @@ class Csa2OProjection(OpWrapper):
         att_mxfp8: tuple = None,
         out: torch.Tensor = None,
         native_eager: bool = False,
+        token_major: bool = False,
+        ready=None,
     ) -> torch.Tensor:
         """`att_mxfp8`: the O-A input as the sparse decode's combine already wrote it (E4M3 `[G, M, D]`, swizzled
         scales: `csa2_sparse_decode(mxfp8_out=...)`); `att` is then not read and may be None. `out`: a contiguous bf16
@@ -168,7 +180,7 @@ class Csa2OProjection(OpWrapper):
 
         g, r, d = wo_a.shape
         if att_mxfp8 is not None:
-            m = att_mxfp8[0].shape[1]
+            m = att_mxfp8[0].shape[0 if token_major else 1]
             if att is None:  # nothing reads it: one cached NaN row broadcast, as the engine passes
                 att = _nan_row(wo_a.device, g * d).expand(m, g * d)
             got = grouped_output_mxfp8(
@@ -180,6 +192,8 @@ class Csa2OProjection(OpWrapper):
                 alpha,
                 quantize_output=True,
                 prequantized=att_mxfp8,
+                token_major=token_major,
+                ready=ready,
             )
             if got is None:
                 raise RuntimeError(
@@ -233,14 +247,22 @@ class Csa2OProjection(OpWrapper):
         att_mxfp8=None,
         out=None,
         native_eager=False,
+        token_major=False,
+        ready=None,
     ) -> torch.Tensor:
         """fp32 product of the inverse-rotated output with the dequantized O-A (block scales) and O-B weights
         (`wo_b_scale` the per-row 1x32 UE8M0 scales of `wo_b`; the test passes them)."""
-        m = att.shape[0]
         g, r, d = wo_a.shape
-        table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)  # [P, 32, 2] (cos, sin)
-        x = att.view(m, g * d // _HEAD_DIM, _HEAD_DIM)
-        x = csa2_rope_tail.reference(x, table, pos, 64, True).reshape(m, g, d).float()
+        if att is None and att_mxfp8 is not None:
+            from .csa2_mega_decode import dequant_mxfp8
+
+            x = dequant_mxfp8(att_mxfp8[0], att_mxfp8[1], token_major)
+            m = x.shape[0]
+        else:
+            m = att.shape[0]
+            table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)  # [P, 32, 2] (cos, sin)
+            x = att.view(m, g * d // _HEAD_DIM, _HEAD_DIM)
+            x = csa2_rope_tail.reference(x, table, pos, 64, True).reshape(m, g, d).float()
         w = wo_a.float() * wo_a_scale.repeat_interleave(_BLOCK, 1).repeat_interleave(_BLOCK, 2)
         latent = torch.einsum("mgd,grd->mgr", x, w).reshape(m, g * r)
         return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
@@ -260,25 +282,25 @@ class Csa2OProjection(OpWrapper):
         att_mxfp8=None,
         out=None,
         native_eager=False,
+        token_major=False,
+        ready=None,
     ) -> None:
         g, r, d = wo_a.shape
         if (
             att_mxfp8 is not None
-        ):  # the O-A input as the sparse decode wrote it: `att` is not read (may be None)
+        ):  # the O-A input as sparse/mega decode wrote it: `att` is not read (may be None)
             data, scales = att_mxfp8
-            assert (
-                data.dtype == torch.float8_e4m3fn
-                and data.dim() == 3
-                and data.shape[0] == g
-                and data.shape[2] == d
-            )
-            assert scales.dtype == torch.uint8 and scales.numel() == g * (
-                -(-data.shape[1] // 128) * 128
-            ) * (d // 32), (
-                "att_mxfp8 scales are the per-group swizzled UE8M0 tiles of csa2_sparse_decode(mxfp8_out=...)"
-            )
-            m = data.shape[1]
+            assert data.dtype == torch.float8_e4m3fn and data.dim() == 3 and data.shape[2] == d
+            m, g_in = (data.shape[0], data.shape[1]) if token_major else (data.shape[1], data.shape[0])
+            assert g_in == g, f"expected {g} groups for token_major={token_major}, got shape {tuple(data.shape)}"
+            assert scales.dtype == torch.uint8 and scales.numel() == g * (-(-m // 128) * 128) * (
+                d // 32
+            ), "att_mxfp8 scales must match the per-group swizzled UE8M0 tiles"
+            if ready is not None:
+                assert token_major, "block-ready O-A requires token_major=True"
+                assert ready.projected[0].shape == (m, g * r)
         else:
+            assert not token_major and ready is None, "token_major and ready require att_mxfp8"
             assert att.dtype == torch.bfloat16 and att.stride(-1) == 1 and att.shape[1] == g * d
             m = att.shape[0]
         assert d % _HEAD_DIM == 0
@@ -312,7 +334,7 @@ class Csa2OProjectionFp8In(OpWrapper):
     `[N, G*R]` with its swizzled scales `wo_b_sw`, `alpha` fp32 `[1]`.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="dep2 context step of 300 rows", spec=dict(m=300, g=8, r=1024, d=4096, n=5120)),
         Cell(

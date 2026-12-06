@@ -20,6 +20,12 @@ from _v41_util import DEV, gen_for
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mega_decode import (
+    csa2_mega_block_ready,
+    csa2_mega_ready_splits,
+    mxfp8_token_major,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (  # noqa: E501
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
@@ -81,22 +87,62 @@ def _inputs(s, gen):
     "cell", csa2_o_projection.CELLS, ids=[c.why[:48] for c in csa2_o_projection.CELLS]
 )
 def test_certified_cells(cell, certifying):  # noqa: F811
+    s = cell.spec
+    is_sm107 = torch.cuda.get_device_capability() == (10, 7)
+    if s.get("arch") == Arch.SM_107 and not is_sm107:
+        pytest.skip("SM107-only block-ready O-A cell")
     certifying(csa2_o_projection)
-    args, wo_b_scale = _inputs(cell.spec, gen_for(cell))
-    lowm, graph = cell.spec.get("lowm", False), cell.spec.get("graph", False)
+    args, wo_b_scale = _inputs(s, gen_for(cell))
+    if s.get("token_major"):
+        att, *rest = args
+        m, g, r, d = s["m"], s["g"], s["r"], s["d"]
+        att_mx = mxfp8_token_major(att.view(m, g, d).float())
+        ready = counters = None
+        if s.get("block_ready"):
+            splits = csa2_mega_ready_splits([(m, m)], g, r, DEV)
+            if m in splits:
+                blocks = -(-m // 128)
+                counters = torch.tensor(
+                    [min(128, m - 128 * b) for b in range(blocks)], dtype=torch.int32, device=DEV
+                )
+                ready = csa2_mega_block_ready(m, g, r, torch.device(DEV), counters, splits[m])
+        got = csa2_o_projection(
+            None, *rest, att_mxfp8=att_mx, token_major=True, ready=ready
+        )
+        ref = csa2_o_projection.reference(
+            None, *rest, wo_b_scale=wo_b_scale, att_mxfp8=att_mx, token_major=True, ready=ready
+        )
+        assert got.shape == ref.shape == (m, s["n"]) and got.dtype == torch.bfloat16
+        assert _rel(got, ref) < 5e-2, _rel(got, ref)
+        if counters is not None:
+            assert not counters.any()
+        return
+    lowm, graph = s.get("lowm", False), s.get("graph", False)
     with flashinfer_mxfp8_decode_graph_capture() if graph else contextlib.nullcontext():
-        native = dict(native_eager=True) if cell.spec.get("native") else {}
+        native = dict(native_eager=True) if s.get("native") else {}
         got = (
             csa2_o_projection(*args, wo_b_scale=wo_b_scale, **native)
             if lowm
             else csa2_o_projection(*args, **native)
         )
     ref = csa2_o_projection.reference(*args, wo_b_scale=wo_b_scale)
-    assert (
-        got.shape == ref.shape == (cell.spec["m"], cell.spec["n"]) and got.dtype == torch.bfloat16
-    )
-    gate = 1e-2 if lowm and graph else 3e-2 if cell.spec["m"] <= 16 else 5e-2
+    assert got.shape == ref.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
+    gate = 1e-2 if lowm and graph else 3e-2 if s["m"] <= 16 else 5e-2
     assert _rel(got, ref) < gate, _rel(got, ref)
+
+
+def test_refuses_mismatched_token_major_shape():
+    """token_major=True expects [M, G, D] att_mxfp8 and must reject [G, M, D] when M != G."""
+    s = dict(m=24, g=8, r=1024, d=4096, n=5120)
+    args, _ = _inputs(s, gen_for(csa2_o_projection.CELLS[0]))
+    att, *rest = args
+    att_mx_tm = mxfp8_token_major(att.view(s["m"], s["g"], s["d"]).float())
+    csa2_o_projection.is_valid(None, *rest, att_mxfp8=att_mx_tm, token_major=True)
+    bad_gm = (att_mx_tm[0].permute(1, 0, 2).contiguous(), att_mx_tm[1])
+    with pytest.raises(AssertionError, match="token_major=True"):
+        csa2_o_projection.is_valid(None, *rest, att_mxfp8=bad_gm, token_major=True)
+    with pytest.raises(AssertionError, match="require att_mxfp8"):
+        csa2_o_projection.is_valid(*args, token_major=True)
 
 
 @pytest.mark.parametrize(
