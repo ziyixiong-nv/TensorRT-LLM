@@ -13,11 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import array
+import contextlib
 import functools
 import hashlib
+import json
 import math
 import os
 import sys
+import weakref
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -992,23 +995,276 @@ def _check_disk_tier_space(path: str, quota: int, mapping: Mapping) -> None:
         raise RuntimeError("KV cache disk tier: another rank cannot preallocate its quota")
 
 
-def _numa_node_available_bytes(node: int) -> int:
-    """Memory node ``node`` can hand out: free plus reclaimable file pages (tmpfs excluded)."""
-    fields = {}
+_NUMA_LEDGER_DIR = "/dev/shm"
+_NUMA_LEDGER_NAME = "trtllm-kvcm2-host-tiers.json"
+_NUMA_HEADROOM_BYTES = 4 << 30
+_LIVE_HOST_TIER_TOKENS: set[str] = set()
+
+
+def _read_numa_node_meminfo(node: int) -> dict[str, int]:
+    """Read ``/sys/devices/system/node/node<node>/meminfo`` in bytes."""
+    fields: dict[str, int] = {}
     with open(f"/sys/devices/system/node/node{node}/meminfo") as meminfo:
         for line in meminfo:
-            # "Node 0 MemFree:  326415936 kB"
             parts = line.split()
-            fields[parts[2].rstrip(":")] = int(parts[3]) * 1024
-    return fields["MemFree"] + fields["FilePages"] - fields["Shmem"]
+            if len(parts) >= 4:
+                fields[parts[2].rstrip(":")] = int(parts[3]) * 1024
+    return fields
 
 
-def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
-    """The GPU's host NUMA node, once every rank knows it can hold all host tiers bound to it.
+def _numa_node_watermarks(node: int, zoneinfo_path: str = "/proc/zoneinfo") -> tuple[int, int]:
+    """Per-node ``(low, reserve)`` watermarks in bytes matching Linux si_mem_available()."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    low = reserve = 0
+    zone = None
 
-    Readings precede the collective and allocations follow it, so no reading
-    includes a peer's tier.
-    """
+    def close_zone():
+        nonlocal low, reserve
+        if zone is not None and zone.get("node") == node:
+            low += zone.get("low", 0)
+            high = zone.get("high", 0) + max(zone.get("protection", [0]) or [0])
+            reserve += min(high, zone.get("managed", high))
+
+    with open(zoneinfo_path) as zoneinfo:
+        for line in zoneinfo:
+            parts = line.split()
+            if not parts:
+                continue
+            if parts[0] == "Node" and len(parts) >= 4 and parts[2] == "zone":
+                close_zone()
+                zone = {"node": int(parts[1].rstrip(","))}
+            elif zone is None:
+                continue
+            elif parts[0] in ("min", "low", "high", "managed") and len(parts) == 2:
+                zone[parts[0]] = int(parts[1]) * page
+            elif parts[0] == "protection:":
+                values = line.split(":", 1)[1].strip().strip("()").split(",")
+                zone["protection"] = [int(v) * page for v in values if v.strip()]
+    close_zone()
+    return low, reserve
+
+
+def _numa_node_available_bytes(node: int) -> int:
+    """Per-node available memory matching si_mem_available() (including KReclaimable)."""
+    fields = _read_numa_node_meminfo(node)
+    try:
+        low, reserve = _numa_node_watermarks(node)
+    except (OSError, ValueError, IndexError):
+        low = reserve = 0
+    pagecache = fields.get("Active(file)", 0) + fields.get("Inactive(file)", 0)
+    if not pagecache:
+        pagecache = max(0, fields.get("FilePages", 0) - fields.get("Shmem", 0))
+    reclaimable = fields.get("KReclaimable", fields.get("SReclaimable", 0))
+    available = fields["MemFree"] - reserve
+    available += pagecache - min(pagecache // 2, low)
+    available += reclaimable - min(reclaimable // 2, low)
+    return max(0, available)
+
+
+def _process_start_time(pid: int) -> Optional[int]:
+    """Start time (clock ticks) from ``/proc/<pid>/stat``, or None if absent."""
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            text = stat.read()
+    except OSError:
+        return None
+    fields = text[text.rfind(")") + 2 :].split()
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def _parse_node_list(text: str) -> set[int]:
+    nodes: set[int] = set()
+    for part in text.split(","):
+        if "-" in part:
+            first, last = part.split("-", 1)
+            nodes.update(range(int(first), int(last) + 1))
+        elif part:
+            nodes.add(int(part))
+    return nodes
+
+
+def _numa_bound_resident_bytes(pid: int, node: int) -> Optional[int]:
+    """Bytes resident on ``node`` in MPOL_BIND mappings of ``pid``, or None if unreadable."""
+    total = 0
+    try:
+        with open(f"/proc/{pid}/numa_maps") as numa_maps:
+            for line in numa_maps:
+                parts = line.split()
+                if len(parts) < 3 or not parts[1].startswith("bind"):
+                    continue
+                try:
+                    if _parse_node_list(parts[1].rsplit(":", 1)[1]) != {node}:
+                        continue
+                except ValueError:
+                    continue
+                page_kib = 4
+                pages = 0
+                for item in parts[2:]:
+                    if item.startswith("kernelpagesize_kB="):
+                        page_kib = int(item.split("=", 1)[1])
+                    elif item.startswith(f"N{node}="):
+                        pages = int(item.split("=", 1)[1])
+                total += pages * page_kib * 1024
+    except (OSError, ValueError):
+        return None
+    return total
+
+
+class _HostTierLedger:
+    """Node-wide flocked record of strictly NUMA-bound host KV cache tiers."""
+
+    def __init__(self, directory: str = _NUMA_LEDGER_DIR):
+        self.path = os.path.join(directory, _NUMA_LEDGER_NAME)
+        self.lock_path = self.path + ".lock"
+
+    @contextlib.contextmanager
+    def locked(self):
+        import fcntl
+
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            try:
+                os.fchmod(fd, 0o666)
+            except OSError:
+                pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def load(self) -> list:
+        try:
+            with open(self.path) as f:
+                entries = json.load(f)
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            logger.warning(f"KVCM2 host tier NUMA ledger {self.path} is unreadable; starting fresh")
+            return []
+        return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+    def store(self, entries: list) -> None:
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(entries, f)
+        try:
+            os.chmod(tmp, 0o666)
+        except OSError:
+            pass
+        os.replace(tmp, self.path)
+
+    @staticmethod
+    def live(entries: list) -> list:
+        me = os.getpid()
+        kept = []
+        for entry in entries:
+            try:
+                pid, start = int(entry["pid"]), int(entry["start"])
+                int(entry["node"]), int(entry["quota"]), int(entry.get("base", 0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pid == me:
+                if entry.get("token") in _LIVE_HOST_TIER_TOKENS:
+                    kept.append(entry)
+            elif _process_start_time(pid) == start:
+                kept.append(entry)
+        return kept
+
+    @staticmethod
+    def unfilled_bytes(entries: list, node: int) -> tuple[int, int]:
+        by_pid = defaultdict(list)
+        for entry in entries:
+            if int(entry["node"]) == node:
+                by_pid[int(entry["pid"])].append(entry)
+        unfilled = 0
+        for pid, group in by_pid.items():
+            quota = sum(int(e["quota"]) for e in group)
+            resident = _numa_bound_resident_bytes(pid, node)
+            filled = (
+                0 if resident is None else max(0, resident - min(int(e.get("base", 0)) for e in group))
+            )
+            unfilled += max(0, quota - filled)
+        return unfilled, sum(len(group) for group in by_pid.values())
+
+
+class _HostTierReservation:
+    """Rank entry in the node-wide host tier NUMA ledger; ``release()`` removes it."""
+
+    def __init__(self, ledger: _HostTierLedger, token: str):
+        self._ledger = ledger
+        self._token = token
+
+    def release(self) -> None:
+        token, self._token = self._token, None
+        if token is None:
+            return
+        _LIVE_HOST_TIER_TOKENS.discard(token)
+        try:
+            with self._ledger.locked():
+                entries = self._ledger.load()
+                kept = [e for e in entries if e.get("token") != token]
+                if len(kept) != len(entries):
+                    self._ledger.store(kept)
+        except OSError:
+            pass
+
+
+def _reserve_on_numa_node(
+    node: int, quota: int, ledger_dir: str = _NUMA_LEDGER_DIR
+) -> tuple[Optional[str], Optional[_HostTierReservation]]:
+    """Verify room and register a ``quota``-byte bound host tier in the node ledger."""
+    import socket
+    import uuid
+
+    ledger = _HostTierLedger(ledger_dir)
+    pid = os.getpid()
+    try:
+        start = _process_start_time(pid)
+        if start is None:
+            return None, None
+        with ledger.locked():
+            entries = ledger.live(ledger.load())
+            unfilled, tiers = ledger.unfilled_bytes(entries, node)
+            available = _numa_node_available_bytes(node)
+            base = _numa_bound_resident_bytes(pid, node) or 0
+            needed = quota + unfilled + _NUMA_HEADROOM_BYTES
+            if available < needed:
+                ledger.store(entries)
+                return (
+                    f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} has "
+                    f"{available} bytes available, but {needed} bytes are needed ({tiers} other "
+                    f"bound tier(s), {unfilled} unfilled, {quota} this tier). Lower "
+                    "kv_cache_config.host_cache_size or turn the field off.",
+                    None,
+                )
+            token = uuid.uuid4().hex
+            entries.append(
+                {
+                    "token": token,
+                    "pid": pid,
+                    "start": start,
+                    "node": int(node),
+                    "quota": int(quota),
+                    "base": int(base),
+                    "host": socket.gethostname(),
+                }
+            )
+            _LIVE_HOST_TIER_TOKENS.add(token)
+            try:
+                ledger.store(entries)
+            except BaseException:
+                _LIVE_HOST_TIER_TOKENS.discard(token)
+                raise
+            return None, _HostTierReservation(ledger, token)
+    except OSError:
+        return None, None
+
+
+def _host_tier_numa_node(quota: int, mapping: Mapping) -> tuple[int, Optional[_HostTierReservation]]:
+    """Return ``(node, reservation)`` once every rank confirms its NUMA node can hold its host tier."""
     import socket
 
     from cuda.bindings import driver as cuda
@@ -1017,6 +1273,7 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
     result, node = cuda.cuDeviceGetAttribute(attribute, torch.cuda.current_device())
     problem = None
     available = 0
+    reservation = None
     if result != cuda.CUresult.CUDA_SUCCESS or node < 0:
         problem = (
             "kv_cache_config.host_cache_bind_to_gpu_numa_node: the GPU reports no host NUMA "
@@ -1024,7 +1281,9 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
         )
     else:
         try:
-            available = _numa_node_available_bytes(node)
+            problem, reservation = _reserve_on_numa_node(int(node), int(quota))
+            if problem is None and reservation is None:
+                available = _numa_node_available_bytes(node)
         except (OSError, KeyError, ValueError, IndexError) as error:
             problem = (
                 "kv_cache_config.host_cache_bind_to_gpu_numa_node: cannot read the memory of "
@@ -1034,18 +1293,22 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
     placements = (
         Distributed.get(mapping).allgather(placement) if mapping.world_size > 1 else [placement]
     )
-    if problem is None:
+    if problem is None and reservation is None:
         ranks_on_node = placements.count(placement)
-        if available < quota * ranks_on_node:
+        needed = quota * ranks_on_node + _NUMA_HEADROOM_BYTES
+        if available < needed:
             problem = (
                 f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} of "
                 f"{placement[0]} has {available} bytes available, but {ranks_on_node} rank(s) "
-                f"bind {quota}-byte host cache tiers to it ({quota * ranks_on_node} bytes). "
+                f"bind {quota}-byte host cache tiers to it ({needed} bytes). "
                 "Lower kv_cache_config.host_cache_size or turn the field off."
             )
     failed = int(problem is not None)
     if mapping.world_size > 1:
         failed = Distributed.get(mapping).allreduce(failed, op=ReduceOp.MAX)
+    if failed and reservation is not None:
+        reservation.release()
+        reservation = None
     if problem is not None:
         raise RuntimeError(problem)
     if failed:
@@ -1053,7 +1316,7 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
             "kv_cache_config.host_cache_bind_to_gpu_numa_node: another rank cannot bind its "
             "host cache tier"
         )
-    return node
+    return node, reservation
 
 
 def _disk_tier_init_error(cache_tiers: Sequence[object], error: Exception) -> RuntimeError:
@@ -2418,6 +2681,7 @@ class KVCacheManagerV2(BaseResourceManager):
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
     # A cache prepare_context_cache just created, while it resumes the cache the first time.
     _fresh_cache: Optional[_KVCache] = None
+    _host_tier_numa_reservation: Optional[_HostTierReservation] = None
     # Decode-step host shortcuts, set in __init__; the defaults keep instances built without
     # __init__ on the full path.
     _lean_step = False
@@ -3383,7 +3647,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
             )
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
-                host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
+                host_tier_numa_node, reservation = _host_tier_numa_node(int(host_quota), mapping)
+                if reservation is not None:
+                    self._host_tier_numa_reservation = reservation
+                    weakref.finalize(self, reservation.release)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
@@ -10911,6 +11178,9 @@ class KVCacheManagerV2(BaseResourceManager):
         try:
             self._shutdown_caches()
         finally:
+            if self._host_tier_numa_reservation is not None:
+                self._host_tier_numa_reservation.release()
+                self._host_tier_numa_reservation = None
             # A construction that shuts down on an error withdraws the donation with that error itself
             # (_abandon_construction), so that its failure marker tells peers to stop waiting.
             if not self._guarding_construction:
