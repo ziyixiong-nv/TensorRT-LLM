@@ -16,7 +16,7 @@ deployment that already has its target's layout.
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -230,19 +230,31 @@ def _spec_refused(model_config: ModelConfig, what: str) -> List[str]:
     return []
 
 
-def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
-    """What the dep2 target (context role: 2 ranks, attention DP, CuTe-DSL grouped-GEMM experts over its own NVLink
-    one-sided all-to-all) does not run."""
-    refused = _common_refused(model_config, llm_args)
+def _is_sm107(compute_capability: Optional[Tuple[int, int]]) -> bool:
+    if compute_capability is not None:
+        return tuple(compute_capability) == (10, 7)
+    import torch
+
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+
+
+def dep2_refused(
+    model_config: ModelConfig,
+    llm_args: Optional[TorchLlmArgs] = None,
+    compute_capability: Optional[Tuple[int, int]] = None,
+) -> List[str]:
+    """What the dep2 target (context role: 2 ranks, attention DP, CuTe-DSL grouped-GEMM or SM107 FC12 experts,
+    optional embedded DSpark context drafter) does not run."""
+    refused = _common_refused(model_config, llm_args) + _spec_refused(model_config, "dep2")
     spec_config = getattr(model_config, "spec_config", None)
-    if spec_config is not None:
+    if spec_config is not None and not getattr(spec_config, "draft_is_embedded_in_target", False):
         refused.append(
-            f"speculative decoding {spec_config.spec_dec_mode.name} (dep2 is the context role and has no "
-            "speculative path)"
+            "a DSpark draft not embedded in the target checkpoint (dep2 captures for the embedded mtp.* stages)"
         )
     if getattr(getattr(model_config, "mapping", None), "enable_lm_head_tp_in_adp", False):
         refused.append("enable_lm_head_tp_in_adp (dep2 keeps the lm_head whole under attention DP)")
-    refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "dep2's MoE")
+    fc12 = ("CUTEDSL_FC12",) if _is_sm107(compute_capability) else ()
+    refused += _backend_refused(model_config, llm_args, ("CUTEDSL", *fc12), "dep2's MoE")
     refused += _balancer_refused(model_config, llm_args, "dep2's MoE")
     moe_config = _moe_config(llm_args)
     if getattr(moe_config, "use_low_precision_moe_combine", False):

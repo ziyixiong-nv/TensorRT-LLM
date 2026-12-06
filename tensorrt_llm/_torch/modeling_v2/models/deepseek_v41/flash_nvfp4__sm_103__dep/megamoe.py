@@ -209,7 +209,15 @@ class MegaMoeBuild:
     def __init__(self, mc: MegaMoeConfig, mapping, device):
         self.mc = mc
         pg = megamoe_ep_process_group(mapping)
-        self.buckets = megamoe_token_buckets(mc.max_tokens, _SM_VERSION)
+        self.sm = 107 if torch.cuda.get_device_capability(device) == (10, 7) else _SM_VERSION
+        self.buckets = megamoe_token_buckets(mc.max_tokens, self.sm)
+        self.code_buckets: set[int] = set()
+        if self.sm == 107 and mc.combine_format == _COMBINE_FORMAT:
+            from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+                megamoe_weight_scale_codes_supported,
+            )
+
+            self.code_buckets = {b for b in self.buckets if megamoe_weight_scale_codes_supported(b)}
         self.regions, self.idx, self.x8 = {}, {}, {}
         # Collective and ordered: every rank walks the same buckets in the same order.
         for b in self.buckets:
@@ -298,6 +306,36 @@ class _MegaMoe(nn.Module):
             megamoe_slot_table(self.assignments, self.mc.num_experts, self.mc.ep_rank, device),
             persistent=False,
         )
+        self.scale_codes: Optional[dict] = None
+        if (
+            self.build is not None
+            and self.build.sm == 107
+            and self.build.code_buckets
+            and self.placement is None
+        ):
+            self.scale_codes = self._encode_scale_codes()
+
+    def _encode_scale_codes(self) -> Optional[dict]:
+        """Encode routed weight scales into 4-bit exponent offsets when representable on every rank."""
+        from tensorrt_llm._torch.moe.fused_moe.mega_moe import weight_scale_codes as wsc
+
+        mc = self.mc
+        codes = None
+        fc1 = wsc.encode(wsc.unblock_scales(self.fc1_sf, 2 * mc.inter, mc.hidden // _SF_VEC))
+        fc2 = wsc.encode(wsc.unblock_scales(self.fc2_sf, mc.hidden, mc.inter // _SF_VEC))
+        if fc1 is not None and fc2 is not None:
+            codes = dict(
+                fc1=fc1[0].contiguous(),
+                fc2=fc2[0].contiguous(),
+                fc1_alpha=wsc.fold_base(self.fc1_alpha, fc1[1]).contiguous(),
+                fc2_alpha=wsc.fold_base(self.fc2_alpha, fc2[1]).contiguous(),
+            )
+        ok = torch.tensor([1 if codes is not None else 0], dtype=torch.int32, device=self.fc1_sf.device)
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        return codes if int(ok.item()) != 0 else None
 
     def set_shared(self, pack: dict) -> None:
         for name in ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf"):
@@ -372,13 +410,18 @@ class _MegaMoe(nn.Module):
                 shared_intermediate_size=self.shared_pack["intermediate_size"],
                 shared_gate_up_clamp=self.shared_pack["gate_up_clamp"],
             )
+        codes = {}
+        fc1_alpha, fc2_alpha = self.fc1_alpha, self.fc2_alpha
+        if self.scale_codes is not None and bucket in bd.code_buckets:
+            fc1_alpha, fc2_alpha = self.scale_codes["fc1_alpha"], self.scale_codes["fc2_alpha"]
+            codes = dict(fc1_scale_codes=self.scale_codes["fc1"], fc2_scale_codes=self.scale_codes["fc2"])
         return cute_dsl_megamoe_nvfp4(
             r.activation, r.activation_sf, bd.idx[bucket], r.topk_weights,
             self.fc1, self.fc1_sf, self.fc2, self.fc2_sf,
-            self.fc1_alpha, self.fc2_alpha, self.fc1_norm_const,
+            fc1_alpha, fc2_alpha, self.fc1_norm_const,
             r.shared_workspace, r.peer_offsets,
             world_size=mc.ep_size, local_rank=mc.ep_rank, max_tokens_per_rank=bucket, num_tokens=n,
-            gate_up_clamp=mc.clamp, combine_format=mc.combine_format, **shared,
+            gate_up_clamp=mc.clamp, combine_format=mc.combine_format, **shared, **codes,
         )  # fmt: skip
 
 

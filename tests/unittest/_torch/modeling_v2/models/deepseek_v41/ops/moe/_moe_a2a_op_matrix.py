@@ -302,9 +302,12 @@ def check_target_composition(M) -> None:
     rows = max(spec["rows"])
     assert rows > ws.sentinel_max_rows
 
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+
     def experts(xq, xsf, ids, w):
         return cute_dsl_moe_nvfp4(
-            xq, xsf, ids, w, fc1_w, fc1_s, fc2_w, fc2_s, a1, a2, g2, 10.0, EXPERTS, offset_e
+            xq, xsf, ids, w, fc1_w, fc1_s, fc2_w, fc2_s, a1, a2, g2, 10.0, EXPERTS, offset_e,
+            rubin=rubin,
         )
 
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.moe_a2a import (
@@ -328,6 +331,7 @@ def check_target_composition(M) -> None:
             EXPERTS,
             offset_e,
             out=out,
+            rubin=rubin,
         )
 
     shared = torch.randn(n, HIDDEN, generator=gen, device="cuda").bfloat16()
@@ -429,6 +433,7 @@ def check_trtllm_composition(M) -> None:
     from mpi4py import MPI
 
     # the MoE tests' helpers (`tests/unittest/_torch/modeling_v2/moe`)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "moe"))
     from _fp4_moe_test_utils import _build, _scalars
 

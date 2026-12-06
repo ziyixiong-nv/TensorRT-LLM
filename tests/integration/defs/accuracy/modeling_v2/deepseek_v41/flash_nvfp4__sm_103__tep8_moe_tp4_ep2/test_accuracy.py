@@ -21,7 +21,7 @@ import pytest
 
 from tensorrt_llm.llmapi import CudaGraphConfig, DSparkDecodingConfig, KvCacheConfig, MoeConfig
 
-from .._common import _DeepseekV41Gate, skip_not_sm103
+from .._common import _DeepseekV41Gate, skip_not_sm103_or_sm107
 
 
 class TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(_DeepseekV41Gate):
@@ -33,7 +33,7 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(_DeepseekV41Gate):
     speculative row also reads it in the same run.
     """
 
-    @skip_not_sm103
+    @skip_not_sm103_or_sm107
     @pytest.mark.skip_less_mpi_world_size(8)
     @pytest.mark.timeout(7200)
     @pytest.mark.parametrize("dspark", [False, True], ids=["no_spec", "dspark"])

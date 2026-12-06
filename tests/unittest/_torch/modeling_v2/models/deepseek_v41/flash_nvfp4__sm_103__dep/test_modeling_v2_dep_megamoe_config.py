@@ -37,7 +37,11 @@ ws_op = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.ops.moe.meg
 
 EXPERTS = 384
 # (world size, slots, engine max_num_tokens, bucket ladder) of the deployments the target serves
-_DEPLOYMENTS = {"dep8": (8, 384, 1280, [256, 1024, 1280]), "dep32": (32, 416, 150, [150])}
+_DEPLOYMENTS = {
+    "dep8": (8, 384, 1280, [256, 1024, 1280]),
+    "dep16": (16, 384, 528, [256, 528]),
+    "dep32": (32, 416, 150, [150]),
+}
 WS = SLOTS = MNT = LADDER = None
 
 
@@ -100,6 +104,7 @@ def test_the_deployment_numbers():
     # the ladder is cut from min(MoE cap, engine cap): the MoE cap defaults to cap * dp_size, the engine's wins
     assert mc.max_tokens == MNT
     assert ws_op.megamoe_token_buckets(mc.max_tokens) == LADDER
+    assert ws_op.megamoe_token_buckets(528, 107) == [32, 64, 128, 192, 256, 384, 512, 528]
     # no balancer: one copy per expert
     assert mega.resolve_megamoe_config(_model_config(balancer=None), CFG).num_slots == EXPERTS
 

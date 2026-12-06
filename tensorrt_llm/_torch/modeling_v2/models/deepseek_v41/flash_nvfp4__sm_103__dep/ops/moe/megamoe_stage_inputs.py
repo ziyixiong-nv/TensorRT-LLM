@@ -25,7 +25,7 @@ class MegaMoeStageInputs(OpWrapper):
     re-reads the inputs). Inputs must be contiguous and byte rows whole 32-bit words.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="an idle rank: no rows", spec=dict(rows=0, max_t=256)),
         Cell(why="17 live rows in the 256 bucket", spec=dict(rows=17, max_t=256)),
@@ -49,15 +49,21 @@ class MegaMoeStageInputs(OpWrapper):
             sf_buffer[: x_sf.shape[0]].copy_(x_sf, non_blocking=True)
         torch.ops.trtllm.megamoe_stage_routes(topk_slots, topk_weights, idx_buffer, weights_buffer)
 
-    def reference(self, topk_slots: torch.Tensor, topk_weights: torch.Tensor, max_t: int) -> tuple:
-        """(idx `[max_T, K]` int64, weights `[max_T, K]` f32): live rows copied, the rest -1 / 0.
+    def reference(
+        self,
+        topk_slots: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_t: int,
+        idx_dtype: torch.dtype = torch.int64,
+    ) -> tuple:
+        """(idx `[max_T, K]` idx_dtype, weights `[max_T, K]` f32): live rows copied, the rest -1 / 0.
 
         Returns what `__call__` leaves in `idx_buffer` / `weights_buffer`; `max_t` is their row count.
         """
         n, k = topk_slots.shape
-        idx = torch.full((max_t, k), -1, dtype=torch.int64, device=topk_slots.device)
+        idx = torch.full((max_t, k), -1, dtype=idx_dtype, device=topk_slots.device)
         w = torch.zeros((max_t, k), dtype=torch.float32, device=topk_slots.device)
-        idx[:n], w[:n] = topk_slots.long(), topk_weights
+        idx[:n], w[:n] = topk_slots.to(idx_dtype), topk_weights
         return idx, w
 
     def is_valid(
@@ -83,6 +89,7 @@ class MegaMoeStageInputs(OpWrapper):
         assert (x is None) == (x_sf is None) == (act_buffer is None) == (sf_buffer is None), (
             "x, x_sf, act_buffer and sf_buffer go together"
         )
+        assert idx_buffer.dtype in (torch.int32, torch.int64)
         assert (
             topk_slots.shape[0] <= idx_buffer.shape[0] and idx_buffer.shape == weights_buffer.shape
         )

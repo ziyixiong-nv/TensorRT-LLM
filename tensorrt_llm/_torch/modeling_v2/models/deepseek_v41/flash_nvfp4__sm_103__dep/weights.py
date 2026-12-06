@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Weight routing: deepseek-v4.1-flash-nvfp4 / sm_103 / dep (8 or 32 ranks).
+"""Weight routing: deepseek-v4.1-flash-nvfp4 / sm_103 / dep (8, 16 or 32 ranks).
 
 Every rank is handed the whole checkpoint dict; this file says which checkpoint tensor fills which
 parameter and what is done to it on the way in.

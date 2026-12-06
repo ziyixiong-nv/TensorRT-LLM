@@ -19,24 +19,32 @@ The harness is in ``../_common.py``.
 
 import pytest
 
-from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig
+from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.llmapi import DSparkDecodingConfig, KvCacheConfig, MoeConfig
 
-from .._common import _DeepseekV41Gate, skip_not_sm103
+from .._common import _DeepseekV41Gate, skip_not_sm103_or_sm107
 
 
 class TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2(_DeepseekV41Gate):
-    """deepseek-v4.1-flash-nvfp4 / sm_103 / dep2: TP2 + attention DP + MoE EP2, no speculation (ctx role)."""
+    """deepseek-v4.1-flash-nvfp4 / sm_103 & sm_107 / dep2: TP2 + attention DP + MoE EP2 (ctx role)."""
 
-    @skip_not_sm103
+    @skip_not_sm103_or_sm107
     @pytest.mark.skip_less_device(2)
     @pytest.mark.timeout(7200)
-    def test_gsm8k(self, mocker):
+    @pytest.mark.parametrize("dspark", [False, True], ids=["no_spec", "dspark"])
+    def test_gsm8k(self, mocker, dspark):
+        speculative_config = (
+            DSparkDecodingConfig(max_draft_len=5, block_size=5, speculative_model=self.MODEL_PATH)
+            if dspark
+            else None
+        )
+        backend = "CUTEDSL_FC12" if get_sm_version() == 107 else "CUTEDSL"
         self._gsm8k(
             mocker,
             tensor_parallel_size=2,
             moe_expert_parallel_size=2,
             enable_attention_dp=True,
-            moe_config=MoeConfig(backend="CUTEDSL"),
+            moe_config=MoeConfig(backend=backend),
             disable_overlap_scheduler=True,
             max_batch_size=16,
             max_num_tokens=8192,
@@ -47,4 +55,5 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2(_DeepseekV41Gate):
                 enable_block_reuse=False,
                 free_gpu_memory_fraction=0.8,
             ),
+            speculative_config=speculative_config,
         )

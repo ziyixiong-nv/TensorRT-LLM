@@ -21,6 +21,7 @@ from _precision import true_fp32_matmul  # noqa: E402
 from _v41_util import DEV, gen_for  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     dequantize_nvfp4,  # noqa: E501
 )
@@ -30,8 +31,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__de
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="CuTe-DSL kernels, SM103",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="CuTe-DSL kernels, SM103 / SM107",
 )
 
 
@@ -47,8 +48,12 @@ def _routing(t, experts, top_k, gen):
     "cell", cute_dsl_moe_nvfp4.CELLS, ids=[c.why[:44] for c in cute_dsl_moe_nvfp4.CELLS]
 )
 def test_certified_cells(cell, certifying):  # noqa: F811
-    certifying(cute_dsl_moe_nvfp4)
     s = cell.spec
+    is_sm107 = torch.cuda.get_device_capability() == (10, 7)
+    if s.get("arch") == Arch.SM_107 and not is_sm107:
+        pytest.skip("SM107-only fused FC12 cell")
+    certifying(cute_dsl_moe_nvfp4)
+    fc12 = s.get("fc12", False)
     gen = gen_for(cell)
     e, hid, inter = s["local"], s["hidden"], s["inter"]
     up_p, up_s, up_c = _rand_nvfp4(e, inter, hid, gen)
@@ -112,6 +117,8 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         s["experts"],
         s["offset"],
         tile_size=s.get("tile", 128),
+        fc12=fc12,
+        rubin=is_sm107,
     )
     with true_fp32_matmul():
         ref = cute_dsl_moe_nvfp4.reference(
@@ -137,6 +144,9 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         s["experts"],
         s["offset"],
         buf,
+        tile_size=s.get("tile", 128),
+        fc12=fc12,
+        rubin=is_sm107,
     )
     assert y2.data_ptr() == buf.data_ptr()
     _assert_moe_close(
@@ -161,6 +171,30 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         s["experts"],
         s["offset"],
         buf,
+        tile_size=s.get("tile", 128),
+        fc12=fc12,
+        rubin=is_sm107,
     )
     assert y3.data_ptr() == buf.data_ptr(), "the result is the caller's buffer"
     assert torch.count_nonzero(buf) == 0, "the caller's buffer itself is zeroed"
+
+
+def test_refuses_fc12_without_rubin():
+    """Fused FC12 requires Rubin weight layout; mismatched arch flags are refused."""
+    t, e, hid, inter = 64, 4, 256, 128
+    x_fp4 = torch.zeros((t, hid // 2), dtype=torch.uint8, device=DEV)
+    x_sf = torch.zeros((t, hid // 16), dtype=torch.uint8, device=DEV)
+    ids = torch.zeros((t, 2), dtype=torch.int32, device=DEV)
+    w = torch.ones((t, 2), dtype=torch.bfloat16, device=DEV)
+    fc1_w = torch.zeros((e, 2 * inter, hid // 2), dtype=torch.uint8, device=DEV)
+    fc1_s = torch.zeros((e, 2 * inter, hid // 16), dtype=torch.uint8, device=DEV)
+    fc2_w = torch.zeros((e, hid, inter // 2), dtype=torch.uint8, device=DEV)
+    fc2_s = torch.zeros((e, hid, inter // 16), dtype=torch.uint8, device=DEV)
+    a1 = torch.ones(e, device=DEV)
+    a2 = torch.ones(e, device=DEV)
+    g2 = torch.ones(1, device=DEV)
+    with pytest.raises(AssertionError, match="Rubin"):
+        cute_dsl_moe_nvfp4.is_valid(
+            x_fp4, x_sf, ids, w, fc1_w, fc1_s, fc2_w, fc2_s, a1, a2, g2, 10.0, e, 0,
+            fc12=True, rubin=False,
+        )

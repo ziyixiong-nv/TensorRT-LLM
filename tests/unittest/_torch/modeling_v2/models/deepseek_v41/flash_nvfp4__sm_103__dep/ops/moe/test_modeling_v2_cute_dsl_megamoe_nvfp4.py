@@ -19,8 +19,8 @@ from _v41_launch import run_launcher  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     torch.cuda.device_count() < 4
-    or any(torch.cuda.get_device_capability(i) != (10, 3) for i in range(4)),
-    reason="the MegaMoE matrix needs 4 SM103 GPUs (EP4 over NVLink; the entry's ARCHS is SM103 only)",
+    or any(torch.cuda.get_device_capability(i) not in ((10, 3), (10, 7)) for i in range(4)),
+    reason="the MegaMoE matrix needs 4 SM103 / SM107 GPUs (EP4 over NVLink)",
 )
 
 _LAUNCHER = Path(__file__).resolve().with_name("_cute_dsl_megamoe_nvfp4_op_matrix.py")

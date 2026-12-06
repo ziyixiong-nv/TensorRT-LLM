@@ -22,7 +22,7 @@ import pytest
 from tensorrt_llm.llmapi import MoeConfig
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig, MoeWarmupPlacementConfig
 
-from .._common import _AttentionDpGenerationGate, skip_not_sm103
+from .._common import _AttentionDpGenerationGate, skip_not_sm103_or_sm107
 
 # The deployed dep8 generation engine's MoE: MegaMoE (FP8 shared expert fused in, low-precision combine) over 384
 # slots under static EPLB, re-placed by the engine's warmup placement. The placement re-plans every 150 steps from
@@ -51,6 +51,7 @@ _DEP8_MEGAMOE = MoeConfig(
 
 _ACCEPTANCE_KEY = "ModelingV2DeepseekV41FlashNvfp4Sm103Dep"
 _DEP8 = [pytest.mark.skip_less_mpi_world_size(8), pytest.mark.timeout(7200)]
+_DEP16 = [pytest.mark.skip_less_mpi_world_size(16), pytest.mark.timeout(7200)]
 _DEP32 = [pytest.mark.skip_less_mpi_world_size(32), pytest.mark.timeout(10800)]
 
 # (world size, DSpark draft length, batch, DSpark on, MoE config) of each gate. DSpark is lossless, so a gate
@@ -58,6 +59,7 @@ _DEP32 = [pytest.mark.skip_less_mpi_world_size(32), pytest.mark.timeout(10800)]
 _GATES = [
     pytest.param((8, 3, 16, True, _DEP8_MEGAMOE), id="dep8-dspark", marks=_DEP8),
     pytest.param((8, 3, 16, False, None), id="dep8-no_spec", marks=_DEP8),
+    pytest.param((16, 3, 16, True, _DEP8_MEGAMOE), id="dep16-dspark", marks=_DEP16),
     pytest.param((32, 5, 25, True, None), id="dep32-dspark", marks=_DEP32),
 ]
 
@@ -74,7 +76,7 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Dep(_AttentionDpGenerationGate):
     its deployed 25.
     """
 
-    @skip_not_sm103
+    @skip_not_sm103_or_sm107
     @pytest.mark.parametrize("gate", _GATES)
     def test_gsm8k(self, mocker, gate):
         self.WORLD, self.DRAFT_LEN, self.BATCH, dspark, moe_config = gate

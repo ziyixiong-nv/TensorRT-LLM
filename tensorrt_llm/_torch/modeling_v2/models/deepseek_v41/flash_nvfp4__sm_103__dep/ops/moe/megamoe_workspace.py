@@ -21,6 +21,11 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _LADDER = (256, 1024, 4096)
+_SM107_FINE_LADDER = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
+
+
+def _rungs(sm_version: int) -> Tuple[int, ...]:
+    return _SM107_FINE_LADDER if int(sm_version) == 107 else _LADDER
 
 
 class MegaMoeTokenBuckets(OpWrapper):
@@ -31,7 +36,7 @@ class MegaMoeTokenBuckets(OpWrapper):
     launches a differently sized kernel and the NVLink barrier never completes.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep32 (max_num_tokens 150): a single rung",
@@ -53,25 +58,49 @@ class MegaMoeTokenBuckets(OpWrapper):
             why="unset (0) means the full ladder",
             spec=dict(max_num_tokens=0, expected=(256, 1024, 4096)),
         ),
+        Cell(
+            why="SM107 dep16 (max_num_tokens 528): fine ladder rungs below the cap",
+            spec=dict(
+                max_num_tokens=528,
+                sm_version=107,
+                expected=(32, 64, 128, 192, 256, 384, 512, 528),
+            ),
+        ),
+        Cell(
+            why="SM107 dep8 (max_num_tokens 1280): fine ladder rungs below the cap",
+            spec=dict(
+                max_num_tokens=1280,
+                sm_version=107,
+                expected=(32, 64, 128, 192, 256, 384, 512, 1024, 1280),
+            ),
+        ),
+        Cell(
+            why="SM107 unset (0): full fine ladder",
+            spec=dict(
+                max_num_tokens=0,
+                sm_version=107,
+                expected=(32, 64, 128, 192, 256, 384, 512, 1024, 4096),
+            ),
+        ),
     )
     note = "The engine's own `MegaMoECuteDsl._resolve_maxt_buckets` is the same ladder; the test compares them."
 
     def __call__(self, max_num_tokens: int, sm_version: int = 103) -> List[int]:
         full = int(max_num_tokens) if int(max_num_tokens) > 0 else 4096
-        return sorted({b for b in _LADDER if b < full} | {full})
+        return sorted({b for b in _rungs(sm_version) if b < full} | {full})
 
     def reference(self, max_num_tokens: int, sm_version: int = 103) -> List[int]:
         """The rungs below the cap, then the cap, written out rung by rung."""
         full = max_num_tokens if max_num_tokens > 0 else 4096
         rungs = []
-        for rung in (256, 1024, 4096):
+        for rung in _rungs(sm_version):
             if rung < full:
                 rungs.append(rung)
         return rungs + [full]
 
     def is_valid(self, max_num_tokens: int, sm_version: int = 103) -> None:
         assert max_num_tokens >= 0, "a negative cap is read as unset"
-        assert sm_version == 103, "the ladder is certified for sm_103 (the argument is not read)"
+        assert sm_version in (103, 107), "the ladder is certified for sm_103 and sm_107"
 
 
 megamoe_token_buckets = MegaMoeTokenBuckets()
@@ -199,4 +228,6 @@ def megamoe_topk_idx_buffer(max_tokens_per_rank: int, num_topk: int, device="cud
     Plain device memory, not symmetric: peers never read it. Rows past the live token count must
     stay -1 (the dispatch skips them), which `megamoe_stage_inputs` maintains.
     """
-    return torch.full((max_tokens_per_rank, num_topk), -1, dtype=torch.int64, device=device)
+    sm107 = torch.cuda.get_device_capability(torch.device(device)) == (10, 7)
+    dtype = torch.int32 if sm107 else torch.int64
+    return torch.full((max_tokens_per_rank, num_topk), -1, dtype=dtype, device=device)

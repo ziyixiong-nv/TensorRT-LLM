@@ -19,7 +19,7 @@ class HcCoefficients(OpWrapper):
     boundary's collapse, so the target runs it on a side stream while the sub-layer computes.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="decode rows 6", spec=dict(n=6, d=5120)),
         Cell(why="decode rows 24", spec=dict(n=24, d=5120)),
@@ -131,7 +131,7 @@ def hc_fma_fits(num_tokens: int, hidden: int, mult: int) -> bool:
         MhcCoefficientFmaKernel,
     )
 
-    dev = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+    dev = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7))
     return (
         dev
         and 0 < num_tokens <= FMA_MAX_ROWS
@@ -162,7 +162,7 @@ class HcCoefficientsFma(OpWrapper):
     `weight` / `counter` are `hc_fma_state`'s; the other arguments are `hc_coefficients`'s.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="tep8 decode rows 6", spec=dict(n=6, d=5120)),
         Cell(why="one row", spec=dict(n=1, d=5120)),

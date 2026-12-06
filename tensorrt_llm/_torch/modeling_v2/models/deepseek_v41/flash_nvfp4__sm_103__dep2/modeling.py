@@ -145,9 +145,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_map
     hc_pre_mapping,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import step_hooks
-from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
@@ -335,6 +337,40 @@ _SHARED_OVERLAP_MIN_ROWS = 12288
 # the partial sums into the workspace's combine region, combine them back with the native combine).
 
 
+class _ForkedOutputs:
+    """Keep eager forked shared-expert outputs referenced until the side stream waits behind main-stream readers."""
+
+    def __init__(self):
+        self._held: dict = {}
+        self._event: dict = {}
+
+    def hold(self, side: torch.cuda.Stream, out: torch.Tensor) -> None:
+        self._held.setdefault(side.cuda_stream, (side, []))[1].append(out)
+
+    def release(self, side: torch.cuda.Stream) -> None:
+        entry = self._held.get(side.cuda_stream)
+        if entry is not None:
+            entry[1].clear()
+
+    def release_all(self) -> None:
+        if not any(entry[1] for entry in self._held.values()):
+            return
+        main = torch.cuda.current_stream()
+        for handle, (side, outs) in self._held.items():
+            if not outs:
+                continue
+            event = self._event.get(handle)
+            if event is None:
+                event = self._event[handle] = torch.cuda.Event()
+            event.record(main)
+            side.wait_event(event)
+            outs.clear()
+
+
+_FORKED = _ForkedOutputs()
+_FC12_BACKEND = "CUTEDSL_FC12"
+
+
 class _Moe(nn.Module):
     """Routed experts: sqrtsoftplus routing (bias picks, raw scores weigh) and the NVFP4 CuTe-DSL grouped GEMMs
     (`cute_dsl_moe_nvfp4`).
@@ -345,9 +381,10 @@ class _Moe(nn.Module):
     reduce-scatters).
     """
 
-    def __init__(self, cfg, mapping, aux_stream: Optional[torch.cuda.Stream] = None):
+    def __init__(self, cfg, mapping, aux_stream: Optional[torch.cuda.Stream] = None, fc12: bool = False):
         super().__init__()
-        self.cfg, self.topk = cfg, cfg.num_experts_per_tok
+        self.cfg, self.topk, self.fc12 = cfg, cfg.num_experts_per_tok, fc12
+        self.rubin = bool(torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7))
         # Stock's eager shared-expert overlap (`DeepseekV4MoE`, `_fork_after_routing`): on the all-to-all path, steps of
         # at least `_SHARED_OVERLAP_MIN_ROWS` rows run the shared expert on this side stream from the end of routing,
         # beside the dispatch, the experts and the combine (which leave SMs idle), and add it after the combine.
@@ -399,14 +436,18 @@ class _Moe(nn.Module):
             xq, xsf, ids, w, self.fc1_w, self.fc1_s, self.fc2_w, self.fc2_s, self.o1_gate, self.fc2_alpha,
             self.fc2_global, self.cfg.swiglu_limit, self.cfg.n_routed_experts, self.offset, out,
             256 if ids.shape[0] >= _MOE_TILE256_MIN_ROWS else 128,
+            fc12=self.fc12, rubin=self.rubin,
         )  # fmt: skip
 
     def _fork_shared(self, x: torch.Tensor, shared):
         """Start `shared(x)` on the side stream after what the current stream has issued (the routing)."""
         main = torch.cuda.current_stream()
         self._routed_event.record(main)
+        safe = not torch.cuda.is_current_stream_capturing()
         with torch.cuda.stream(self.aux_stream):
             self._routed_event.wait()
+            if safe:
+                _FORKED.release(self.aux_stream)
             # No `x.record_stream(aux)` (stock does not record it either): `x` stays referenced until the main stream
             # has waited for the side stream (`_join_shared`, before the MoE returns), so its block is reused only by
             # main-stream work ordered after the shared expert. A recorded stream would hold the block back until the
@@ -420,6 +461,8 @@ class _Moe(nn.Module):
         # A recorded stream defers each layer's free until the allocator sees the main stream pass the add; with the
         # host ahead of the GPU the side stream's pool would hold many layers' outputs at once, memory the warm-up
         # profile does not see.
+        if safe:
+            _FORKED.hold(self.aux_stream, out)
         self._forked = out
         return out
 
@@ -572,7 +615,8 @@ class _Layer(nn.Module):
             )
             setattr(self, f"hc_{n}_base", nn.Parameter(torch.empty(mix), requires_grad=False))
             setattr(self, f"hc_{n}_scale", nn.Parameter(torch.empty(3), requires_grad=False))
-        self.moe = _Moe(cfg, self.mapping, aux_stream_dict[AuxStreamType.MoeShared])
+        fc12 = str(getattr(model_config, "moe_backend", "") or "").upper() == _FC12_BACKEND
+        self.moe = _Moe(cfg, self.mapping, aux_stream_dict[AuxStreamType.MoeShared], fc12=fc12)
         self.shared = SharedExpertFp8(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit)
         self.engram = _Engram(cfg, self.mapping, engram_slot) if engram_slot is not None else None
 
@@ -642,6 +686,18 @@ class _Layer(nn.Module):
         eager_on_graph(apply)(x)
         return x
 
+    def _capture_live(self, x: torch.Tensor, live) -> None:
+        layer_idx = self.layer_idx
+
+        def capture(states: torch.Tensor) -> None:
+            spec = live.spec_metadata
+            if spec is None or not live.rows:
+                return
+            rows = {} if live.capture_rows is None else {"row_indices": live.capture_rows}
+            spec.maybe_capture_hidden_states(layer_idx, states[: live.rows].flatten(1), **rows)
+
+        eager_on_graph(capture)(x)
+
     def _attn_live(self, h: torch.Tensor, live) -> torch.Tensor:
         """Attention inside a pass graph: an eager break over this rank's live rows with the step's context (stock's
         `_forward_live_rows`); padding rows come out zero."""
@@ -672,6 +728,8 @@ class _Layer(nn.Module):
         defer: bool = False,
         live=None,
         unrouted: Optional[torch.Tensor] = None,
+        spec_metadata=None,
+        capture_rows: Optional[torch.Tensor] = None,
     ):
         """x [n, hc, d] bf16; pre_mix [n, hc] fp32 -> (x, next pre_mix). `counts`: rows of every attention-DP
         rank at this layer (the decoder half of a bounded replay has fewer than the encoder half).
@@ -705,6 +763,12 @@ class _Layer(nn.Module):
                 x, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.attn_norm,
                 self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT,
             )  # fmt: skip
+        if live is None:
+            if spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx):
+                rows = {} if capture_rows is None else {"row_indices": capture_rows}
+                spec_metadata.maybe_capture_hidden_states(self.layer_idx, x.flatten(1), **rows)
+        elif live.captures is not None and self.layer_idx in live.captures:
+            self._capture_live(x, live)
         h = self.attn(h, ctx) if live is None else self._attn_live(h, live)
         x, f_pre, f_post, f_comb, h = self._boundary("ffn", h, x, a_post, a_comb, a_pre)
         h = self._ffn(h, counts, unrouted)
@@ -731,7 +795,7 @@ def _replay_policy(cfg, model_config: ModelConfig):
     (`csa2_replay_policy`, the same switches and window the engine's cache manager follows). This target writes no
     speculative captures, and exchanges the decoder row counts of the experts' collectives through attention DP (which
     routing fixes for dep2)."""
-    return csa2_replay_policy(cfg, model_config, captures=False)
+    return csa2_replay_policy(cfg, model_config, captures=True)
 
 
 class ModelingV2Core(DecoderModel):
@@ -993,6 +1057,8 @@ class ModelingV2Core(DecoderModel):
         # they write no GLOBAL / compressor rows (the replay's Global claim holds them), and every request's Encoder SWA
         # reads start at its recovery floor. The plan is consumed only after the forward succeeds, as stock does.
         requests = kwargs.pop("context_requests", None)
+        if not torch.cuda.is_current_stream_capturing():
+            _FORKED.release_all()
         nreq = len(attn_metadata.seq_lens)
         self._recovery = csa2_encoder_recovery(requests, nreq)
         if self._recovery is not None and not self._recovery_logged and any(self._recovery[0]):
@@ -1093,6 +1159,9 @@ class ModelingV2Core(DecoderModel):
         counts, rows = attn_metadata.all_rank_num_tokens, None
         enc_counts = None
         pending = None  # the previous layer's FFN post update, applied by the next boundary (`_Layer.forward`)
+        spec_metadata = kwargs.get("spec_metadata")
+        if hasattr(spec_metadata, "context_capture_lens"):
+            spec_metadata.context_capture_lens = None
         for li, layer in enumerate(self.layers):
             if (
                 li == stop
@@ -1112,17 +1181,27 @@ class ModelingV2Core(DecoderModel):
                     # worker read them.
                     if x.shape[0]:
                         layer.publish_global(x, pre_mix, ctx)
+                    self._set_capture_lens(spec_metadata, plan, attn_metadata)
                     return h.new_zeros(n, h.shape[-1])
                 x, pre_mix, ctx, rows = self._enter_decoder(layer, x, pre_mix, ctx, plan)
             x, pre_mix, pending = layer(
-                x, pre_mix, ctx, attn_metadata, engram_ids, counts, enc_counts, pending, defer=True
-            )
+                x, pre_mix, ctx, attn_metadata, engram_ids, counts, enc_counts, pending, defer=True,
+                spec_metadata=spec_metadata, capture_rows=rows,
+            )  # fmt: skip
+        self._set_capture_lens(spec_metadata, plan, attn_metadata)
         x = resolve_hc(x, pending)
         h = hc_pre(x, pre_mix) if x.shape[0] else x.new_empty(0, h.shape[-1])
         h = flashinfer_rmsnorm(h, self.norm, self.norm_eps) if h.shape[0] else h
         if rows is None:
             return h
         return h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
+
+    @staticmethod
+    def _set_capture_lens(spec_metadata, plan, attn_metadata) -> None:
+        if plan is not None and hasattr(spec_metadata, "context_capture_lens"):
+            spec_metadata.context_capture_lens = tuple(
+                int(v) for v in plan.replay_seq_lens[: attn_metadata.num_contexts]
+            )
 
     def _enter_decoder(self, layer, x, pre_mix, ctx: StepCtx, plan):
         """The bounded-replay boundary: publish the owner layer's compressed rows for every row, then keep only the
@@ -1172,7 +1251,7 @@ class ModelingV2Core(DecoderModel):
 
     # ---- breakable two-pass prefill graphs (`prefill_graphs.py`) -------------------------------------------------
     def _forward_bcg(
-        self, step: "_Step", ctx: StepCtx, attn_metadata, input_ids
+        self, step: "_Step", ctx: StepCtx, attn_metadata, input_ids, **kwargs
     ) -> Optional[torch.Tensor]:
         """A step with a decoder replay plan, from the breakable pass graphs: the encoder pass at the token bucket of
         the largest rank, the bounded-replay boundary eagerly over this rank's rows, the decoder pass at the row bucket
@@ -1181,6 +1260,14 @@ class ModelingV2Core(DecoderModel):
         generation rows replays the graphs too, or the experts' collectives would run at different shapes)."""
         if step.capturing or not self._prefill_graph:
             return None
+        spec_metadata = kwargs.get("spec_metadata")
+        captures = None
+        if spec_metadata is not None:
+            captures = frozenset(
+                i for i in range(len(self.layers)) if spec_metadata.is_layer_capture(i)
+            )
+            if any(i < (self.decoder_replay_split or 0) for i in captures):
+                return None
         plan = getattr(attn_metadata, "decoder_replay_plan", None)
         counts = [int(c) for c in (attn_metadata.all_rank_num_tokens or ())]
         if plan is None or plan.replay_all_rank_num_tokens is None or not counts:
@@ -1210,7 +1297,11 @@ class ModelingV2Core(DecoderModel):
         x, pre_mix, dctx, rows = self._enter_decoder(
             self.layers[self.decoder_replay_split], x, pre_mix, ctx, plan
         )
-        (h,) = self._dec_graph.replay(dec, (x, pre_mix), x.shape[0], dctx, None, dcounts)
+        (h,) = self._dec_graph.replay(
+            dec, (x, pre_mix), x.shape[0], dctx, None, dcounts,
+            spec_metadata=spec_metadata, capture_rows=rows, captures=captures,
+        )  # fmt: skip
+        self._set_capture_lens(spec_metadata, plan, attn_metadata)
         return h.clone() if rows is None else h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
 
     def _encoder_body(self, h: torch.Tensor, live, counts, padding):
@@ -1307,7 +1398,7 @@ class PrefillTarget:
             ctx = dataclasses.replace(
                 ctx, floor=floor[ctx.rid], publish=ctx.pos >= hist_end[ctx.rid]
             )
-        out = core._forward_bcg(step, ctx, attn_metadata, input_ids) if core._bcg else None
+        out = core._forward_bcg(step, ctx, attn_metadata, input_ids, **kwargs) if core._bcg else None
         return (
             out
             if out is not None
@@ -1325,7 +1416,7 @@ class DecodeTarget:
         # An attention-DP peer of a context step (an idle rank's dummy request included) replays the same pass graphs
         # on its generation rows: the experts' collectives run at the
         # bucket's shape on every rank (stock's identity plan)
-        out = core._forward_bcg(step, ctx, attn_metadata, input_ids) if core._bcg else None
+        out = core._forward_bcg(step, ctx, attn_metadata, input_ids, **kwargs) if core._bcg else None
         return (
             out
             if out is not None
@@ -1334,12 +1425,12 @@ class DecodeTarget:
 
 
 class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
-    DecoderModelForCausalLM[ModelingV2Core, PretrainedConfig]
+    SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
     @property
     def runtime_hooks(self) -> RuntimeHooks:
-        """The built-in model's step-loop hooks without speculation (`step_hooks`)."""
-        return step_hooks(None)
+        """Step-loop hooks matching DeepseekV41ForCausalLM (speculative set when DSpark runs)."""
+        return step_hooks(getattr(self, "spec_config", None))
 
     def __init__(self, model_config: ModelConfig):
         model_config = text_model_config(model_config)
@@ -1348,9 +1439,10 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         if refused:
             raise NoTarget(f"the deepseek_v41 dep2 target does not implement: {'; '.join(refused)}")
         cfg = model_config.pretrained_config
+        assert cfg is not None
         super().__init__(
             ModelingV2Core(model_config),
-            config=model_config,
+            model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
@@ -1373,6 +1465,25 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         keyword, so without this the core never saw a recovery and a replay was never consumed: the request's next
         chunk then failed the metadata's Global-claim check."""
         refuse_image_step(kwargs.get("multimodal_params"))
+        if self.spec_worker is not None:
+            required = bool(return_context_logits)
+            if (
+                isinstance(spec_metadata, DSparkSpecMetadata)
+                and spec_metadata.gather_ids is not None
+                and spec_metadata._requires_all_context_logits is not None
+            ):
+                required = spec_metadata._requires_all_context_logits
+            kwargs["all_token_states_required"] = required
+            return super().forward(
+                attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                return_context_logits=return_context_logits,
+                spec_metadata=spec_metadata,
+                lora_params=lora_params,
+                **kwargs,
+            )
         output = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,

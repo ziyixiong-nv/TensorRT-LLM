@@ -100,7 +100,7 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
     `use_low_precision_moe_combine` does not select these: MegaMoE reads the env var `MEGAMOE_COMBINE_FORMAT`.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="EP4, one copy per expert (32 slots per rank), bf16 combine: busy, short, idle and single-row ranks",
@@ -124,6 +124,19 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
             why="EP4, replicated placement, 16e2m1xbf16 combine wire format",
             spec=dict(
                 world=4, slots=34, bucket=256, rows=_ROWS, shared=False, combine="16e2m1xbf16"
+            ),
+        ),
+        Cell(
+            why="SM107 EP4, static placement with fused shared expert and 4-bit weight scale codes",
+            spec=dict(
+                world=4,
+                slots=32,
+                bucket=256,
+                rows=_ROWS,
+                shared=True,
+                combine="bf16",
+                scale_codes=True,
+                arch=Arch.SM_107,
             ),
         ),
     )
@@ -166,6 +179,8 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         shared_intermediate_size: Optional[int] = None,
         shared_gate_up_clamp: Optional[float] = None,
         combine_output: Optional[torch.Tensor] = None,
+        fc1_scale_codes: Optional[torch.Tensor] = None,
+        fc2_scale_codes: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         n_slots, two_i, h_bytes = fc1_weight.shape
         hidden, inter = h_bytes * 2, two_i // 2
@@ -221,6 +236,11 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
             tactic_autotune=False,
             num_tokens=num_tokens,
             **shared_kwargs,
+            **(
+                {}
+                if fc1_scale_codes is None
+                else dict(fc1_scale_codes=fc1_scale_codes, fc2_scale_codes=fc2_scale_codes)
+            ),
         )
         if num_tokens == 0:
             return combine_output[:0, 0]
@@ -288,6 +308,8 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         shared_intermediate_size: Optional[int] = None,
         shared_gate_up_clamp: Optional[float] = None,
         combine_output: Optional[torch.Tensor] = None,
+        fc1_scale_codes: Optional[torch.Tensor] = None,
+        fc2_scale_codes: Optional[torch.Tensor] = None,
     ) -> None:
         # Pure-metadata guards: the kernel reads every one of these as raw pointers and sizes.
         n_slots, two_i, h_bytes = fc1_weight.shape
@@ -307,7 +329,10 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         assert topk_slots.shape == (max_tokens_per_rank, top_k), (
             "topk_slots must be the bucket buffer"
         )
-        assert topk_slots.dtype == torch.int64, "sm_103 reads int64 slot ids"
+        sm107 = torch.cuda.get_device_capability(topk_slots.device) == (10, 7)
+        assert topk_slots.dtype == (torch.int32 if sm107 else torch.int64), (
+            "sm_103 reads int64 slot ids, sm_107 int32"
+        )
         assert (
             topk_weights.shape == (max_tokens_per_rank, top_k)
             and topk_weights.dtype == torch.float32
@@ -347,6 +372,22 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
                 shared_activation,
                 shared_activation_sf,
             ), "the fused shared expert needs all six shared tensors"
+        has_codes = fc1_scale_codes is not None
+        assert has_codes == (fc2_scale_codes is not None), (
+            "fc1_scale_codes and fc2_scale_codes must be passed together"
+        )
+        if has_codes:
+            assert sm107, "4-bit weight scale codes are supported on sm_107 only"
+            assert combine_format == "bf16", "4-bit weight scale codes require the bf16 combine"
+            assert (
+                fc1_scale_codes.dtype == torch.int32
+                and fc2_scale_codes.dtype == torch.int32
+                and fc1_scale_codes.is_contiguous()
+                and fc2_scale_codes.is_contiguous()
+            ), "weight scale codes must be contiguous int32 tensors"
+            assert two_i % 128 == 0 and hidden % 256 == 0 and inter % 256 == 0
+            assert fc1_scale_codes.shape == (n_slots, two_i * hidden // 256)
+            assert fc2_scale_codes.shape == (n_slots, hidden * inter // 256)
         if combine_output is not None:
             assert (
                 combine_output.shape[1:] == (1, hidden) and combine_output.dtype == torch.bfloat16

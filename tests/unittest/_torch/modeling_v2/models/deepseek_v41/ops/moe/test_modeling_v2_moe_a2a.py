@@ -22,8 +22,8 @@ from _v41_launch import run_launcher  # noqa: E402
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability() != (10, 3),
-    reason="the moe_a2a matrix needs 2 SM103 GPUs (EP2 over NVLink)",
+    or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="the moe_a2a matrix needs 2 SM103 / SM107 GPUs (EP2 over NVLink)",
 )
 
 _LAUNCHER = Path(__file__).resolve().with_name("_moe_a2a_op_matrix.py")

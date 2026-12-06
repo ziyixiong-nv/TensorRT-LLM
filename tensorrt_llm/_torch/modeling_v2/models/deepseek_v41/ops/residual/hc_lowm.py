@@ -83,6 +83,8 @@ class HcSplitEnabled(OpWrapper):
         top = 64
         if mega_mhc is not None and cap in ((10, 0), (10, 3)):
             top = 1023 if mega_mhc else 4096
+        elif mega_mhc is not None and cap == (10, 7):
+            top = 1024
         # FORCE_DETERMINISTIC=1 keeps every boundary on the fused path (stock's pinned tactic)
         deterministic = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
         return (
@@ -102,7 +104,7 @@ class HcLamportWorkspace(OpWrapper):
     tensor-parallel sum). A setup entry: collective over the group, called once by every rank at load time, never
     under graph capture."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep: attention DP, no tensor-parallel sum",

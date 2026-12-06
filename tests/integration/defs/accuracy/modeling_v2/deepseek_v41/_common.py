@@ -56,9 +56,9 @@ from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance
 from .._env import scoped_env_overrides
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
-skip_not_sm103 = pytest.mark.skipif(
-    get_sm_version() != 103,
-    reason="the deepseek_v41 modeling_v2 targets are certified on sm_103 (GB300) only",
+skip_not_sm103_or_sm107 = pytest.mark.skipif(
+    get_sm_version() not in (103, 107),
+    reason="the deepseek_v41 modeling_v2 targets run on sm_103 (GB300) and sm_107 (VR200)",
 )
 
 _SCORES_FILTER = {"scores_filter": "exact_match,flexible-extract"}

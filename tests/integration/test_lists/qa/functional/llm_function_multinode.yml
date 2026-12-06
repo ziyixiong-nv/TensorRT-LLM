@@ -78,6 +78,11 @@ tests:
   - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep8-no_spec] TIMEOUT (120)
     launch:
       world_size: 8
+  # ModelingV2 DeepSeek-V4.1-Flash dep at 16 ranks over four trays, attention DP + EP16.
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep16-dspark] TIMEOUT (120)
+    launch:
+      nodes: 4
+      world_size: 16
   # ModelingV2 DeepSeek-V4.1-Flash dep at 32 ranks: 32 GB300 GPUs (SM103) over eight trays, attention DP + EP32.
   - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep32-dspark] TIMEOUT (120)
     launch:

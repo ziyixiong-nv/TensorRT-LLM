@@ -74,8 +74,9 @@ def _say(msg: str) -> None:
 
 def _rand_nvfp4(gen, n: int, k: int):
     codes = torch.randint(0, 16, (n, k), dtype=torch.uint8, device=DEV, generator=gen)
-    exps = torch.randint(-3, 1, (n, k // 16), device=DEV, generator=gen, dtype=torch.int32).float()
-    sf = torch.exp2(exps).to(torch.float8_e4m3fn)
+    # Pair-equal power-of-two scales (4 octaves): valid for both plain E4M3 and SM107 4-bit scale codes.
+    exps = torch.randint(-3, 1, (n, k // 32), device=DEV, generator=gen, dtype=torch.int32).float()
+    sf = torch.exp2(exps).repeat_interleave(2, dim=-1).to(torch.float8_e4m3fn)
     packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
     return packed, sf, codes
 
@@ -261,13 +262,33 @@ def within(value: torch.Tensor, ref: torch.Tensor) -> float:
 class Layer:
     """One MoE layer's state: what a target's module holds, built from the entries."""
 
-    def __init__(self, assignments: List[int], shared, combine_format: str, ep_group):
+    def __init__(
+        self,
+        assignments: List[int],
+        shared,
+        combine_format: str,
+        ep_group,
+        scale_codes: bool = False,
+    ):
         self.assignments = list(assignments)
         self.local = len(assignments) // WORLD
         self.combine_format = combine_format
         self.shared = shared
         stacks = build_stacks(self.assignments, RANK, self.local)
         self.stacks = stacks
+        self.scale_codes = None
+        if scale_codes:
+            from tensorrt_llm._torch.moe.fused_moe.mega_moe import weight_scale_codes as wsc
+
+            fc1 = wsc.encode(wsc.unblock_scales(stacks["fc1_sf"], 2 * INTER, HIDDEN // 16))
+            fc2 = wsc.encode(wsc.unblock_scales(stacks["fc2_sf"], HIDDEN, INTER // 16))
+            assert fc1 is not None and fc2 is not None, "pair-equal power-of-two scales must encode"
+            self.scale_codes = dict(
+                fc1=fc1[0].contiguous(),
+                fc2=fc2[0].contiguous(),
+                fc1_alpha=wsc.fold_base(stacks["scalars"]["fc1_alpha"], fc1[1]).contiguous(),
+                fc2_alpha=wsc.fold_base(stacks["scalars"]["fc2_alpha"], fc2[1]).contiguous(),
+            )
         self.table = M["slots"].megamoe_slot_table(self.assignments, EXPERTS, RANK, DEV)
         self.shared_bytes, _ = M["ws"].megamoe_shared_workspace_bytes(
             world_size=WORLD,
@@ -346,6 +367,13 @@ class Layer:
                 shared_gate_up_clamp=s["gate_up_clamp"],
             )
         sc = self.stacks["scalars"]
+        fc1_alpha, fc2_alpha = sc["fc1_alpha"], sc["fc2_alpha"]
+        if self.scale_codes is not None:
+            fc1_alpha, fc2_alpha = self.scale_codes["fc1_alpha"], self.scale_codes["fc2_alpha"]
+            kwargs.update(
+                fc1_scale_codes=self.scale_codes["fc1"],
+                fc2_scale_codes=self.scale_codes["fc2"],
+            )
         op = M["op"].cute_dsl_megamoe_nvfp4
         args = (
             r.activation,
@@ -356,8 +384,8 @@ class Layer:
             self.stacks["fc1_sf"],
             self.stacks["fc2"],
             self.stacks["fc2_sf"],
-            sc["fc1_alpha"],
-            sc["fc2_alpha"],
+            fc1_alpha,
+            fc2_alpha,
             sc["fc1_norm_const"],
             r.shared_workspace,
             r.peer_offsets,
@@ -375,7 +403,15 @@ class Layer:
             *args, **options
         )  # the guard `validating` interposes in the single-process tests
         DRIVEN.add(
-            (WORLD, bucket, tuple(rows), self.local, self.shared is not None, self.combine_format)
+            (
+                WORLD,
+                bucket,
+                tuple(rows),
+                self.local,
+                self.shared is not None,
+                self.combine_format,
+                self.scale_codes is not None,
+            )
         )
         return op(*args, **options)
 
@@ -628,10 +664,60 @@ def check_low_precision_combine_formats():
 # Graph captures go last: once a graph has captured a (local, shared) workspace pairing, the op refuses
 # any later eager first-launch (barrier-reset fence) on that shared workspace, and every variant here
 # shares the same symmetric buffers. So every eager variant is launched before the first capture.
+@check
+def check_weight_scale_codes_sm107():
+    """SM107 4-bit exponent-offset scale codes: bit-identical to plain E4M3 scales with fused shared expert."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        return
+    shared, real = STATE["shared_ref"]
+    x, ids, w = STATE["x"], STATE["ids"], STATE["w"]
+    plain_layer = Layer(ASSIGN_ONE, shared, "bf16", STATE["group"], scale_codes=False)
+    coded_layer = Layer(ASSIGN_ONE, shared, "bf16", STATE["group"], scale_codes=True)
+    plain = plain_layer.forward(x, ids, w, ROWS).clone()
+    coded = coded_layer.forward(x, ids, w, ROWS).clone()
+    torch.cuda.synchronize()
+    ref = reference(x, ids, w, plain_layer, True, real)
+    same = plain.shape == coded.shape and torch.equal(
+        plain.contiguous().view(torch.uint8), coded.contiguous().view(torch.uint8)
+    )
+    _all_ok(same and _compare(coded, ref, "sm107 scale codes"), "sm107 weight scale codes")
+    # Guard check: passing only one of fc1_scale_codes / fc2_scale_codes must be refused.
+    sc = coded_layer.stacks["scalars"]
+    r = coded_layer.regions
+    refused = False
+    try:
+        M["op"].cute_dsl_megamoe_nvfp4.is_valid(
+            r.activation,
+            r.activation_sf,
+            coded_layer.idx,
+            r.topk_weights,
+            coded_layer.stacks["fc1"],
+            coded_layer.stacks["fc1_sf"],
+            coded_layer.stacks["fc2"],
+            coded_layer.stacks["fc2_sf"],
+            sc["fc1_alpha"],
+            sc["fc2_alpha"],
+            sc["fc1_norm_const"],
+            r.shared_workspace,
+            r.peer_offsets,
+            world_size=WORLD,
+            local_rank=RANK,
+            max_tokens_per_rank=MAX_T,
+            num_tokens=x.shape[0],
+            gate_up_clamp=CLAMP,
+            combine_format="bf16",
+            fc1_scale_codes=coded_layer.scale_codes["fc1"],
+        )
+    except AssertionError as error:
+        refused = "passed together" in str(error)
+    _all_ok(refused, "single weight scale code tensor must be refused")
+
+
 _ORDER = [
     "check_one_copy_routed_matches_reference",
     "check_replicated_placement_matches_one_copy",
     "check_fused_shared_expert",
+    "check_weight_scale_codes_sm107",
     "check_low_precision_combine_formats",
     "check_permuted_placement_and_inplace_rewrite_under_graph",
 ]
@@ -686,6 +772,9 @@ def _run_one_rank() -> int:
             sys.stderr.flush()
             comm.Abort(1)
     comm.Barrier()
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
+
+    cur_arch = Arch.SM_107 if torch.cuda.get_device_capability() == (10, 7) else Arch.SM_103
     declared = {
         (
             c.spec["world"],
@@ -694,8 +783,10 @@ def _run_one_rank() -> int:
             c.spec["slots"],
             c.spec["shared"],
             c.spec["combine"],
+            c.spec.get("scale_codes", False),
         )
         for c in cute_dsl_megamoe_nvfp4.CuteDslMegaMoeNvfp4.CELLS
+        if c.spec.get("arch") in (None, cur_arch)
     }
     assert declared <= DRIVEN, (
         f"cells of CuteDslMegaMoeNvfp4.CELLS the matrix never launched: {sorted(declared - DRIVEN, key=str)}"

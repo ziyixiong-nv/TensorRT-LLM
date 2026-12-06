@@ -75,10 +75,14 @@ class PassLive:
     ctx: object = None
     engram_ids: Optional[torch.Tensor] = None
     counts: Optional[list] = None
+    spec_metadata: object = None
+    capture_rows: Optional[torch.Tensor] = None
+    captures: Optional[frozenset] = None
 
     def clear(self) -> None:
         """Nothing is live between replays (and during the warm runs and captures)."""
         self.rows, self.ctx, self.engram_ids, self.counts = 0, None, None, None
+        self.spec_metadata = self.capture_rows = None
 
 
 class PassGraphPool:
@@ -169,11 +173,21 @@ class _PassGraph:
         return tuple(t.new_zeros((largest, *t.shape[1:])) for t in live_inputs)
 
     def replay(
-        self, bucket: int, live_inputs: Sequence[torch.Tensor], rows: int, ctx, engram_ids, counts
+        self,
+        bucket: int,
+        live_inputs: Sequence[torch.Tensor],
+        rows: int,
+        ctx,
+        engram_ids,
+        counts,
+        spec_metadata=None,
+        capture_rows: Optional[torch.Tensor] = None,
+        captures: Optional[frozenset] = None,
     ):
-        """Copy the live inputs into the bucket's static inputs and replay its graph with the eager breaks reading this
-        rank's `rows` live rows; returns the outputs' first `rows` rows, views of the pool valid until the graph that
-        wrote them replays again (or the other pass replays)."""
+        """Copy live inputs and replay the bucket's breakable graph."""
+        if self._graphs and self.live.captures != (captures or None):
+            self.reset()
+        self.live.captures = captures or None
         if not self._graphs:
             if (
                 self.inputs_from_pass
@@ -186,6 +200,7 @@ class _PassGraph:
         self._live_rows.fill_(rows)
         live = self.live
         live.rows, live.ctx, live.engram_ids, live.counts = rows, ctx, engram_ids, counts
+        live.spec_metadata, live.capture_rows = spec_metadata, capture_rows
         try:
             with enable_breakable_cuda_graph():
                 self._graphs[bucket].graph.replay()

@@ -140,12 +140,13 @@ def test_stage_inputs_cells(cell, certifying):  # noqa: F811
     weights = torch.rand(n, TOP_K, device=DEV, generator=g)
     x = torch.randint(0, 256, (n, HIDDEN // 2), device=DEV, generator=g, dtype=torch.uint8)
     xsf = torch.randint(0, 256, (n, HIDDEN // 16), device=DEV, generator=g, dtype=torch.uint8)
-    idx = torch.full((max_t, TOP_K), 12345, dtype=torch.int64, device=DEV)
+    idx_dtype = torch.int32 if torch.cuda.get_device_capability() == (10, 7) else torch.int64
+    idx = torch.full((max_t, TOP_K), 12345, dtype=idx_dtype, device=DEV)
     w = torch.full((max_t, TOP_K), 9.0, dtype=torch.float32, device=DEV)
     act = torch.full((max_t, HIDDEN // 2), 0x77, dtype=torch.uint8, device=DEV)
     sf = torch.full((max_t, HIDDEN // 16), 0x66, dtype=torch.uint8, device=DEV)
     megamoe_stage_inputs(slots, weights, idx, w, x, xsf, act, sf)
-    ref_idx, ref_w = megamoe_stage_inputs.reference(slots, weights, max_t)
+    ref_idx, ref_w = megamoe_stage_inputs.reference(slots, weights, max_t, idx_dtype=idx_dtype)
     assert torch.equal(idx, ref_idx) and torch.equal(w, ref_w)
     assert torch.equal(act[:n], x) and torch.equal(sf[:n], xsf)
     assert (act[n:] == 0x77).all() and (sf[n:] == 0x66).all(), (
@@ -170,7 +171,7 @@ def test_routing_only_form():
 )
 def test_token_buckets_cells(cell, certifying):  # noqa: F811
     certifying(megamoe_token_buckets)
-    args = (cell.spec["max_num_tokens"], 103)
+    args = (cell.spec["max_num_tokens"], cell.spec.get("sm_version", 103))
     assert megamoe_token_buckets(*args) == list(cell.spec["expected"])
     assert megamoe_token_buckets.reference(*args) == list(cell.spec["expected"])
 
@@ -178,8 +179,9 @@ def test_token_buckets_cells(cell, certifying):  # noqa: F811
 def test_the_ladder_matches_the_engines():
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoECuteDsl
 
-    for n in (1, 150, 1280, 5000):
-        assert megamoe_token_buckets(n, 103) == MegaMoECuteDsl._resolve_maxt_buckets(n)
+    sm = 107 if torch.cuda.get_device_capability() == (10, 7) else 103
+    for n in (1, 150, 528, 1280, 5000):
+        assert megamoe_token_buckets(n, sm) == MegaMoECuteDsl._resolve_maxt_buckets(n)
 
 
 def test_pick_bucket_is_the_smallest_fit_and_raises_past_the_top():

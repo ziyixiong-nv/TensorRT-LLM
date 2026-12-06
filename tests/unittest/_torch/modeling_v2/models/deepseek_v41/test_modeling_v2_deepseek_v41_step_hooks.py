@@ -13,8 +13,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import (
     STEP_HOOKS,
     step_hooks,
 )
-from tensorrt_llm._torch.models import modeling_deepseekv4 as builtin
+from tensorrt_llm._torch.models import modeling_deepseekv41 as builtin_v41
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+from tensorrt_llm._utils import is_sm_100f
 
 pytestmark = pytest.mark.cpu_only
 
@@ -30,10 +31,17 @@ _TARGETS = {
 
 
 def test_hooks_are_the_builtin_models():
-    assert STEP_HOOKS == builtin._DEEPSEEK_V4_RUNTIME_HOOKS
-    assert SPEC_STEP_HOOKS == builtin._DEEPSEEK_V4_SPEC_RUNTIME_HOOKS
-    assert step_hooks(None) is STEP_HOOKS
-    assert step_hooks(object()) is SPEC_STEP_HOOKS
+    import dataclasses
+
+    steady = is_sm_100f()
+    expected_base = dataclasses.replace(STEP_HOOKS, steady_decode_prepare=steady, pack_spec_rng_uploads=steady)
+    expected_spec = dataclasses.replace(SPEC_STEP_HOOKS, steady_decode_prepare=steady, pack_spec_rng_uploads=steady)
+    assert step_hooks(None) == expected_base
+    assert step_hooks(object()) == expected_spec
+    for spec in (None, object()):
+        stub = object.__new__(builtin_v41.DeepseekV41ForCausalLM)
+        stub.spec_config = spec
+        assert step_hooks(spec) == stub.runtime_hooks
 
 
 @pytest.mark.parametrize("name", sorted(_TARGETS))
@@ -41,9 +49,7 @@ def test_hooks_are_the_builtin_models():
 def test_target_declares_the_builtin_hooks(name, spec):
     module, cls_name = _TARGETS[name]
     cls = getattr(importlib.import_module(f"{_PKG}.{module}.modeling"), cls_name)
-    # The property reads only `spec_config`; a bare stand-in avoids building the model.
     stub = SimpleNamespace(spec_config=object() if spec else None)
     hooks = cls.runtime_hooks.fget(stub)
-    expected = SPEC_STEP_HOOKS if spec and name != "dep2" else STEP_HOOKS
-    assert hooks == expected
+    assert hooks == step_hooks(stub.spec_config)
     assert runtime_hooks_of(SimpleNamespace(runtime_hooks=hooks)) is hooks

@@ -26,8 +26,9 @@ from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
 from .limits import dep2_refused, dep_refused, tep8_refused
 
 # sm is part of a target's identity, not a knob: the targets' kernels and their
-# tactics are measured on GB300 only.
+# tactics are measured on GB300 (sm_103) and VR200 (sm_107).
 _SM = (10, 3)
+_SMS = (_SM, (10, 7))
 
 # (num_hidden_layers, hidden_size, n_routed_experts, q_lora_rank) of
 # DeepSeek-V4.1-Flash. q_lora_rank is in the shape because it changes the
@@ -90,10 +91,10 @@ def route(
     mapping = model_config.mapping
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
 
-    if compute_capability != _SM:
+    if tuple(compute_capability) not in _SMS:
         raise NoTarget(
             f"compute capability {compute_capability}; the deepseek_v41 targets are written "
-            f"for sm{_SM[0]}{_SM[1]} (GB300)"
+            f"for sm{_SM[0]}{_SM[1]} (GB300) and sm107 (VR200)"
         )
 
     shape = (
@@ -191,8 +192,8 @@ def route(
     # deployment: every engine setting it does not implement is a reason, and ``NoTarget`` names them all.
     if mapping.world_size == 2 and adp:
         # dep2: the context role. Attention replicated on each of two ranks, experts split two ways.
-        name, refused = "dep2", dep2_refused(model_config, llm_args)
-    elif adp and mapping.world_size in (8, 32):
+        name, refused = "dep2", dep2_refused(model_config, llm_args, compute_capability=compute_capability)
+    elif adp and mapping.world_size in (8, 16, 32):
         # dep: the generation role at 8 or 32 ranks (deployed at batch 320 and 25). One attention-DP target serves
         # both worlds (its code derives the split from the mapping). It drives DSpark through the engine's one-model
         # draft worker, or nothing, and runs the lm_head split across the attention-DP ranks when the engine is asked
@@ -211,7 +212,7 @@ def route(
     else:
         raise NoTarget(
             f"parallel layout {split}; the deepseek_v41 targets are dep2 (2 ranks, attention DP, "
-            "moe ep2: the context role), dep (8 or 32 ranks, attention DP, moe ep = world "
+            "moe ep2: the context role), dep (8, 16 or 32 ranks, attention DP, moe ep = world "
             "size: the generation role) and tep8 (8 ranks, tensor-parallel attention without attention "
             "DP, moe tp4 x ep2: the generation role)"
         )

@@ -119,6 +119,11 @@ def _route_launch(
     local = None if dynamic_ep is not None else (local_first, local_count)
     local_start, num_local = rq._local_range(local, experts)
     rq._check_dynamic_ep(dynamic_ep, local, True)
+    late = rq._late(n, True)
+    if late and dynamic_ep is not None:
+        raise ValueError(
+            f"dynamic expert parallelism takes routing tables up to {ROUTING_TABLES_MAX_TOKENS} tokens"
+        )
     if not routing_tables_fit(n, num_local, experts) or not set(tiles) <= set(ROUTING_TABLE_TILES):
         raise ValueError(
             f"no routing tables for {n} tokens over {num_local} experts, tiles {tiles}"
@@ -129,6 +134,7 @@ def _route_launch(
     weights = torch.empty((n, top_k), dtype=torch.bfloat16, device=dev)
     tables = _tables(n, top_k, num_local, experts, tiles, dev)
     one = route_one.applies(n, experts, top_k, tiles)
+    done = rq._late_done(selection_bias) if late else None
     if x is None:
         if one and route_one.route_one(
             logits,
@@ -147,9 +153,10 @@ def _route_launch(
         if n > 0:
             rq._compile(
                 experts, top_k, routed_scaling_factor, hidden, torch.bfloat16, tiles, quant=False, num_local=num_local,
-                pdl=rq.TRTLLM_ENABLE_PDL, cta_scoring=rq._cta_scoring(n, experts), dynamic_ep=dynamic_ep or (0, 0),
+                pdl=rq.TRTLLM_ENABLE_PDL, cta_scoring=late or rq._cta_scoring(n, experts),
+                dynamic_ep=dynamic_ep or (0, 0), late_tables=late,
             )(logits, selection_bias, None, None, ids, weights, None, None, tables, local_start,
-              None, None, None, None, None, None, 0, None, None, None)  # fmt: skip
+              None, None, None, None, None, None, 0, None, None, None, done)  # fmt: skip
         return ids, weights, tables
     hidden = x.shape[1]
     x_fp4 = torch.empty((n, hidden // 8), dtype=torch.int32, device=dev)
@@ -176,9 +183,10 @@ def _route_launch(
         rq._compile(
             experts, top_k, routed_scaling_factor, hidden, torch.bfloat16, tiles, None, False, False, False, False,
             False,
-            num_local=num_local, cta_scoring=rq._cta_scoring(n, experts), splits=1, dynamic_ep=dynamic_ep or (0, 0),
+            num_local=num_local, cta_scoring=late or rq._cta_scoring(n, experts), splits=1,
+            dynamic_ep=dynamic_ep or (0, 0), late_tables=late,
         )(logits, selection_bias, x, global_scale.view(1), ids, weights, x_fp4, x_sf, tables, local_start,
-          None, None, None, None, None, None, 0, None, None, None)  # fmt: skip
+          None, None, None, None, None, None, 0, None, None, None, done)  # fmt: skip
     return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
 
 

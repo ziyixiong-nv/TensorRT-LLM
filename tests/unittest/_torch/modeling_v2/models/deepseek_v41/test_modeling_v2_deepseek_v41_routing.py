@@ -36,6 +36,8 @@ pytestmark = pytest.mark.cpu_only
 
 _DUMMY_MODEL = "/tmp/dummy_model"
 _DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_EMBEDDED_DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_EMBEDDED_DSPARK.__dict__["draft_is_embedded_in_target"] = True
 _DEP2_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
@@ -209,8 +211,22 @@ CASES = [
     _case("dep2-without-adp", "dep2", "attention_dp=False", mapping=dict(enable_attention_dp=False)),
     _case("tep8-with-adp", "tep8", "attention_dp=True", spec=None, mapping=dict(enable_attention_dp=True)),
     _case("dep8-moe-tp2-ep4", "dep8", "moe_ep=4", spec=None, mapping=dict(moe_ep_size=4, moe_tp_size=2)),
-    _case("dep16", "dep8", "world_size=16", spec=None, mapping=dict(world_size=16, tp_size=16, moe_ep_size=16)),
-    _case("ctx-with-dspark", "dep2", "DSPARK.*context role", spec=_DSPARK),
+    _case(
+        "dep16-dspark",
+        "dep8",
+        modes=("unset", "auto", "require"),
+        mapping=dict(world_size=16, tp_size=16, moe_ep_size=16),
+    ),
+    _case("dep16-sm107", "dep8", sm=(10, 7), mapping=dict(world_size=16, tp_size=16, moe_ep_size=16)),
+    _case("dep2-sm107", "dep2", sm=(10, 7)),
+    _case("dep2-cutedsl-fc12-sm107", "dep2", sm=(10, 7), args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("dep2-cutedsl-fc12-sm103", "dep2", "moe_config.backend CUTEDSL_FC12", sm=(10, 3),
+          args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("dep2-embedded-dspark", "dep2", sm=(10, 7), spec=_EMBEDDED_DSPARK),
+    _case("dep2-load-balancer", "dep2", "moe_config.load_balancer",
+          args=dict(moe_config={"backend": "CUTEDSL", "load_balancer": {"num_slots": 384}})),
+    _case("tep8-sm107", "tep8", sm=(10, 7)),
+    _case("ctx-with-dspark-non-embedded", "dep2", "not embedded", spec=_DSPARK),
     _case("mtp", "tep8", "MTP.*DSpark", spec=MTPDecodingConfig(max_draft_len=3)),
     _case("14-drafts-overrun-the-engram-ring", "tep8", "14 draft tokens per step",
           spec=DSparkDecodingConfig(max_draft_len=14)),
@@ -336,3 +352,31 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+def test_route_uses_passed_compute_capability(monkeypatch):
+    """route() must inspect its compute_capability argument, not the host GPU."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.routing import route
+
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    case = dict(
+        layout="dep2",
+        mapping={},
+        spec=_KEEP,
+        pretrained=_config,
+        model={},
+        args=dict(moe_config={"backend": "CUTEDSL_FC12"}),
+        fields={},
+    )
+    cfg = _model_config(case)
+    llm_args = _llm_args("require", case)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    assert _qualified(route(cfg, llm_args, (10, 7))) == _DEP2_TARGET
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    with pytest.raises(NoTarget, match="moe_config.backend CUTEDSL_FC12"):
+        route(cfg, llm_args, (10, 3))
