@@ -293,8 +293,13 @@ __device__ __forceinline__ void tmemLoad32dp32b32x(uint32_t tmemStart, void* dat
     { cute::SM100_TMEM_LOAD_32dp32b32x::copy(tmemStart, d[Is]...); }(cute::make_index_sequence<32>{});
 }
 
-// tcgen05.ld.red exists on SM103 only; the SM100-family build of the kernels does without it.
+// tcgen05.ld.red exists on SM103 and SM107a; keep SM103-specific gating separate from SM107 opt-in.
 #if defined(__CUDA_ARCH_FEAT_SM103_ALL) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1030)
+#define CSA2_SPARSE_DECODE_SM103 1
+#define CSA2_SPARSE_DECODE_TMEM_LOAD_MAX 1
+#elif defined(CSA2_OPT_LDRED) && CSA2_OPT_LDRED                                                                        \
+    && (defined(__CUDA_ARCH_FEAT_SM107_ALL) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1070)     \
+        || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1070))
 #define CSA2_SPARSE_DECODE_TMEM_LOAD_MAX 1
 #endif
 

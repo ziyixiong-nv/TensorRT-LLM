@@ -63,6 +63,12 @@
 //   WG2  dequant (raw -> BF16)     WG3  Q loader (TMA -> smem -> regs -> TMEM) and output epilogue
 // Token transitions do not drain the pipeline. P has two TMEM buffers and S two smem buffers; the softmax exchanges the
 // dual-GEMM partial logits in two rounds through S, and PV-hi of block g is queued behind QK^T of block g + 1.
+// The next token's PV waits for the epilogue to free O: in the SM100-family build the MXFP8 epilogue of a non-last token
+// is one rolled loop over the 8 32-column O chunks (O-lo is free once chunk 3 is read, O-hi once chunk 7 is), whose small
+// code footprint stays in the instruction cache beside the other roles; the token's RoPE row is staged in shared memory
+// while its Q loads. On SM107 (576 TMEM columns) Q channels [0, 256) of odd tokens live in the spare columns [512, 576),
+// so the next token's first QK^T half is issued without waiting for the previous token's last QK^T to complete. With E4M3 Q
+// on SM107 the host launches a second instance with four K/V buffers in the oversized shared-memory mode (kv4::).
 
 #pragma once
 
@@ -82,17 +88,184 @@
 // The kernels use tcgen05, TMA gather4 and the native FP4/FP8 conversions of the SM100 family. Other targets (and
 // placeholder builds) compile a trapping body; the host side rejects unsupported devices before launching.
 #if defined(__CUDA_ARCH__)
-#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL)                                         \
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM107_ALL) \
     || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__)                                                                         \
-        && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1000 || __CUDA_ARCH_FAMILY_SPECIFIC__ == 1030))
+        && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1000 || __CUDA_ARCH_FAMILY_SPECIFIC__ == 1030                             \
+            || __CUDA_ARCH_FAMILY_SPECIFIC__ == 1070))                                                                 \
+    || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1070)                                             \
+    || (__CUDA_ARCH__ == 1070)
 #define CSA2_SPARSE_DECODE_ARCH_SUPPORTED 1
 #endif
+#endif
+
+#ifndef CSA2_OPT_LDRED
+#define CSA2_OPT_LDRED 0
+#endif
+#ifndef CSA2_OPT_SLIM
+#define CSA2_OPT_SLIM 0
+#endif
+#ifndef CSA2_OPT_STRIPE
+#define CSA2_OPT_STRIPE 1
+#endif
+#ifndef CSA2_OPT_PREF
+#define CSA2_OPT_PREF 0
+#endif
+#ifndef CSA2_OPT_STNA
+#define CSA2_OPT_STNA 1
+#endif
+#ifndef CSA2_OPT_EPIPIPE
+#define CSA2_OPT_EPIPIPE 1
+#endif
+#ifndef CSA2_OPT_QOPT
+#define CSA2_OPT_QOPT 0
+#endif
+#ifndef CSA2_OPT_EVICT
+#define CSA2_OPT_EVICT 2
+#endif
+#ifndef CSA2_OPT_SCHED
+#define CSA2_OPT_SCHED 0
+#endif
+#ifndef CSA2_OPT_MID_SLIM
+#define CSA2_OPT_MID_SLIM 1
+#endif
+#ifndef CSA2_OPT_BF16MUL
+#define CSA2_OPT_BF16MUL 0
+#endif
+#ifndef CSA2_CANON_JITTER
+#define CSA2_CANON_JITTER 0
+#endif
+#ifndef CSA2_SWA128_ENABLE
+#define CSA2_SWA128_ENABLE 1
+#endif
+#ifndef CSA2_SWA128_KVBUFS
+#define CSA2_SWA128_KVBUFS 4
+#endif
+#ifndef CSA2_SWA128_MODE
+#define CSA2_SWA128_MODE 1
+#endif
+#ifndef CSA2_SWA128_STNA
+#define CSA2_SWA128_STNA 1
+#endif
+#ifndef CSA2_SWA128_USE_MID
+#define CSA2_SWA128_USE_MID 0
+#endif
+#ifndef CSA2_SWA128_STRIPE
+#define CSA2_SWA128_STRIPE CSA2_OPT_STRIPE
+#endif
+#ifndef CSA2_SWA128_EVICT
+#define CSA2_SWA128_EVICT CSA2_OPT_EVICT
+#endif
+
+// r2hi-dk-ap lab switches of the SM107 E4M3 instances (compile time):
+//   CSA2_AP_SBUFS: S (bf16 P) shared-memory buffers of the kv4:: instance (2 = the canonical kernel)
+//   CSA2_AP_DEFER: kv4:: blocks whose PV-hi may wait for the previous token's O-hi while their PV-lo proceeds (0 = off)
+//   CSA2_AP_Q1:    kv4:: / kv4mid:: E4M3 Q in one 32 KB TMA round, RoPE row staged under it (default 1 since
+//                  r2hi-dk-f8 11-26; 0 = four 8 KB rounds)
+//   R2DK_STAMPS:   2 = light clock64 stamps of the MMA issuers, the softmax and the dequant loop tops (lab only)
+#ifndef CSA2_AP_SBUFS
+#define CSA2_AP_SBUFS 2
+#endif
+#ifndef CSA2_AP_DEFER
+#define CSA2_AP_DEFER 0
+#endif
+#ifndef CSA2_AP_Q1
+#define CSA2_AP_Q1 1
+#endif
+#ifndef R2DK_STAMPS
+#define R2DK_STAMPS 0
+#endif
+// r2hi-dk-f8 (11-26):
+//   CSA2_EPI_SPLIT: kv4:: the MXFP8 epilogue of the CTA's last whole token split over the softmax warpgroup (O columns
+//                   [0, 128)) and the I/O warpgroup ([128, 256)), as kv4mid:: does (default 1; bitwise)
+//   CSA2_LAB_NOLAST / CSA2_LAB_EPCNM: lab timing probes, WRONG outputs: skip the last whole token's MXFP8 epilogue /
+//                   skip the arithmetic and stores of the non-last MXFP8 epilogues (TMEM loads and O frees kept)
+#ifndef CSA2_EPI_SPLIT
+#define CSA2_EPI_SPLIT 1
+#endif
+#ifndef CSA2_LAB_NOLAST
+#define CSA2_LAB_NOLAST 0
+#endif
+#ifndef CSA2_LAB_EPCNM
+#define CSA2_LAB_EPCNM 0
+#endif
+// R2DK_PDL_CONTROL=1: the Q loader / epilogue warpgroup skips its grid-dependency wait (must-fail control of the PDL
+// early-release test only; never a real build).
+#ifndef R2DK_PDL_CONTROL
+#define R2DK_PDL_CONTROL 0
 #endif
 
 TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels::csa2SparseDecode
 {
+
+#if R2DK_STAMPS
+// clock64 stamps into r2dkStampBuf[cta][event][index] (index = the CTA's block counter g or item k, < kR2dkMaxIdx).
+__constant__ unsigned long long* r2dkStampBuf = nullptr;
+constexpr int kR2dkMaxIdx = 128;
+constexpr int kR2dkEvents = 48;
+
+enum R2dkEvent : int
+{
+    kB_DQ_TOP = 2,   // dequant: loop top (before the raw-row wait)
+    kB_DQ_RAW = 3,   // dequant: raw rows landed
+    kB_QK_TOP = 8,   // QK^T issuer: loop top
+    kB_QK_Q = 9,     // QK^T issuer: Q (lo) ready
+    kB_QK_PF = 10,   // QK^T issuer: P buffer free
+    kB_QK_LO = 11,   // QK^T issuer: QK^T lo issued
+    kB_QK_HI = 12,   // QK^T issuer: QK^T hi issued
+    kB_SM_TOP = 13,  // softmax: loop top
+    kB_SM_P = 14,    // softmax: P loaded (QK^T done)
+    kB_SM_X = 15,    // softmax: S buffer free
+    kB_SM_DONE = 16, // softmax: so_ready arrived
+    kB_PV_TOP = 17,  // PV issuer: loop top
+    kB_PV_SO = 18,   // PV issuer: S ready
+    kB_PV_LO = 19,   // PV issuer: PV-lo issued
+    kB_PV_QH = 20,   // PV issuer: before the O-hi hand-off of the block (QK^T hi of the next block issued)
+    kB_PV_HI = 21,   // PV issuer: PV-hi of the block issued
+    kB_QK_QH = 26,   // QK^T issuer: Q hi ready
+    kB_PV_DEF = 27,  // PV issuer: PV-hi of the block deferred behind O-hi
+    kI_SMLI = 40,    // softmax: row sums exchanged (item end)
+    kI_SMEND = 41,   // softmax: stats_ready arrived
+    kC_GT = 46,      // [0] globaltimer at start, [1] at end
+    kC_CK = 47,      // [0] clock64 at start, [1] at end
+};
+
+__device__ __forceinline__ void r2dkStamp(int ev, int idx)
+{
+    unsigned long long* const buf = r2dkStampBuf;
+    if (buf != nullptr && idx >= 0 && idx < kR2dkMaxIdx)
+    {
+        buf[((size_t) blockIdx.y * kR2dkEvents + ev) * kR2dkMaxIdx + idx] = clock64();
+    }
+}
+
+__device__ __forceinline__ void r2dkStampGlobal(int idx)
+{
+    unsigned long long* const buf = r2dkStampBuf;
+    if (buf != nullptr)
+    {
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        buf[((size_t) blockIdx.y * kR2dkEvents + kC_GT) * kR2dkMaxIdx + idx] = t;
+        buf[((size_t) blockIdx.y * kR2dkEvents + kC_CK) * kR2dkMaxIdx + idx] = clock64();
+    }
+}
+
+#define R2DK_ST(cond, ev, idx)                                                                                         \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (cond)                                                                                                      \
+        {                                                                                                              \
+            r2dkStamp(ev, idx);                                                                                        \
+        }                                                                                                              \
+    } while (0)
+#else
+#define R2DK_ST(cond, ev, idx)                                                                                         \
+    do                                                                                                                 \
+    {                                                                                                                  \
+    } while (0)
+#endif
 
 //! Upper bound on the CTAs sharing one split token: the most parts makeSchedule may cut one token into.
 constexpr int kMaxCombineSplits = 8;
@@ -106,11 +279,13 @@ struct KernelParams
     int64_t stride_swa_idx;
     int swa_topk;
     int64_t swa_rows;
+    uint8_t const* swa_pool;
 
     int32_t const* main_indices;
     int64_t stride_main_idx;
     int main_topk;
     int64_t main_rows;
+    uint8_t const* main_pool;
 
     // Logical main selections (main_page_table != nullptr).
     int32_t const* main_page_table;
@@ -151,6 +326,10 @@ struct KernelParams
     uint64_t magic_rem_ctas;   // d = max(rem_ctas, 1)
     uint64_t magic_rem_blocks; // d = max(remainder tokens * blocks per token, 1)
     uint64_t magic_nb;         // d = blocks per token
+    // SM107 (576 TMEM columns): odd items keep their Q channels [0, 256) in the spare columns [512, 576), so the Q loader
+    // stores an item's first Q half before the previous item's last QK^T has completed.
+    int qlo_spare;
+        int combine_early;
 };
 
 using namespace cute;
@@ -246,17 +425,74 @@ __device__ __forceinline__ void fenceProxyAsyncSmem()
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
 }
 
+//! Whether the phase of `bar` with parity `phase` has completed (non-blocking, acquire).
+__device__ __forceinline__ bool mbarTestWait(transac_bar_t& bar, uint32_t phase)
+{
+    uint32_t done;
+    asm volatile(
+        "{\n.reg .pred p;\nmbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+        : "=r"(done)
+        : "r"(cute::cast_smem_ptr_to_uint(&bar)), "r"(phase)
+        : "memory");
+    return done != 0;
+}
+
+//! As mbarTestWait, suspending the thread for up to about suspendNs while the phase is incomplete.
+__device__ __forceinline__ bool mbarTryWait(transac_bar_t& bar, uint32_t phase, uint32_t suspendNs)
+{
+    uint32_t done;
+    asm volatile(
+        "{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, %3;\nselp.u32 %0, 1, 0, p;\n}\n"
+        : "=r"(done)
+        : "r"(cute::cast_smem_ptr_to_uint(&bar)), "r"(phase), "r"(suspendNs)
+        : "memory");
+    return done != 0;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // MXFP8 output: projection.inverse_rope_mxfp8 of the BF16 output, bit for bit
 // ---------------------------------------------------------------------------------------------------------------
 
 constexpr int kHeadsPerGroup = kNumHeads / kOutputGroups;
 
+#if defined(CSA2_SPARSE_DECODE_SM103)
+constexpr bool kIsSm103 = true;
+#else
+constexpr bool kIsSm103 = false;
+#endif
+
 #if defined(CSA2_SPARSE_DECODE_TMEM_LOAD_MAX)
 constexpr bool kTmemLoadMax = true; // O blocks come out of TMEM with their maximum magnitude
 #else
 constexpr bool kTmemLoadMax = false;
 #endif
+
+__device__ __forceinline__ void prefetchL2(void const* p)
+{
+    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p));
+}
+
+__device__ __forceinline__ void stGlobalFp8V8(void* dst, uint32_t const(&q)[8])
+{
+#if CSA2_OPT_STNA
+    asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst), "r"(q[0]),
+                 "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                 : "memory");
+#else
+    asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst), "r"(q[0]), "r"(q[1]), "r"(q[2]),
+                 "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                 : "memory");
+#endif
+}
+
+__device__ __forceinline__ void stGlobalScaleU32(void* dst, uint32_t v)
+{
+#if CSA2_OPT_STNA
+    asm volatile("st.global.L1::no_allocate.b32 [%0], %1;" ::"l"(dst), "r"(v) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(dst) = v;
+#endif
+}
 
 //! A BF16 pair as two floats (exact).
 __device__ __forceinline__ float2 bf16PairToFloat2(uint32_t w)
@@ -279,7 +515,11 @@ __device__ __forceinline__ uint32_t mxfp8Exponent(float amax, float& factor)
     float const scale = amax * (1.F / 448.F);
     uint32_t const bits = __float_as_uint(scale);
     uint32_t exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0);
+#if CSA2_OPT_STNA
+    exponent = bits <= 0x00400000U ? 0 : min(exponent, 254U);
+#else
     exponent = scale <= 0x1p-127F ? 0 : min(exponent, 254U);
+#endif
     factor = amax == 0.F ? 0.F : __uint_as_float((254 - exponent) << 23);
     return exponent;
 }
@@ -298,6 +538,106 @@ __device__ __forceinline__ int64_t scaleWordOffset(int group, int row, int word,
 {
     int const sfRows = (numTokens + 127) / 128 * 128;
     return (int64_t) group * sfRows * 128 + (row / 128) * 16384 + (row % 32) * 16 + (row % 128) / 32 * 4 + word * 512;
+}
+
+//! Mid-row instance: one O half (TMEM columns [128 hpart, +128)) of a CTA's last whole token as MXFP8, rolled over its
+//! 4 32-column blocks with the next block's load in flight. Each block is the I/O warpgroup's per-block MXFP8 arithmetic
+//! (store_fp8 / fp8_block): O x o_scale rounded to BF16, inverse RoPE on channels 448-511 (hpart 1, half 1, blocks 2-3,
+//! cos / sin from `rs` in shared memory), the block maximum, UE8M0 exponent and E4M3 bytes. Bitwise with them.
+__device__ __forceinline__ void storeFp8HalfRolled(
+    KernelParams const& params, int token, int hpart, int head, int half, float o_scale, float4 const* rs)
+{
+    int const group = head / kHeadsPerGroup;
+    float2 const o_scale2 = {o_scale, o_scale};
+    uint8_t* const dst = params.out_fp8 + ((int64_t) group * params.num_tokens + token) * (kHeadsPerGroup * kHeadDim)
+        + (head % kHeadsPerGroup) * kHeadDim + 256 * hpart + 128 * half;
+    uint32_t cur[32], nxt[32];
+    float o_max_cur = 0.F, o_max_nxt = 0.F;
+    if constexpr (kTmemLoadMax)
+    {
+        tmemLoad32dp32b32xMaxAbs(hpart * 128, nxt, o_max_nxt);
+    }
+    else
+    {
+        tmemLoad32dp32b32x(hpart * 128, nxt);
+    }
+    uint32_t exponents = 0;
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j)
+    {
+        cutlass::arch::fence_view_async_tmem_load();
+        CUTE_UNROLL
+        for (int i = 0; i < 32; ++i)
+        {
+            cur[i] = nxt[i];
+        }
+        o_max_cur = o_max_nxt;
+        if (j < 3)
+        {
+            if constexpr (kTmemLoadMax)
+            {
+                tmemLoad32dp32b32xMaxAbs(hpart * 128 + (j + 1) * 32, nxt, o_max_nxt);
+            }
+            else
+            {
+                tmemLoad32dp32b32x(hpart * 128 + (j + 1) * 32, nxt);
+            }
+        }
+        float2 x[16];
+        CUTE_UNROLL
+        for (int e = 0; e < 16; ++e)
+        {
+            float2 const v = {__uint_as_float(cur[2 * e]), __uint_as_float(cur[2 * e + 1])};
+            x[e] = bf16PairToFloat2(float2ToBf16x2(float2Mul(v, o_scale2)));
+        }
+        bool const do_rope = (hpart == 1 && half == 1 && j >= 2);
+        if (do_rope)
+        {
+            CUTE_UNROLL
+            for (int e = 0; e < 16; e += 4)
+            {
+                float4 const c = rs[((j - 2) * 16 + e) / 4];
+                float4 const sn = rs[(32 + (j - 2) * 16 + e) / 4];
+                x[e] = inverseRopePair(x[e], c.x, sn.x);
+                x[e + 1] = inverseRopePair(x[e + 1], c.y, sn.y);
+                x[e + 2] = inverseRopePair(x[e + 2], c.z, sn.z);
+                x[e + 3] = inverseRopePair(x[e + 3], c.w, sn.w);
+            }
+        }
+        float amax = 0.F;
+        if (kTmemLoadMax && !do_rope)
+        {
+            amax = __bfloat162float(__float2bfloat16_rn(o_max_cur * o_scale));
+        }
+        else
+        {
+            CUTE_UNROLL
+            for (int e = 0; e < 16; ++e)
+            {
+                amax = fmax3f(amax, fabsf(x[e].x), fabsf(x[e].y));
+            }
+        }
+        float factor;
+        exponents |= mxfp8Exponent(amax, factor) << (8 * j);
+        float2 const factor2 = {factor, factor};
+        uint32_t q[8];
+        CUTE_UNROLL
+        for (int i = 0; i < 8; ++i)
+        {
+            float2 a, b; // x * factor with the scalar fast-math multiply's flushing, two at a time
+            asm("mul.ftz.f32x2 %0, %1, %2;\n"
+                : "=l"(reinterpret_cast<uint64_t&>(a))
+                : "l"(reinterpret_cast<uint64_t const&>(x[2 * i])), "l"(reinterpret_cast<uint64_t const&>(factor2)));
+            asm("mul.ftz.f32x2 %0, %1, %2;\n"
+                : "=l"(reinterpret_cast<uint64_t&>(b))
+                : "l"(reinterpret_cast<uint64_t const&>(x[2 * i + 1])), "l"(reinterpret_cast<uint64_t const&>(factor2)));
+            q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
+        }
+        stGlobalFp8V8(dst + 32 * j, q);
+    }
+    stGlobalScaleU32(params.out_scale
+            + scaleWordOffset(group, token, (head % kHeadsPerGroup) * 4 + 2 * hpart + half, params.num_tokens),
+        exponents);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -342,7 +682,56 @@ constexpr int kCombineHeadsPerCta = 8;
 constexpr int kMaxArrivalPolls = 1 << 25; // 32M
 __device__ int csa2SplitArrivals[kMaxSplitTokens][2];
 
-struct Csa2Kernel
+//! Tensor maps of the attention kernel (both instances).
+struct Csa2TmaParams
+{
+    CUtensorMap tensor_map_swa;
+    CUtensorMap tensor_map_main;
+    CUtensorMap tensor_map_q;           // bf16 [M, 64, 512], box {64, 64, 1}, SW128
+    CUtensorMap tensor_map_out;         // bf16 [M, 64, 512], box {32, 32, 1}, SW64
+    CUtensorMap tensor_map_oaccum;      // fp32 [2 * num_ctas, 64, 512], box {16, 32, 1}, SW64
+    CUtensorMap tensor_map_out_wide;    // bf16, box {64, 32, 1}, SW128 (last item, staged in the free KV buffers)
+    CUtensorMap tensor_map_oaccum_wide; // fp32, box {32, 32, 1}, SW128
+};
+
+//! Per-CTA shared memory of the default plan; plans above it need SM107's oversized shared-memory mode.
+constexpr size_t kMaxSmemBytes = 232448;
+constexpr size_t kMaxOversizedSmemBytes = 334848;
+
+//! The attention kernel with kNumKvBufs K/V buffers: 3 (default) or 4 (SM107 with E4M3 Q, oversized shared memory: the
+//! gather of block g + 4 waits for PV of block g, one more block of slack in the PV -> gather -> dequant -> QK^T ->
+//! softmax -> PV loop). kMid (4 buffers only): the instance for grids in which every CTA holds one whole token (no more
+//! rows than SMs and no split; the host picks it). Its raw-row producer and index warp handle the CTA's first block, the
+//! token's oldest SWA block, before the PDL grid-dependency wait, and its MXFP8 epilogue is split between two
+//! warpgroups: the softmax warpgroup, idle after the token's last block, stores O columns [0, 128) while the I/O
+//! warpgroup stores [128, 256), each as a rolled loop over 32-column blocks. Same bytes.
+#if CSA2_CANON_JITTER
+__device__ __forceinline__ void csa2Jitter()
+{
+    uint32_t r;
+    asm volatile("mov.u32 %0, %%clock;" : "=r"(r));
+    r ^= threadIdx.x * 2654435761U ^ blockIdx.y * 40503U;
+    r = r * 1664525U + 1013904223U;
+    if ((r >> 28) == 0)
+    {
+        __nanosleep((r >> 8) & 0x3FFFU);
+    }
+}
+struct Csa2JitBar : cutlass::arch::ClusterTransactionBarrier
+{
+    CUTE_DEVICE void wait(uint32_t phase)
+    {
+        csa2Jitter();
+        cutlass::arch::ClusterTransactionBarrier::wait(phase);
+    }
+};
+using canon_bar_t = Csa2JitBar;
+#else
+using canon_bar_t = transac_bar_t;
+#endif
+
+template <int kNumKvBufs, bool kMid = false, bool kMxfp8Only = false, bool kHasSplit = true>
+struct Csa2KernelT
 {
     static constexpr int D_Q = kHeadDim;
     static constexpr int D_K = kHeadDim;
@@ -350,8 +739,32 @@ struct Csa2Kernel
 
     static constexpr int B_H = kNumHeads;
     static constexpr int B_TOPK = 64;
-    // Three K/V buffers: a block's raw rows are gathered into the head of its buffer and dequantized in place.
-    static constexpr int NUM_KV_BUFS = 3;
+    // K/V buffers: a block's raw rows are gathered into the head of its buffer and dequantized in place.
+    static constexpr int NUM_KV_BUFS = kNumKvBufs;
+    static_assert(NUM_KV_BUFS == 3 || NUM_KV_BUFS == 4);
+    static_assert(!kMid || NUM_KV_BUFS == 4, "the mid-row instance is a 4-buffer (SM107, E4M3 Q) instance");
+    static constexpr bool MXFP8_ONLY = kMxfp8Only;
+    static constexpr bool HAS_SPLIT = kHasSplit && !kMid;
+    // QK^T-issued ring: QK^T runs up to NUM_KV_BUFS - 1 blocks ahead of the PV issuer's wait.
+    static constexpr int NUM_QKHI = NUM_KV_BUFS - 1;
+    // The 4-buffer instance runs only on SM107 with E4M3 Q (the kernel's code is about the size of the instruction
+    // cache, so paths an instance never takes are compiled out).
+    static constexpr bool E4M3_Q_ONLY = NUM_KV_BUFS > 3;
+    // The hi-row instance (kv4::, several tokens per CTA): S buffers beyond the two of the exchange / P ring, and token
+    // transitions at which up to PV_HI_DEFER first blocks of the next token issue PV-lo as soon as O-lo is free while
+    // their PV-hi waits for the epilogue to free O-hi (in block order, so O-hi accumulates in the same order).
+    static constexpr bool TOKEN_TURNOVER = NUM_KV_BUFS > 3 && !kMid;
+    static constexpr int NUM_S_BUFS = TOKEN_TURNOVER ? CSA2_AP_SBUFS : 2;
+    static constexpr int PV_HI_DEFER = TOKEN_TURNOVER ? CSA2_AP_DEFER : 0;
+    static_assert(NUM_S_BUFS >= 2 && NUM_S_BUFS <= NUM_KV_BUFS, "softmax(g) reuses the S buffer of block g - NUM_S_BUFS");
+    static_assert(PV_HI_DEFER >= 0 && PV_HI_DEFER < NUM_KV_BUFS);
+    // While PV-hi is deferred, the PV issuer waits for the next S in slices of this length, checking O-hi in between.
+    static constexpr uint32_t PV_POLL_NS = 128;
+    // E4M3 Q of a token in one TMA round of four 64x128 boxes (32 KB staging) instead of four rounds through 8 KB.
+    static constexpr bool Q_ONE_ROUND = E4M3_Q_ONLY && CSA2_AP_Q1 != 0;
+    // MXFP8 epilogue of the CTA's last whole token over two warpgroups (softmax: O columns [0, 128), I/O: [128, 256)):
+    // the mid-row instance always, the 4-buffer hi instance with CSA2_EPI_SPLIT (SM100/SM107 build: RoPE rows staged).
+    static constexpr bool EPI_SPLIT = kMid || (NUM_KV_BUFS > 3 && CSA2_EPI_SPLIT != 0 && !kIsSm103);
     static constexpr int NUM_INDEX_BUFS = 8;
     static constexpr int NUM_THREADS = 128 * 4;
     static constexpr float MAX_INIT_VAL = -1e30f;
@@ -371,17 +784,23 @@ struct Csa2Kernel
     static_assert((B_TOPK / 4) * MAIN_GROUP_PITCH <= B_TOPK * kHeadDim);
 
     // WG3 staging (8 KB): per-warp epilogue tiles (32 rows x 64 B, SW64: bf16 32 channels or fp32 16 channels) and,
-    // between epilogues, one 64x128 e4m3 SW128 Q box.
+    // between epilogues, one 64x128 e4m3 SW128 Q box (all four with Q_ONE_ROUND: 32 KB).
     static constexpr int EPI_WARP_TILE_BYTES = 32 * 64;
-    static constexpr int EPI_BYTES = 4 * EPI_WARP_TILE_BYTES;
+    static constexpr int Q_BOX_BYTES = B_H * 128;
+    static constexpr int EPI_BYTES = Q_ONE_ROUND ? (D_Q / 128) * Q_BOX_BYTES : 4 * EPI_WARP_TILE_BYTES;
+    static_assert(EPI_BYTES >= 4 * EPI_WARP_TILE_BYTES && EPI_BYTES >= Q_BOX_BYTES);
 
-    // Tensor memory columns: O [0, 256), Q [256, 384), P[2] [384, 512)
+    // Tensor memory columns: O [0, 256), Q [256, 384), P[2] [384, 512); on SM107 (KernelParams::qlo_spare) the spare
+    // columns [512, 576) hold Q channels [0, 256) of odd items.
     struct tmem_cols
     {
         static constexpr int O = 0;
         static constexpr int Q = 256;
         static constexpr int P = 384;
+        static constexpr int Q_SPARE = 512;
     };
+    static constexpr int TMEM_COLS = 512;
+    static constexpr int TMEM_COLS_SM107 = 576; // one allocation above 512 columns must be exclusive
 
     using SmemLayoutS
         = decltype(tile_to_shape(UMMA::Layout_K_INTER_Atom<bf16>{}, Shape<Int<B_H>, Int<B_TOPK>>{}, Step<_1, _2>{}));
@@ -400,36 +819,53 @@ struct Csa2Kernel
     using SmemLayoutKTilesTransposed_SW128 = decltype(composition(SmemLayoutKTiles_SW128<NUM_TILES>{},
         Layout<Shape<Int<64 * NUM_TILES>, Int<B_TOPK>>, Stride<Int<B_TOPK>, _1>>{}));
 
-    struct SharedMemoryPlan
+    struct PlanKv
     {
         array_aligned<bf16, B_TOPK * D_K, 1024> kv[NUM_KV_BUFS]; // 8 SW128 tiles of 64 x 64 bf16 each
         array_aligned<uint8_t, EPI_BYTES, 1024> epi;
-        // S (bf16 P) double buffer; the dual-GEMM partial-sum exchange of block g uses s[g % 2] (in two rounds) before
+    };
+
+    struct PlanS
+    {
+        // S (bf16 P) ring; the dual-GEMM partial-sum exchange of block g uses s[g % NUM_S_BUFS] (in two rounds) before
         // S(g) is written
-        array_aligned<bf16, cosize_v<SmemLayoutS>, 1024> s[2];
+        array_aligned<bf16, cosize_v<SmemLayoutS>, 1024> s[NUM_S_BUFS];
+    };
+
+    // K/V buffers, then S; the oversized 4-buffer plan puts S first, so that the UMMA operands sit at the lowest addresses.
+    struct SharedMemoryPlan : cute::conditional_t<(NUM_KV_BUFS > 3), PlanS, PlanKv>,
+                              cute::conditional_t<(NUM_KV_BUFS > 3), PlanKv, PlanS>
+    {
         float rowwise_max_buf[2][128];
         float rowwise_li_buf[128];
         float stats_scale[2][B_H];
         float stats_lse[2][B_H];
+        float4 rope[4][16]; // MXFP8 output, SM100-family build: per item (k % 4) the token's 32 cos + 32 sin
         char is_token_valid[NUM_INDEX_BUFS][B_TOPK / 8];
         CUTE_ALIGNAS(16) int tma_coord[NUM_INDEX_BUFS][B_TOPK];
         array_aligned<uint32_t, 1> tmem_start_addr;
-        transac_bar_t bar_index_ready[NUM_INDEX_BUFS], bar_index_free[NUM_INDEX_BUFS];
-        transac_bar_t bar_raw_ready[NUM_KV_BUFS];
-        transac_bar_t bar_kv_ready_lo[NUM_KV_BUFS], bar_kv_ready[NUM_KV_BUFS], bar_sv_done[NUM_KV_BUFS];
-        transac_bar_t bar_sv_done_lo[NUM_KV_BUFS]; // PV over V channels [0, 256) done: that half may be rewritten
-        transac_bar_t bar_qk_done[2], bar_p_free[2];
-        // QK^T of block g >= 1 fully issued (buffer g % 2): PV-hi(g - 1) may queue behind it
-        transac_bar_t bar_qkhi_issued[2];
-        transac_bar_t bar_so_ready[2]; // per S buffer: softmax(g+1) may finish before PV(g) is issued
-        transac_bar_t bar_q_ready, bar_q_free;
-        transac_bar_t bar_qstage_full, bar_qstage_free, bar_qload;
-        transac_bar_t bar_o_full, bar_o_free_lo, bar_o_free_hi;
-        transac_bar_t bar_stats_ready[2], bar_stats_free[2];
+        canon_bar_t bar_index_ready[NUM_INDEX_BUFS], bar_index_free[NUM_INDEX_BUFS];
+        canon_bar_t bar_raw_ready[NUM_KV_BUFS];
+        canon_bar_t bar_kv_ready_lo[NUM_KV_BUFS], bar_kv_ready[NUM_KV_BUFS], bar_sv_done[NUM_KV_BUFS];
+        canon_bar_t bar_sv_done_lo[NUM_KV_BUFS]; // PV over V channels [0, 256) done: that half may be rewritten
+        canon_bar_t bar_qk_done[2], bar_p_free[2];
+        // QK^T of block g fully issued (3 buffers: g >= 1, ring slot g % 2; 4 buffers: slot g % 3): PV-hi(g - 1) may
+        // queue behind it
+        canon_bar_t bar_qkhi_issued[NUM_QKHI];
+        canon_bar_t bar_so_ready[NUM_S_BUFS]; // per S buffer: softmax(g+1) may finish before PV(g) is issued
+        canon_bar_t bar_q_ready, bar_q_free;
+        // qlo_spare: item k's Q channels [0, 256) stored in buffer k % 2 (one barrier per buffer, so the Q loader, which may
+        // store item k's first half before the QK^T issuer has waited for item k - 1's, never laps a phase), and its
+        // channels [256, 512) stored once the previous item's QK^T is done.
+        canon_bar_t bar_q_lo_ready[2], bar_q_hi_ready;
+        canon_bar_t bar_qstage_full, bar_qstage_free, bar_qload;
+        canon_bar_t bar_o_full, bar_o_free_lo, bar_o_free_hi;
+        canon_bar_t bar_stats_ready[2], bar_stats_free[2];
     };
 
     static constexpr size_t SMEM_SIZE = sizeof(SharedMemoryPlan);
-    static_assert(SMEM_SIZE <= 232448, "shared memory plan exceeds 227 KB");
+    static_assert(SMEM_SIZE <= (NUM_KV_BUFS > 3 ? kMaxOversizedSmemBytes : kMaxSmemBytes),
+        "shared memory plan exceeds the per-CTA limit");
 
     using TiledMMA_P = decltype(make_tiled_mma(
         MmaWsTsBf16NoElect<bf16, bf16, float, B_H, B_TOPK * 2, UMMA::Major::K, UMMA::Major::K>{}));
@@ -437,25 +873,25 @@ struct Csa2Kernel
     using TiledMMA_O
         = decltype(make_tiled_mma(MmaWsSsBf16NoElect<bf16, bf16, float, B_H, 256, UMMA::Major::K, UMMA::Major::MN>{}));
 
-    struct TmaParams
-    {
-        CUtensorMap tensor_map_swa;
-        CUtensorMap tensor_map_main;
-        CUtensorMap tensor_map_q;           // bf16 [M, 64, 512], box {64, 64, 1}, SW128
-        CUtensorMap tensor_map_out;         // bf16 [M, 64, 512], box {32, 32, 1}, SW64
-        CUtensorMap tensor_map_oaccum;      // fp32 [2 * num_ctas, 64, 512], box {16, 32, 1}, SW64
-        CUtensorMap tensor_map_out_wide;    // bf16, box {64, 32, 1}, SW128 (last item, staged in the free KV buffers)
-        CUtensorMap tensor_map_oaccum_wide; // fp32, box {32, 32, 1}, SW128
-    };
+    using TmaParams = Csa2TmaParams;
 
     static __device__ void devfunc(KernelParams const& params, TmaParams const& tma_params);
 };
+
+using Csa2Kernel = Csa2KernelT<3>;
+using Csa2KernelKv4 = Csa2KernelT<4>;
+using Csa2KernelKv4Mid = Csa2KernelT<4, true>;
+using Csa2KernelKv4MxNs = Csa2KernelT<4, false, true, false>;
+using Csa2KernelKv4MxSp = Csa2KernelT<4, false, true, true>;
+using Csa2KernelKv4MidMx = Csa2KernelT<4, true, true, false>;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel body
 // ---------------------------------------------------------------------------------------------------------------
 
-__device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const& tma_params)
+template <int kNumKvBufs, bool kMid, bool kMxfp8Only, bool kHasSplit>
+__device__ void Csa2KernelT<kNumKvBufs, kMid, kMxfp8Only, kHasSplit>::devfunc(
+    KernelParams const& params, TmaParams const& tma_params)
 {
 #if defined(CSA2_SPARSE_DECODE_ARCH_SUPPORTED)
     int const warpgroup_idx = cutlass::canonical_warp_group_idx();
@@ -465,6 +901,11 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
 
     extern __shared__ __align__(1024) char wksp_buf[];
     SharedMemoryPlan& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
+    // SM107 only; the SM103 build (which never runs on SM107) compiles the path out. The 4-buffer instance is launched
+    // only on SM107 and only with E4M3 Q, so it carries neither the 512-column path nor the BF16 Q path.
+    bool const qlo_spare = !kIsSm103 && (E4M3_Q_ONLY || params.qlo_spare != 0);
+    bool const q_fp8 = E4M3_Q_ONLY || params.q_fp8 != 0;
+    bool const is_mxfp8_out = MXFP8_ONLY || params.out_fp8 != nullptr;
 
     if (warp_idx == 0)
     {
@@ -473,10 +914,16 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
             cute::prefetch_tma_descriptor(&tma_params.tensor_map_swa);
             cute::prefetch_tma_descriptor(&tma_params.tensor_map_main);
             cute::prefetch_tma_descriptor(&tma_params.tensor_map_q);
-            cute::prefetch_tma_descriptor(&tma_params.tensor_map_out);
-            cute::prefetch_tma_descriptor(&tma_params.tensor_map_oaccum);
-            cute::prefetch_tma_descriptor(&tma_params.tensor_map_out_wide);
-            cute::prefetch_tma_descriptor(&tma_params.tensor_map_oaccum_wide);
+            if constexpr (!MXFP8_ONLY)
+            {
+                cute::prefetch_tma_descriptor(&tma_params.tensor_map_out);
+                cute::prefetch_tma_descriptor(&tma_params.tensor_map_out_wide);
+            }
+            if constexpr (HAS_SPLIT)
+            {
+                cute::prefetch_tma_descriptor(&tma_params.tensor_map_oaccum);
+                cute::prefetch_tma_descriptor(&tma_params.tensor_map_oaccum_wide);
+            }
             for (int i = 0; i < NUM_INDEX_BUFS; ++i)
             {
                 plan.bar_index_ready[i].init(32);
@@ -490,17 +937,25 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 plan.bar_sv_done[i].init(1);
                 plan.bar_sv_done_lo[i].init(1);
             }
+            for (int i = 0; i < NUM_QKHI; ++i)
+            {
+                plan.bar_qkhi_issued[i].init(1);
+            }
             for (int i = 0; i < 2; ++i)
             {
                 plan.bar_qk_done[i].init(1);
-                plan.bar_qkhi_issued[i].init(1);
                 plan.bar_p_free[i].init(128);
                 plan.bar_stats_ready[i].init(128);
                 plan.bar_stats_free[i].init(128);
             }
-            plan.bar_so_ready[0].init(128);
-            plan.bar_so_ready[1].init(128);
+            for (int i = 0; i < NUM_S_BUFS; ++i)
+            {
+                plan.bar_so_ready[i].init(128);
+            }
             plan.bar_q_ready.init(128);
+            plan.bar_q_lo_ready[0].init(128);
+            plan.bar_q_lo_ready[1].init(128);
+            plan.bar_q_hi_ready.init(128);
             plan.bar_q_free.init(1);
             plan.bar_qstage_full.init(1);
             plan.bar_qstage_free.init(1);
@@ -510,7 +965,17 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
             plan.bar_o_free_hi.init(128);
             cutlass::arch::fence_barrier_init();
         }
-        cute::TMEM::Allocator1Sm().allocate(512, plan.tmem_start_addr.data());
+        if (qlo_spare)
+        {
+            asm volatile("tcgen05.alloc.exclusive.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n" ::"r"(
+                             cute::cast_smem_ptr_to_uint(plan.tmem_start_addr.data())),
+                         "n"(TMEM_COLS_SM107)
+                         : "memory");
+        }
+        else
+        {
+            cute::TMEM::Allocator1Sm().allocate(TMEM_COLS, plan.tmem_start_addr.data());
+        }
         if (plan.tmem_start_addr.data()[0] != 0)
         {
             asm volatile("trap;");
@@ -518,6 +983,12 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
         cute::TMEM::Allocator1Sm().release_allocation_lock();
     }
     __syncthreads();
+#if R2DK_STAMPS
+    if (threadIdx.x == 0)
+    {
+        r2dkStampGlobal(0);
+    }
+#endif
     // PDL: the prologue, the schedule and the role setup overlap the previous kernel's tail. Every role that touches
     // global memory (inputs, outputs, workspace, split counters) waits for the previous kernel first (role entry
     // points below); thread 0 releases the dependent combine kernel only after its own wait.
@@ -552,26 +1023,54 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
 
     auto get_item = [&](int k) -> ItemArgs
     {
+        if constexpr (kMid && MXFP8_ONLY)
+        {
+            return ItemArgs{cta, 0, nb, false, 0, params.swa_topk, params.main_topk, ws.num_orig};
+        }
         if (k < nrem)
         {
             int const tok = rem_first + k;
             int const tb = (tok - full_tokens) * nb;
-            bool const split = ws.rem_owner(tb) != ws.rem_owner(tb + nb - 1);
+            bool const split = HAS_SPLIT && (ws.rem_owner(tb) != ws.rem_owner(tb + nb - 1));
             return ItemArgs{tok, max(r0, tb) - tb, min(r1, tb + nb) - tb, split, 2 * cta + (k == 0 ? 0 : 1),
                 params.swa_topk, params.main_topk, ws.num_orig};
         }
-        int const tok = cta * params.full_per_cta + (k - nrem);
+        int const fk = k - nrem;
+#if CSA2_OPT_STRIPE == 1
+        int const tok = fk * (int) gridDim.y + cta;
+#elif CSA2_OPT_STRIPE == 2
+        int const tok = (params.full_per_cta >= 4)
+            ? (fk < 4 ? cta * 4 + fk : fk * (int) gridDim.y + cta)
+            : (fk * (int) gridDim.y + cta);
+#else
+        int const tok = cta * params.full_per_cta + fk;
+#endif
         return ItemArgs{tok, 0, nb, false, 0, params.swa_topk, params.main_topk, ws.num_orig};
     };
 
     auto for_each_item = [&](auto f)
     {
-#pragma unroll 1
-        for (int k = 0; k < num_items; ++k)
+        if constexpr (kMid && MXFP8_ONLY)
         {
-            f(get_item(k), k);
+            f(get_item(0), 0);
+        }
+        else
+        {
+#pragma unroll 1
+            for (int k = 0; k < num_items; ++k)
+            {
+                f(get_item(k), k);
+            }
         }
     };
+
+    // kMid: the CTA's first block (g = 0) handled before the grid-dependency wait by the raw-row producer and the index
+    // warp when it is the oldest SWA block (block 0) of a whole token. It covers the window's oldest 64 positions, which
+    // the step's new rows never reach (fewer than 64 rows per request); its SWA indices and the token's page-table row
+    // and visible bound are per-forward metadata resolved before the layer's kernels. Its gather and dequant then run
+    // inside the PDL prologue window.
+    [[maybe_unused]] auto pre_wait_block
+        = [](int g, int block_idx, bool is_swa, bool is_split) { return g == 0 && block_idx == 0 && is_swa && !is_split; };
 
     if (warpgroup_idx == 0)
     {
@@ -600,12 +1099,15 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 {
                     int const ib = g % NUM_INDEX_BUFS;
                     int const pb = g % 2;
-                    float4* xchg = reinterpret_cast<float4*>(plan.s[pb].data()); // [4 warps][4 * 32] float4
-                    // No block-entry barrier: the row-max exchange buffer is double buffered (g % 2), and s[pb] is
-                    // only rewritten two blocks later, after every thread passed this block's row-max barrier.
+                    int const sbuf = g % NUM_S_BUFS;
+                    float4* xchg = reinterpret_cast<float4*>(plan.s[sbuf].data()); // [4 warps][4 * 32] float4
+                    // No block-entry barrier: the row-max exchange buffer is double buffered (g % 2), and s[sbuf] is
+                    // only rewritten NUM_S_BUFS blocks later, after every thread passed this block's row-max barrier.
+                    R2DK_ST(threadIdx.x == 0, kB_SM_TOP, g);
                     plan.bar_index_ready[ib].wait((g / NUM_INDEX_BUFS) & 1);
                     plan.bar_qk_done[pb].wait((g / 2) & 1);
                     tcgen05AfterThreadSync();
+                    R2DK_ST(threadIdx.x == 0, kB_SM_P, g);
 
                     float p[B_TOPK / 2], p_peer[B_TOPK / 2];
                     int const pcol = tmem_cols::P + pb * 64;
@@ -624,11 +1126,12 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     plan.bar_p_free[pb].arrive();
 
                     // Dual-GEMM partial-sum exchange with the partner warp (warp ^ 2) in two rounds of 16 values,
-                    // through s[pb] (which PV(g-2) must have finished reading).
-                    if (g >= 2)
+                    // through s[sbuf] (which PV(g - NUM_S_BUFS) must have finished reading).
+                    if (g >= NUM_S_BUFS)
                     {
-                        plan.bar_sv_done[(g - 2) % NUM_KV_BUFS].wait(((g - 2) / NUM_KV_BUFS) & 1);
+                        plan.bar_sv_done[(g - NUM_S_BUFS) % NUM_KV_BUFS].wait(((g - NUM_S_BUFS) / NUM_KV_BUFS) & 1);
                     }
+                    R2DK_ST(threadIdx.x == 0, kB_SM_X, g);
                     CUTE_UNROLL
                     for (int r = 0; r < 2; ++r)
                     {
@@ -710,7 +1213,7 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     }
                     li = fma(li, scale_for_old, (cur_sum.x + cur_sum.y));
 
-                    bf16* sS_base = plan.s[pb].data() + sS_off;
+                    bf16* sS_base = plan.s[sbuf].data() + sS_off;
                     CUTE_UNROLL
                     for (int i = 0; i < B_TOPK / 2 / 8; i += 1)
                     {
@@ -741,7 +1244,8 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     }
                     tcgen05BeforeThreadSync();
                     fence_view_async_shared();
-                    plan.bar_so_ready[pb].arrive();
+                    plan.bar_so_ready[sbuf].arrive();
+                    R2DK_ST(threadIdx.x == 0, kB_SM_DONE, g);
                 }
 
                 if (real_mi == -CUDART_INF_F)
@@ -752,6 +1256,7 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 plan.rowwise_li_buf[idx_in_warpgroup] = li;
                 NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
                 li += plan.rowwise_li_buf[idx_in_warpgroup ^ 64];
+                R2DK_ST(threadIdx.x == 0, kI_SMLI, k);
 
                 int const sb = k % 2;
                 plan.bar_stats_free[sb].wait(((k / 2) & 1) ^ 1);
@@ -772,7 +1277,27 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     plan.stats_lse[sb][idx_in_warpgroup] = lse;
                 }
                 plan.bar_stats_ready[sb].arrive();
+                R2DK_ST(threadIdx.x == 0, kI_SMEND, k);
             });
+        if constexpr (EPI_SPLIT && !CSA2_LAB_NOLAST)
+        {
+            // MXFP8 output of the CTA's last whole token: this warpgroup stores O columns [0, 128) (channels 128 * half
+            // + [0, 128) of its head), the I/O warpgroup the other half.
+            if (num_items > 0 && is_mxfp8_out)
+            {
+                int const k = (kMid && MXFP8_ONLY) ? 0 : (num_items - 1);
+                ItemArgs const last_item = get_item(k);
+                if (!last_item.is_split)
+                {
+                    int const t = idx_in_warpgroup;
+                    plan.bar_stats_ready[k % 2].wait((k / 2) & 1);
+                    float const o_scale = plan.stats_scale[k % 2][t % 64];
+                    plan.bar_o_full.wait(k & 1);
+                    tcgen05AfterThreadSync();
+                    storeFp8HalfRolled(params, last_item.token_idx, 0, t % 64, t / 64, o_scale, nullptr);
+                }
+            }
+        }
     }
     else if (warpgroup_idx == 1)
     {
@@ -803,7 +1328,7 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 tQ_lo.data().get() = tmem_cols::Q;
                 tQ_hi.data().get() = tmem_cols::Q + 64;
 
-                if (warp_idx == 4 && params.q_fp8)
+                if (warp_idx == 4 && q_fp8)
                 {
                     // KV buffer 1 stages no Q.
                     plan.bar_qstage_free.arrive();
@@ -814,13 +1339,13 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     // Q of the first BF16 token: TMA into the (still unused) KV buffer 1, then UTCCP into TMEM.
                     int const tok0 = get_item(0).token_idx;
                     CUTE_UNROLL
-                    for (int t = 0; t < D_Q / 64 && !params.q_fp8; ++t)
+                    for (int t = 0; t < D_Q / 64 && !q_fp8; ++t)
                     {
                         cute::SM90_TMA_LOAD_3D::copy(&tma_params.tensor_map_q, (uint64_t*) &plan.bar_qstage_full,
                             (uint64_t) TMA::CacheHintSm90::EVICT_FIRST, plan.kv[1].data() + t * 64 * 64, t * 64, 0,
                             tok0);
                     }
-                    if (!params.q_fp8)
+                    if (!q_fp8)
                     {
                         plan.bar_qstage_full.arrive_and_expect_tx(B_H * D_Q * sizeof(bf16));
                         plan.bar_qstage_full.wait(0);
@@ -855,11 +1380,30 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                                 bool const last = block_idx == args.end_block_idx - 1;
                                 int const pb = g % 2;
                                 int const kb = g % NUM_KV_BUFS;
-                                if (first && (k > 0 || params.q_fp8))
+                                // Items whose Q the Q loader stores (all with E4M3 Q, the later ones with BF16 Q): the
+                                // n-th such item has phase n.
+                                int const q_item = q_fp8 ? k : k - 1;
+                                bool const q_wait = first && (k > 0 || q_fp8);
+                                R2DK_ST(true, kB_QK_TOP, g);
+                                if (q_wait)
                                 {
-                                    plan.bar_q_ready.wait((params.q_fp8 ? k : k - 1) & 1);
+                                    if (qlo_spare)
+                                    {
+                                        // Buffer k % 2 held every second stored Q before this one.
+                                        plan.bar_q_lo_ready[k & 1].wait((q_item >> 1) & 1);
+                                    }
+                                    else
+                                    {
+                                        plan.bar_q_ready.wait(q_item & 1);
+                                    }
+                                }
+                                R2DK_ST(true, kB_QK_Q, g);
+                                if (qlo_spare)
+                                {
+                                    tQ_lo.data().get() = (k & 1) ? tmem_cols::Q_SPARE : tmem_cols::Q;
                                 }
                                 plan.bar_p_free[pb].wait(((g / 2) & 1) ^ 1);
+                                R2DK_ST(true, kB_QK_PF, g);
                                 plan.bar_kv_ready_lo[kb].wait((g / NUM_KV_BUFS) & 1);
                                 tcgen05AfterThreadSync();
                                 tP.data().get() = tmem_cols::P + pb * 64;
@@ -868,6 +1412,12 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                                         SmemLayoutKTiles_DualGemm_SW128<D_K / 64 / 4>{});
                                     utcmmaTs(tiled_mma_P, tQ_lo, sK, tP, true);
                                 }
+                                R2DK_ST(true, kB_QK_LO, g);
+                                if (qlo_spare && q_wait)
+                                {
+                                    plan.bar_q_hi_ready.wait(q_item & 1);
+                                    R2DK_ST(true, kB_QK_QH, g);
+                                }
                                 plan.bar_kv_ready[kb].wait((g / NUM_KV_BUFS) & 1);
                                 tcgen05AfterThreadSync();
                                 {
@@ -875,10 +1425,18 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                                         SmemLayoutKTiles_DualGemm_SW128<D_K / 64 / 4>{});
                                     utcmmaTs(tiled_mma_P, tQ_hi, sK, tP, false);
                                 }
+                                R2DK_ST(true, kB_QK_HI, g);
                                 ummaArriveNoElect(plan.bar_qk_done[pb]);
-                                if (g > 0)
+                                if constexpr (NUM_QKHI == 2)
                                 {
-                                    plan.bar_qkhi_issued[pb].arrive();
+                                    if (g > 0)
+                                    {
+                                        plan.bar_qkhi_issued[pb].arrive();
+                                    }
+                                }
+                                else
+                                {
+                                    plan.bar_qkhi_issued[g % NUM_QKHI].arrive();
                                 }
                                 if (last)
                                 {
@@ -890,44 +1448,128 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 else
                 {
                     int g = 0;
+                    // PV_HI_DEFER: PV-hi of the item's blocks [g - ndef, g) waits for the epilogue to free O-hi.
+                    [[maybe_unused]] int ndef = 0;
+                    [[maybe_unused]] bool ohi_busy = false; // O-hi still holds the previous item's output
                     for_each_item(
                         [&](ItemArgs const& args, int k)
                         {
+                            [[maybe_unused]] int const g_first = g;
+                            [[maybe_unused]] uint32_t const ohi_phase = (k - 1) & 1;
+                            // PV-hi of this item's blocks [from, to), in block order (O-hi accumulates as without
+                            // deferral).
+                            [[maybe_unused]] auto issue_pv_hi = [&](int from, int to)
+                            {
+#pragma unroll 1
+                                for (int gd = from; gd < to; ++gd)
+                                {
+                                    Tensor sS_d = make_tensor(
+                                        make_smem_ptr(plan.s[gd % NUM_S_BUFS].data()), SmemLayoutS{});
+                                    Tensor sV_d = make_tensor(
+                                        make_smem_ptr(plan.kv[gd % NUM_KV_BUFS].data() + B_TOPK * (D_V / 2)),
+                                        SmemLayoutKTilesTransposed_SW128<D_V / 64 / 2>{});
+                                    utcmmaSs(tiled_mma_O, sS_d, sV_d, tO_hi, gd == g_first);
+                                    ummaArriveNoElect(plan.bar_sv_done[gd % NUM_KV_BUFS]);
+                                    R2DK_ST(true, kB_PV_HI, gd);
+                                }
+                            };
                             CUTE_NO_UNROLL
                             for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx, ++g)
                             {
                                 bool const first = block_idx == args.start_block_idx;
                                 bool const last = block_idx == args.end_block_idx - 1;
-                                int const pb = g % 2;
+                                int const sbuf = g % NUM_S_BUFS;
                                 int const kb = g % NUM_KV_BUFS;
-                                plan.bar_so_ready[pb].wait((g / 2) & 1);
+                                uint32_t const so_phase = (g / NUM_S_BUFS) & 1;
+                                R2DK_ST(true, kB_PV_TOP, g);
+                                if constexpr (PV_HI_DEFER > 0)
+                                {
+                                    // The softmax of this block may itself wait for a deferred PV-hi (a lazy O rescale
+                                    // or its S buffer): issue them as soon as the epilogue frees O-hi.
+                                    if (ndef > 0)
+                                    {
+                                        while (!mbarTryWait(plan.bar_so_ready[sbuf], so_phase, PV_POLL_NS))
+                                        {
+                                            if (mbarTestWait(plan.bar_o_free_hi, ohi_phase))
+                                            {
+                                                tcgen05AfterThreadSync();
+                                                issue_pv_hi(g - ndef, g);
+                                                ndef = 0;
+                                                ohi_busy = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                plan.bar_so_ready[sbuf].wait(so_phase);
                                 tcgen05AfterThreadSync();
-                                Tensor sS = make_tensor(make_smem_ptr(plan.s[pb].data()), SmemLayoutS{});
+                                R2DK_ST(true, kB_PV_SO, g);
+                                Tensor sS = make_tensor(make_smem_ptr(plan.s[sbuf].data()), SmemLayoutS{});
                                 bf16* v_base = plan.kv[kb].data();
                                 Tensor sV_lo = make_tensor(
                                     make_smem_ptr(v_base), SmemLayoutKTilesTransposed_SW128<D_V / 64 / 2>{});
-                                Tensor sV_hi = make_tensor(make_smem_ptr(v_base + B_TOPK * (D_V / 2)),
-                                    SmemLayoutKTilesTransposed_SW128<D_V / 64 / 2>{});
                                 if (first && k > 0)
                                 {
                                     plan.bar_o_free_lo.wait((k - 1) & 1);
                                     tcgen05AfterThreadSync();
+                                    if constexpr (PV_HI_DEFER > 0)
+                                    {
+                                        ohi_busy = true;
+                                    }
                                 }
                                 utcmmaSs(tiled_mma_O, sS, sV_lo, tO_lo, first);
                                 ummaArriveNoElect(plan.bar_sv_done_lo[kb]);
+                                R2DK_ST(true, kB_PV_LO, g);
+                                if constexpr (PV_HI_DEFER > 0)
+                                {
+                                    // O-hi still busy: PV-hi of this block waits; the next block's PV-lo goes first.
+                                    // An item's last block is never deferred (its PV-hi precedes o_full).
+                                    if (ohi_busy && !last && ndef < PV_HI_DEFER && !mbarTestWait(plan.bar_o_free_hi, ohi_phase))
+                                    {
+                                        ++ndef;
+                                        R2DK_ST(true, kB_PV_DEF, g);
+                                        continue;
+                                    }
+                                }
                                 // Let QK^T of the next block (on the critical softmax path) run before PV-hi of this
-                                // one.
-                                if (g + 1 < total_blocks)
+                                // one. Not behind deferred blocks: QK^T of the next block may need the K/V buffer that
+                                // one of them still reads.
+                                if (g + 1 < total_blocks && (PV_HI_DEFER == 0 || ndef == 0))
                                 {
-                                    plan.bar_qkhi_issued[(g + 1) % 2].wait((g >> 1) & 1);
+                                    if constexpr (NUM_QKHI == 2)
+                                    {
+                                        plan.bar_qkhi_issued[(g + 1) % 2].wait((g >> 1) & 1);
+                                    }
+                                    else
+                                    {
+                                        plan.bar_qkhi_issued[(g + 1) % NUM_QKHI].wait(((g + 1) / NUM_QKHI) & 1);
+                                    }
                                 }
-                                if (first && k > 0)
+                                R2DK_ST(true, kB_PV_QH, g);
+                                if constexpr (PV_HI_DEFER > 0)
                                 {
-                                    plan.bar_o_free_hi.wait((k - 1) & 1);
-                                    tcgen05AfterThreadSync();
+                                    if (ohi_busy)
+                                    {
+                                        plan.bar_o_free_hi.wait(ohi_phase);
+                                        tcgen05AfterThreadSync();
+                                        ohi_busy = false;
+                                    }
+                                    issue_pv_hi(g - ndef, g + 1);
+                                    ndef = 0;
                                 }
-                                utcmmaSs(tiled_mma_O, sS, sV_hi, tO_hi, first);
-                                ummaArriveNoElect(plan.bar_sv_done[kb]);
+                                else
+                                {
+                                    if (first && k > 0)
+                                    {
+                                        plan.bar_o_free_hi.wait((k - 1) & 1);
+                                        tcgen05AfterThreadSync();
+                                    }
+                                    Tensor sV_hi = make_tensor(make_smem_ptr(v_base + B_TOPK * (D_V / 2)),
+                                        SmemLayoutKTilesTransposed_SW128<D_V / 64 / 2>{});
+                                    utcmmaSs(tiled_mma_O, sS, sV_hi, tO_hi, first);
+                                    ummaArriveNoElect(plan.bar_sv_done[kb]);
+                                    R2DK_ST(true, kB_PV_HI, g);
+                                }
                                 if (last)
                                 {
                                     ummaArriveNoElect(plan.bar_o_full);
@@ -939,7 +1581,13 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
         }
         else if (warp_idx == 5)
         {
-            cudaGridDependencySynchronize();
+            // kMid: the grid-dependency wait follows the CTA's first block when that block is the oldest SWA block of
+            // a whole token (pre_wait_block).
+            [[maybe_unused]] bool synced = !kMid;
+            if constexpr (!kMid)
+            {
+                cudaGridDependencySynchronize();
+            }
             // ======================================= Raw packed-row producer ===================================
             // TMA issue throughput is per issuing thread (~230 cycles per gather4 from one thread), so each 64-row
             // block is issued by 16 lanes (one gather4 each). The raw rows land in the head of the block's K/V buffer.
@@ -951,6 +1599,14 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx, ++g)
                     {
                         bool const is_swa = block_idx < args.num_orig_kv_blocks;
+                        if constexpr (kMid)
+                        {
+                            if (!synced && !pre_wait_block(g, block_idx, is_swa, args.is_split))
+                            {
+                                cudaGridDependencySynchronize();
+                                synced = true;
+                            }
+                        }
                         int const ib = g % NUM_INDEX_BUFS;
                         int const kb = g % NUM_KV_BUFS;
                         plan.bar_index_ready[ib].wait((g / NUM_INDEX_BUFS) & 1);
@@ -976,17 +1632,28 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                         if (lane_idx < 16)
                         {
                             int4 const coords = *(int4*) (plan.tma_coord[ib] + 4 * lane_idx);
+#if CSA2_OPT_EVICT == 1
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_NORMAL;
+                            constexpr int64_t kMainHint = (int64_t) TMA::CacheHintSm90::EVICT_NORMAL;
+#elif CSA2_OPT_EVICT == 2
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_FIRST;
+                            constexpr int64_t kMainHint = (int64_t) TMA::CacheHintSm90::EVICT_FIRST;
+#elif CSA2_OPT_EVICT == 3
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_LAST;
+                            constexpr int64_t kMainHint = (int64_t) TMA::CacheHintSm90::EVICT_FIRST;
+#else
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_LAST;
+                            constexpr int64_t kMainHint = (int64_t) TMA::CacheHintSm90::EVICT_LAST;
+#endif
                             if (is_swa)
                             {
                                 tmaGather4(&tma_params.tensor_map_swa, plan.bar_raw_ready[kb],
-                                    raw + SWA_GROUP_PITCH * lane_idx, 0, coords,
-                                    (int64_t) TMA::CacheHintSm90::EVICT_LAST);
+                                    raw + SWA_GROUP_PITCH * lane_idx, 0, coords, kSwaHint);
                             }
                             else
                             {
                                 tmaGather4(&tma_params.tensor_map_main, plan.bar_raw_ready[kb],
-                                    raw + MAIN_GROUP_PITCH * lane_idx, 0, coords,
-                                    (int64_t) TMA::CacheHintSm90::EVICT_LAST);
+                                    raw + MAIN_GROUP_PITCH * lane_idx, 0, coords, kMainHint);
                             }
                         }
                         __syncwarp();
@@ -1004,7 +1671,11 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
         }
         else if (warp_idx == 7)
         {
-            cudaGridDependencySynchronize();
+            [[maybe_unused]] bool synced = !kMid;
+            if constexpr (!kMid)
+            {
+                cudaGridDependencySynchronize();
+            }
             // ======================================= Index warp: coordinates and validity masks =========
             bool const logical_main = params.main_page_table != nullptr;
             int64_t const page_mask = (int64_t{1} << params.main_page_shift) - 1;
@@ -1031,6 +1702,14 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                     for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx, ++g)
                     {
                         bool const is_swa = block_idx < args.num_orig_kv_blocks;
+                        if constexpr (kMid)
+                        {
+                            if (!synced && !pre_wait_block(g, block_idx, is_swa, args.is_split))
+                            {
+                                cudaGridDependencySynchronize();
+                                synced = true;
+                            }
+                        }
                         int const ib = g % NUM_INDEX_BUFS;
                         int64_t const rows = is_swa ? params.swa_rows : params.main_rows;
                         int const length = is_swa ? args.swa_length : args.main_length;
@@ -1094,6 +1773,36 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                             plan.is_token_valid[ib][lane_idx / 4] = valid_mask;
                         }
                         plan.bar_index_ready[ib].arrive();
+#if CSA2_OPT_PREF > 0
+                        CUTE_UNROLL
+                        for (int i = 0; i < 2; ++i)
+                        {
+                            if (tma_coords[i] >= 0)
+                            {
+                                if (is_swa)
+                                {
+                                    uint8_t const* const rp = params.swa_pool + (int64_t) tma_coords[i] * kSwaRowBytes;
+                                    prefetchL2(rp);
+                                    prefetchL2(rp + 128);
+                                    prefetchL2(rp + 256);
+                                    prefetchL2(rp + 384);
+#if CSA2_OPT_PREF >= 2
+                                    prefetchL2(rp + 512);
+#endif
+                                }
+                                else
+                                {
+                                    uint8_t const* const rp
+                                        = params.main_pool + (int64_t) tma_coords[i] * kMainRowBytes;
+                                    prefetchL2(rp);
+                                    prefetchL2(rp + 128);
+#if CSA2_OPT_PREF >= 2
+                                    prefetchL2(rp + 256);
+#endif
+                                }
+                            }
+                        }
+#endif
                     }
                 });
         }
@@ -1128,7 +1837,9 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 {
                     bool const is_swa = block_idx < args.num_orig_kv_blocks;
                     int const kb = g % NUM_KV_BUFS;
+                    R2DK_ST(idx_in_warpgroup == 0, kB_DQ_TOP, g);
                     plan.bar_raw_ready[kb].wait((g / NUM_KV_BUFS) & 1);
+                    R2DK_ST(idx_in_warpgroup == 0, kB_DQ_RAW, g);
                     uint32_t const dst_main = kv0_base + kb * kv_buf_stride;
                     uint32_t const dst_buf = kv_raw0 + kb * kv_buf_stride;
                     uint8_t const* raw0 = reinterpret_cast<uint8_t const*>(plan.kv[kb].data());
@@ -1269,14 +1980,16 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
     {
         // ======================================= Q loader + epilogue warpgroup ===============================
         cutlass::arch::warpgroup_reg_alloc<IO_REGS>();
+#if !R2DK_PDL_CONTROL
         cudaGridDependencySynchronize();
+#endif
         int const t = idx_in_warpgroup;
         int const head = t % 64;
         int const half = t / 64;     // TMEM lanes 64..127 hold channels +64 (Q) / +128 (O) of the same head
         int const wq = (t / 32) % 2; // this warp's 32 heads: [32 * wq, 32 * wq + 32)
         int const hrow = t % 32;     // row within this warp's staging tile
         uint32_t const epi_base = cute::cast_smem_ptr_to_uint(plan.epi.data());
-        if (params.out_fp8 != nullptr)
+        if (is_mxfp8_out)
         {
             // The scale rows numTokens .. pad128(numTokens) - 1 are zeroed by all CTAs together.
             int const pad = (params.num_tokens + 127) / 128 * 128 - params.num_tokens;
@@ -1284,22 +1997,22 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
             {
                 int const group = i / (pad * 32);
                 int const row = params.num_tokens + i / 32 % pad;
-                *reinterpret_cast<uint32_t*>(params.out_scale + scaleWordOffset(group, row, i % 32, params.num_tokens))
-                    = 0;
+                stGlobalScaleU32(params.out_scale + scaleWordOffset(group, row, i % 32, params.num_tokens), 0);
             }
         }
 
         // Q of a later token (of every token when Q is E4M3), this thread's head and 64-channel half of each
         // 128-channel tile into registers as BF16. E4M3: 4 rounds of one 64x128 SW128 TMA box into the staging buffer
-        // (8 KB), read conflict-free under the swizzle and converted exactly. BF16: 16-byte global loads, one tile at a
-        // time (each tile's addresses depend on the previous tile's data, so at most 16 KB of loads per CTA are in
-        // flight). The registers are written to TMEM once the previous token's QK^T is done.
+        // (8 KB; with Q_ONE_ROUND all four boxes in one round through 32 KB, the token's RoPE row (rope_k >= 0) staged
+        // into plan.rope[rope_k % 4] meanwhile), read conflict-free under the swizzle and converted exactly. BF16:
+        // 16-byte global loads, one tile at a time (each tile's addresses depend on the previous tile's data, so at most
+        // 16 KB of loads per CTA are in flight). The registers are written to TMEM once the previous token's QK^T is done.
         uint32_t qreg[128];
         int qload_ctr = 0;
         uint32_t const q_zero = static_cast<uint32_t>(params.num_tokens) >> 31; // 0, unknown to the compiler
-        auto load_q = [&](int token_idx)
+        auto load_q = [&](int token_idx, [[maybe_unused]] int rope_k, [[maybe_unused]] bool wait_tma = true)
         {
-            if (!params.q_fp8)
+            if (!q_fp8)
             {
                 bf16 const* const src = static_cast<bf16 const*>(params.q) + token_idx * params.stride_q_tok
                     + head * params.stride_q_head + 64 * half;
@@ -1320,11 +2033,61 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 }
                 return;
             }
-            if (lane_idx == 0)
+            if (!CSA2_OPT_QOPT || wait_tma)
             {
-                bulkWaitGroupRead0(); // this warp's epilogue stores have finished reading the staging buffer
+                if (lane_idx == 0)
+                {
+                    bulkWaitGroupRead0(); // this warp's epilogue stores have finished reading the staging buffer
+                }
+                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg3_sync);
             }
-            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg3_sync);
+            if constexpr (Q_ONE_ROUND)
+            {
+                if (t == 0)
+                {
+                    CUTE_UNROLL
+                    for (int tile = 0; tile < 4; ++tile)
+                    {
+                        cute::SM90_TMA_LOAD_3D::copy(&tma_params.tensor_map_q, (uint64_t*) &plan.bar_qload,
+                            (uint64_t) TMA::CacheHintSm90::EVICT_FIRST, plan.epi.data() + tile * Q_BOX_BYTES, tile * 128,
+                            0, token_idx);
+                    }
+                    plan.bar_qload.arrive_and_expect_tx(4 * Q_BOX_BYTES);
+                }
+                if (rope_k >= 0 && t < 16)
+                {
+                    int const pos = __ldg(params.positions + token_idx);
+                    plan.rope[rope_k % 4][t]
+                        = __ldg(reinterpret_cast<float4 const*>(params.rope_cos_sin + (int64_t) pos * 64) + t);
+                }
+                plan.bar_qload.wait(qload_ctr & 1);
+                ++qload_ctr;
+                CUTE_UNROLL
+                for (int tile = 0; tile < 4; ++tile)
+                {
+                    uint32_t const row_base = epi_base + tile * Q_BOX_BYTES + head * 128;
+                    CUTE_UNROLL
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        uint4 v;
+                        asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                     : "r"(row_base + (((4 * half + c) ^ (head % 8)) << 4)));
+                        uint32_t const words[4] = {v.x, v.y, v.z, v.w};
+                        CUTE_UNROLL
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            qreg[tile * 32 + c * 8 + 2 * i] = e4m3x2ToBf16x2(words[i] & 0xFFFF);
+                            qreg[tile * 32 + c * 8 + 2 * i + 1] = e4m3x2ToBf16x2(words[i] >> 16);
+                        }
+                    }
+                }
+                // The next TMA (async proxy) rewrites the staging buffer: order these generic reads before it. The
+                // barrier also publishes the RoPE row.
+                fenceProxyAsyncSmem();
+                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg3_sync);
+                return;
+            }
             CUTE_UNROLL
             for (int tile = 0; tile < 4; ++tile)
             {
@@ -1367,6 +2130,30 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
             cutlass::arch::fence_view_async_tmem_store();
             tcgen05BeforeThreadSync();
             plan.bar_q_ready.arrive();
+        };
+        // qlo_spare: Q channels [0, 256) (tiles 0 and 1) at col_lo, then the buffer's q_lo_ready; channels [256, 512)
+        // at Q + 64, then q_hi_ready.
+        auto store_q_lo = [&](uint32_t col_lo, transac_bar_t& bar)
+        {
+            CUTE_UNROLL
+            for (int tile = 0; tile < 2; ++tile)
+            {
+                tmemStore32dp32b32x(col_lo + tile * 32, qreg + tile * 32);
+            }
+            cutlass::arch::fence_view_async_tmem_store();
+            tcgen05BeforeThreadSync();
+            bar.arrive();
+        };
+        auto store_q_hi = [&]()
+        {
+            CUTE_UNROLL
+            for (int tile = 2; tile < 4; ++tile)
+            {
+                tmemStore32dp32b32x(tmem_cols::Q + tile * 32, qreg + tile * 32);
+            }
+            cutlass::arch::fence_view_async_tmem_store();
+            tcgen05BeforeThreadSync();
+            plan.bar_q_hi_ready.arrive();
         };
 
         // Per-warp epilogue staging: one tile of 32 rows x 64 B, SW64. Each warp TMA-stores its own 32 heads, so no
@@ -1474,8 +2261,9 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 = exponents;
         };
 
-        // MXFP8 epilogue of a whole token. One copy of the code serves both halves of O; unrolled, it would crowd
-        // the instruction cache of the other roles. The CTA's last item frees no O half (nothing waits for it).
+        // MXFP8 epilogue of a whole token: the CTA's last item, and every item in the SM103 build (which reads the block
+        // maxima with tcgen05.ld.red). One copy of the code serves both halves of O; unrolled, it would crowd the
+        // instruction cache of the other roles. The CTA's last item frees no O half (nothing waits for it).
         auto epilogue_fp8 = [&](ItemArgs const& args, int k, bool last)
         {
             int const sb = k % 2;
@@ -1510,6 +2298,189 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 }
                 store_fp8(args.token_idx, hpart, o, o_max, o_scale2);
             }
+        };
+
+        // One 32-channel block (j) of one O half as MXFP8: store_fp8's arithmetic on one chunk, RoPE from shared memory.
+        // Returns the UE8M0 exponent, the 32 E4M3 bytes in q.
+        auto fp8_block = [&](int hpart, int j, uint32_t const(&o)[32], float o_max, float2 o_scale2, float4 const* rs,
+                             uint32_t(&q)[8]) -> uint32_t
+        {
+            float2 x[16];
+            CUTE_UNROLL
+            for (int e = 0; e < 16; ++e)
+            {
+                float2 const v = {__uint_as_float(o[2 * e]), __uint_as_float(o[2 * e + 1])};
+                x[e] = bf16PairToFloat2(float2ToBf16x2(float2Mul(v, o_scale2)));
+            }
+            bool const do_rope = (hpart == 1 && half == 1 && j >= 2);
+            if (do_rope)
+            {
+                CUTE_UNROLL
+                for (int e = 0; e < 16; e += 4)
+                {
+                    float4 const c = rs[((j - 2) * 16 + e) / 4];
+                    float4 const sn = rs[(32 + (j - 2) * 16 + e) / 4];
+                    x[e] = inverseRopePair(x[e], c.x, sn.x);
+                    x[e + 1] = inverseRopePair(x[e + 1], c.y, sn.y);
+                    x[e + 2] = inverseRopePair(x[e + 2], c.z, sn.z);
+                    x[e + 3] = inverseRopePair(x[e + 3], c.w, sn.w);
+                }
+            }
+            float amax = 0.F;
+            if (kTmemLoadMax && !do_rope)
+            {
+                amax = __bfloat162float(__float2bfloat16_rn(o_max * o_scale2.x));
+            }
+            else
+            {
+                CUTE_UNROLL
+                for (int e = 0; e < 16; ++e)
+                {
+                    amax = fmax3f(amax, fabsf(x[e].x), fabsf(x[e].y));
+                }
+            }
+            float factor;
+            uint32_t const exponent = mxfp8Exponent(amax, factor);
+            float2 const factor2 = {factor, factor};
+            CUTE_UNROLL
+            for (int i = 0; i < 8; ++i)
+            {
+                float2 a, b; // x * factor with the scalar fast-math multiply's flushing, two at a time
+                asm("mul.ftz.f32x2 %0, %1, %2;\n"
+                    : "=l"(reinterpret_cast<uint64_t&>(a))
+                    : "l"(reinterpret_cast<uint64_t const&>(x[2 * i])), "l"(reinterpret_cast<uint64_t const&>(factor2)));
+                asm("mul.ftz.f32x2 %0, %1, %2;\n"
+                    : "=l"(reinterpret_cast<uint64_t&>(b))
+                    : "l"(reinterpret_cast<uint64_t const&>(x[2 * i + 1])),
+                    "l"(reinterpret_cast<uint64_t const&>(factor2)));
+                q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
+            }
+            return exponent;
+        };
+
+        // The item's RoPE row into plan.rope[k % 4] (t < 16, one float4 each), then a warpgroup barrier.
+        auto stage_rope = [&](int token_idx, int k)
+        {
+            if (t < 16)
+            {
+                int const pos = __ldg(params.positions + token_idx);
+                plan.rope[k % 4][t]
+                    = __ldg(reinterpret_cast<float4 const*>(params.rope_cos_sin + (int64_t) pos * 64) + t);
+            }
+            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg3_sync);
+        };
+
+        // MXFP8 epilogue of a non-last whole token: one rolled loop over the 8 O chunks; O-lo is free once chunk 3 is
+        // read, O-hi once chunk 7 is.
+        auto epilogue_fp8_epc = [&](ItemArgs const& args, int k)
+        {
+            int const sb = k % 2;
+            plan.bar_stats_ready[sb].wait((k / 2) & 1);
+            float const o_scale = plan.stats_scale[sb][head];
+            plan.bar_stats_free[sb].arrive();
+            float2 const o_scale2 = {o_scale, o_scale};
+            float4 const* const rs = plan.rope[k % 4];
+            plan.bar_o_full.wait(k & 1);
+            tcgen05AfterThreadSync();
+            uint32_t exps = 0;
+#if CSA2_OPT_EPIPIPE
+            uint32_t cur[32], nxt[32];
+            float o_max_cur = 0.F, o_max_nxt = 0.F;
+            if constexpr (kTmemLoadMax)
+            {
+                tmemLoad32dp32b32xMaxAbs(tmem_cols::O, nxt, o_max_nxt);
+            }
+            else
+            {
+                tmemLoad32dp32b32x(tmem_cols::O, nxt);
+            }
+#pragma unroll 1
+            for (int c = 0; c < 8; ++c)
+            {
+                int const hpart = c >> 2, j = c & 3;
+                cutlass::arch::fence_view_async_tmem_load();
+                if (j == 3)
+                {
+                    tcgen05BeforeThreadSync();
+                    (hpart == 0 ? plan.bar_o_free_lo : plan.bar_o_free_hi).arrive();
+                }
+                CUTE_UNROLL
+                for (int i = 0; i < 32; ++i)
+                {
+                    cur[i] = nxt[i];
+                }
+                o_max_cur = o_max_nxt;
+                if (c < 7)
+                {
+                    if constexpr (kTmemLoadMax)
+                    {
+                        tmemLoad32dp32b32xMaxAbs(tmem_cols::O + (c + 1) * 32, nxt, o_max_nxt);
+                    }
+                    else
+                    {
+                        tmemLoad32dp32b32x(tmem_cols::O + (c + 1) * 32, nxt);
+                    }
+                }
+                if constexpr (CSA2_LAB_EPCNM)
+                {
+                    continue;
+                }
+                uint32_t q[8];
+                exps |= fp8_block(hpart, j, cur, o_max_cur, o_scale2, rs, q) << (8 * j);
+                uint8_t* const dst = params.out_fp8
+                    + ((int64_t) group * params.num_tokens + args.token_idx) * (kHeadsPerGroup * kHeadDim)
+                    + (head % kHeadsPerGroup) * kHeadDim + 256 * hpart + 128 * half + 32 * j;
+                stGlobalFp8V8(dst, q);
+                if (j == 3)
+                {
+                    stGlobalScaleU32(params.out_scale
+                            + scaleWordOffset(group, args.token_idx, (head % kHeadsPerGroup) * 4 + 2 * hpart + half,
+                                params.num_tokens),
+                        exps);
+                    exps = 0;
+                }
+            }
+#else
+#pragma unroll 1
+            for (int c = 0; c < 8; ++c)
+            {
+                int const hpart = c >> 2, j = c & 3;
+                uint32_t o[32];
+                float o_max = 0.F;
+                if constexpr (kTmemLoadMax)
+                {
+                    tmemLoad32dp32b32xMaxAbs(tmem_cols::O + c * 32, o, o_max);
+                }
+                else
+                {
+                    tmemLoad32dp32b32x(tmem_cols::O + c * 32, o);
+                }
+                cutlass::arch::fence_view_async_tmem_load();
+                if (j == 3)
+                {
+                    tcgen05BeforeThreadSync();
+                    (hpart == 0 ? plan.bar_o_free_lo : plan.bar_o_free_hi).arrive();
+                }
+                if constexpr (CSA2_LAB_EPCNM)
+                {
+                    continue;
+                }
+                uint32_t q[8];
+                exps |= fp8_block(hpart, j, o, o_max, o_scale2, rs, q) << (8 * j);
+                uint8_t* const dst = params.out_fp8
+                    + ((int64_t) group * params.num_tokens + args.token_idx) * (kHeadsPerGroup * kHeadDim)
+                    + (head % kHeadsPerGroup) * kHeadDim + 256 * hpart + 128 * half + 32 * j;
+                stGlobalFp8V8(dst, q);
+                if (j == 3)
+                {
+                    stGlobalScaleU32(params.out_scale
+                            + scaleWordOffset(group, args.token_idx, (head % kHeadsPerGroup) * 4 + 2 * hpart + half,
+                                params.num_tokens),
+                        exps);
+                    exps = 0;
+                }
+            }
+#endif
         };
 
         auto epilogue = [&](ItemArgs const& args, int k)
@@ -1549,34 +2520,40 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 int const ch0 = 256 * hpart + 128 * half; // channel base of this thread's 128 values
                 if (!args.is_split)
                 {
-                    CUTE_UNROLL
-                    for (int j = 0; j < 4; ++j)
+                    if constexpr (!MXFP8_ONLY)
                     {
-                        uint4 chunk[4];
-                        uint32_t* cw = (uint32_t*) chunk;
                         CUTE_UNROLL
-                        for (int e = 0; e < 16; ++e)
+                        for (int j = 0; j < 4; ++j)
                         {
-                            float2 v = {__uint_as_float(o[j * 32 + 2 * e]), __uint_as_float(o[j * 32 + 2 * e + 1])};
-                            cw[e] = float2ToBf16x2(float2Mul(v, o_scale2));
+                            uint4 chunk[4];
+                            uint32_t* cw = (uint32_t*) chunk;
+                            CUTE_UNROLL
+                            for (int e = 0; e < 16; ++e)
+                            {
+                                float2 v = {__uint_as_float(o[j * 32 + 2 * e]), __uint_as_float(o[j * 32 + 2 * e + 1])};
+                                cw[e] = float2ToBf16x2(float2Mul(v, o_scale2));
+                            }
+                            stage_and_store(chunk, true, ch0 + 32 * j, args.token_idx);
                         }
-                        stage_and_store(chunk, true, ch0 + 32 * j, args.token_idx);
                     }
                 }
                 else
                 {
-                    CUTE_UNROLL
-                    for (int j = 0; j < 8; ++j)
+                    if constexpr (HAS_SPLIT)
                     {
-                        uint4 chunk[4];
-                        float* cf = (float*) chunk;
                         CUTE_UNROLL
-                        for (int e = 0; e < 16; e += 2)
+                        for (int j = 0; j < 8; ++j)
                         {
-                            float2 v = {__uint_as_float(o[j * 16 + e]), __uint_as_float(o[j * 16 + e + 1])};
-                            *(float2*) (cf + e) = float2Mul(v, o_scale2);
+                            uint4 chunk[4];
+                            float* cf = (float*) chunk;
+                            CUTE_UNROLL
+                            for (int e = 0; e < 16; e += 2)
+                            {
+                                float2 v = {__uint_as_float(o[j * 16 + e]), __uint_as_float(o[j * 16 + e + 1])};
+                                *(float2*) (cf + e) = float2Mul(v, o_scale2);
+                            }
+                            stage_and_store(chunk, false, ch0 + 16 * j, args.slot);
                         }
-                        stage_and_store(chunk, false, ch0 + 16 * j, args.slot);
                     }
                 }
             }
@@ -1634,42 +2611,48 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
                 cutlass::arch::fence_view_async_tmem_load();
                 if (!args.is_split)
                 {
-                    // 128 channels = 2 boxes of 64; box b2 of this hpart at stage + (2 hpart + b2) * 4 KB
-                    CUTE_UNROLL
-                    for (int b2 = 0; b2 < 2; ++b2)
+                    if constexpr (!MXFP8_ONLY)
                     {
-                        uint32_t const box = stage + (2 * hpart + b2) * 4096 + hrow * 128;
+                        // 128 channels = 2 boxes of 64; box b2 of this hpart at stage + (2 hpart + b2) * 4 KB
                         CUTE_UNROLL
-                        for (int c = 0; c < 8; ++c)
+                        for (int b2 = 0; b2 < 2; ++b2)
                         {
-                            uint32_t w[4];
+                            uint32_t const box = stage + (2 * hpart + b2) * 4096 + hrow * 128;
                             CUTE_UNROLL
-                            for (int e = 0; e < 4; ++e)
+                            for (int c = 0; c < 8; ++c)
                             {
-                                int const i = b2 * 64 + c * 8 + 2 * e;
-                                float2 v = {__uint_as_float(o[i]), __uint_as_float(o[i + 1])};
-                                w[e] = float2ToBf16x2(float2Mul(v, o_scale2));
+                                uint32_t w[4];
+                                CUTE_UNROLL
+                                for (int e = 0; e < 4; ++e)
+                                {
+                                    int const i = b2 * 64 + c * 8 + 2 * e;
+                                    float2 v = {__uint_as_float(o[i]), __uint_as_float(o[i + 1])};
+                                    w[e] = float2ToBf16x2(float2Mul(v, o_scale2));
+                                }
+                                stSharedV4(box + ((c ^ rsw) << 4), make_uint4(w[0], w[1], w[2], w[3]));
                             }
-                            stSharedV4(box + ((c ^ rsw) << 4), make_uint4(w[0], w[1], w[2], w[3]));
                         }
                     }
                 }
                 else
                 {
-                    // 128 channels = 4 boxes of 32 fp32; box b4 of this hpart at stage + (4 hpart + b4) * 4 KB
-                    CUTE_UNROLL
-                    for (int b4 = 0; b4 < 4; ++b4)
+                    if constexpr (HAS_SPLIT)
                     {
-                        uint32_t const box = stage + (4 * hpart + b4) * 4096 + hrow * 128;
+                        // 128 channels = 4 boxes of 32 fp32; box b4 of this hpart at stage + (4 hpart + b4) * 4 KB
                         CUTE_UNROLL
-                        for (int c = 0; c < 8; ++c)
+                        for (int b4 = 0; b4 < 4; ++b4)
                         {
-                            int const i = b4 * 32 + c * 4;
-                            float2 v0 = float2Mul({__uint_as_float(o[i]), __uint_as_float(o[i + 1])}, o_scale2);
-                            float2 v1 = float2Mul({__uint_as_float(o[i + 2]), __uint_as_float(o[i + 3])}, o_scale2);
-                            stSharedV4(box + ((c ^ rsw) << 4),
-                                make_uint4(__float_as_uint(v0.x), __float_as_uint(v0.y), __float_as_uint(v1.x),
-                                    __float_as_uint(v1.y)));
+                            uint32_t const box = stage + (4 * hpart + b4) * 4096 + hrow * 128;
+                            CUTE_UNROLL
+                            for (int c = 0; c < 8; ++c)
+                            {
+                                int const i = b4 * 32 + c * 4;
+                                float2 v0 = float2Mul({__uint_as_float(o[i]), __uint_as_float(o[i + 1])}, o_scale2);
+                                float2 v1 = float2Mul({__uint_as_float(o[i + 2]), __uint_as_float(o[i + 3])}, o_scale2);
+                                stSharedV4(box + ((c ^ rsw) << 4),
+                                    make_uint4(__float_as_uint(v0.x), __float_as_uint(v0.y), __float_as_uint(v1.x),
+                                        __float_as_uint(v1.y)));
+                            }
                         }
                     }
                 }
@@ -1706,56 +2689,152 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
             // Q of item 0 is staged by the MMA warp (TMA + UTCCP) unless it is E4M3; later items go through the
             // staging buffer.
             ItemArgs prev = get_item(0);
-            if (params.q_fp8)
+            // SM100/SM107 build: the non-last MXFP8 epilogues are the rolled per-chunk loop, with RoPE rows from shared
+            // memory.
+            bool const epc = is_mxfp8_out && !kIsSm103;
+            if (epc && !Q_ONE_ROUND)
             {
-                load_q(prev.token_idx);
-                store_q();
+                stage_rope(prev.token_idx, 0);
             }
-#pragma unroll 1
-            for (int k = 1; k < num_items; ++k)
+            if (q_fp8)
             {
-                ItemArgs const cur = get_item(k);
-                load_q(cur.token_idx);
-                plan.bar_q_free.wait((k - 1) & 1);
-                tcgen05AfterThreadSync();
-                store_q();
-                if (!prev.is_split && params.out_fp8 != nullptr)
+                load_q(prev.token_idx, epc ? 0 : -1, false);
+                if (qlo_spare)
                 {
-                    epilogue_fp8(prev, k - 1, false);
+                    store_q_lo(tmem_cols::Q, plan.bar_q_lo_ready[0]);
+                    store_q_hi();
                 }
                 else
                 {
-                    epilogue(prev, k - 1);
+                    store_q();
                 }
+            }
+            if constexpr (!(kMid && MXFP8_ONLY))
+            {
+                bool prev_used_tma = false;
+#pragma unroll 1
+                for (int k = 1; k < num_items; ++k)
+                {
+                    ItemArgs const cur = get_item(k);
+                    if (epc && !Q_ONE_ROUND)
+                    {
+                        stage_rope(cur.token_idx, k);
+                    }
+                    load_q(cur.token_idx, epc ? k : -1, prev_used_tma);
+                    if (qlo_spare)
+                    {
+                        // Buffer k % 2 last held item k - 2's Q, whose QK^T completed before item k - 1's Q was stored.
+                        store_q_lo((k & 1) ? tmem_cols::Q_SPARE : tmem_cols::Q, plan.bar_q_lo_ready[k & 1]);
+                    }
+                    plan.bar_q_free.wait((k - 1) & 1);
+                    tcgen05AfterThreadSync();
+                    if (qlo_spare)
+                    {
+                        store_q_hi();
+                    }
+                    else
+                    {
+                        store_q();
+                    }
+                    if (!prev.is_split && is_mxfp8_out)
+                    {
+                        if (epc)
+                        {
+                            epilogue_fp8_epc(prev, k - 1);
+                        }
+                        else
+                        {
+                            if constexpr (!MXFP8_ONLY)
+                            {
+                                epilogue_fp8(prev, k - 1, false);
+                            }
+                        }
+                        prev_used_tma = false;
+                    }
+                    else
+                    {
+                        if constexpr (!MXFP8_ONLY || HAS_SPLIT)
+                        {
+                            epilogue(prev, k - 1);
+                            prev_used_tma = true;
+                        }
+                    }
+                    if constexpr (HAS_SPLIT)
+                    {
+                        if (prev.is_split)
+                        {
+                            publish(prev);
+                        }
+                    }
+                    prev = cur;
+                }
+            }
+            if (!prev.is_split && is_mxfp8_out)
+            {
+                if constexpr (CSA2_LAB_NOLAST)
+                {
+                }
+                else if constexpr (EPI_SPLIT)
+                {
+                    // O columns [128, 256) of the CTA's whole token; the softmax warpgroup stores [0, 128).
+                    int const k = (kMid && MXFP8_ONLY) ? 0 : (num_items - 1);
+                    plan.bar_stats_ready[k % 2].wait((k / 2) & 1);
+                    float const o_scale = plan.stats_scale[k % 2][head];
+                    plan.bar_stats_free[k % 2].arrive();
+                    plan.bar_o_full.wait(k & 1);
+                    tcgen05AfterThreadSync();
+                    storeFp8HalfRolled(params, prev.token_idx, 1, head, half, o_scale, plan.rope[k % 4]);
+                }
+                else
+                {
+                    if constexpr (!MXFP8_ONLY)
+                    {
+                        epilogue_fp8(prev, num_items - 1, true);
+                    }
+                }
+            }
+            else
+            {
+                if constexpr (!MXFP8_ONLY || HAS_SPLIT)
+                {
+                    epilogue_last(prev, num_items - 1);
+                }
+            }
+            if constexpr (HAS_SPLIT)
+            {
                 if (prev.is_split)
                 {
                     publish(prev);
                 }
-                prev = cur;
             }
-            if (!prev.is_split && params.out_fp8 != nullptr)
+            if constexpr (!MXFP8_ONLY || HAS_SPLIT)
             {
-                epilogue_fp8(prev, num_items - 1, true);
-            }
-            else
-            {
-                epilogue_last(prev, num_items - 1);
-            }
-            if (prev.is_split)
-            {
-                publish(prev);
-            }
-            if (lane_idx == 0)
-            {
-                bulkWaitGroupRead0(); // the staged tiles must stay valid until the stores have read them
+                if (lane_idx == 0)
+                {
+                    bulkWaitGroupRead0(); // the staged tiles must stay valid until the stores have read them
+                }
             }
         }
     }
 
     __syncthreads();
+#if R2DK_STAMPS
+    if (threadIdx.x == 0)
+    {
+        r2dkStampGlobal(1);
+    }
+#endif
     if (warp_idx == 0)
     {
-        cute::TMEM::Allocator1Sm().free(0, 512);
+        if (qlo_spare)
+        {
+            asm volatile("tcgen05.dealloc.exclusive.cta_group::1.sync.aligned.b32 %0, %1;\n" ::"r"(0), "n"(TMEM_COLS_SM107)
+                         : "memory");
+        }
+        else
+        {
+            cute::TMEM::Allocator1Sm().free(0, TMEM_COLS);
+        }
     }
 #else
     asm volatile("trap;");
@@ -1763,10 +2842,1075 @@ __device__ void Csa2Kernel::devfunc(KernelParams const& params, TmaParams const&
 }
 
 __global__ void __launch_bounds__(Csa2Kernel::NUM_THREADS, 1, 1) csa2SparseDecodeKernel(
-    __grid_constant__ KernelParams const params, __grid_constant__ Csa2Kernel::TmaParams const tma_params)
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
 {
     Csa2Kernel::devfunc(params, tma_params);
 }
+
+namespace kv4
+{
+
+//! The 4-K/V-buffer instance (SM107 with E4M3 Q, oversized shared-memory mode). Same name in its own namespace, so a
+//! trace shows it as the decode kernel. The SM103 build, which never runs on SM107, compiles a trap instead.
+__global__ void __launch_bounds__(Csa2KernelKv4::NUM_THREADS, 1, 1) csa2SparseDecodeKernel(
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
+{
+#if defined(CSA2_SPARSE_DECODE_SM103)
+    asm volatile("trap;");
+#else
+    Csa2KernelKv4::devfunc(params, tma_params);
+#endif
+}
+
+#if CSA2_OPT_SLIM
+__global__ void __launch_bounds__(Csa2KernelKv4MxNs::NUM_THREADS, 1, 1) csa2SparseDecodeKernelMxNs(
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
+{
+#if defined(CSA2_SPARSE_DECODE_SM103)
+    asm volatile("trap;");
+#else
+    Csa2KernelKv4MxNs::devfunc(params, tma_params);
+#endif
+}
+
+__global__ void __launch_bounds__(Csa2KernelKv4MxSp::NUM_THREADS, 1, 1) csa2SparseDecodeKernelMxSp(
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
+{
+#if defined(CSA2_SPARSE_DECODE_SM103)
+    asm volatile("trap;");
+#else
+    Csa2KernelKv4MxSp::devfunc(params, tma_params);
+#endif
+}
+#endif
+
+} // namespace kv4
+
+namespace kv4mid
+{
+
+//! The mid-row 4-K/V-buffer instance (SM107 with E4M3 Q, every CTA one whole token; see Csa2KernelT's kMid). Same name
+//! in its own namespace; the SM103 build compiles a trap instead.
+__global__ void __launch_bounds__(Csa2KernelKv4Mid::NUM_THREADS, 1, 1) csa2SparseDecodeKernel(
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
+{
+#if defined(CSA2_SPARSE_DECODE_SM103)
+    asm volatile("trap;");
+#else
+    Csa2KernelKv4Mid::devfunc(params, tma_params);
+#endif
+}
+
+#if CSA2_OPT_SLIM || CSA2_OPT_MID_SLIM
+__global__ void __launch_bounds__(Csa2KernelKv4MidMx::NUM_THREADS, 1, 1) csa2SparseDecodeKernelMx(
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
+{
+#if defined(CSA2_SPARSE_DECODE_SM103)
+    asm volatile("trap;");
+#else
+    Csa2KernelKv4MidMx::devfunc(params, tma_params);
+#endif
+}
+#endif
+
+} // namespace kv4mid
+
+template <int kStartC, int kEndC, int kRelLoAt, int kRelHiAt, bool kByteScale, bool kStNa>
+__device__ __forceinline__ void storeFp8ChunksSwa(KernelParams const& params, int token, int head, int half,
+    float o_scale, float4 const* rs, canon_bar_t& bar_o_free_lo, canon_bar_t& bar_o_free_hi)
+{
+    int const group = head / kHeadsPerGroup;
+    float2 const o_scale2 = {o_scale, o_scale};
+    uint8_t* const dst_base = params.out_fp8
+        + ((int64_t) group * params.num_tokens + token) * (kHeadsPerGroup * kHeadDim)
+        + (head % kHeadsPerGroup) * kHeadDim + 128 * half;
+    uint32_t cur[32], nxt[32];
+    tmemLoad32dp32b32x(kStartC * 32, nxt);
+    uint32_t exponents = 0;
+#pragma unroll 1
+    for (int c = kStartC; c < kEndC; ++c)
+    {
+        int const hpart = c >> 2;
+        int const j = c & 3;
+        cutlass::arch::fence_view_async_tmem_load();
+        CUTE_UNROLL
+        for (int i = 0; i < 32; ++i)
+        {
+            cur[i] = nxt[i];
+        }
+        if constexpr (kRelLoAt >= kStartC && kRelLoAt < kEndC)
+        {
+            if (c == kRelLoAt)
+            {
+                tcgen05BeforeThreadSync();
+                bar_o_free_lo.arrive();
+            }
+        }
+        if constexpr (kRelHiAt >= kStartC && kRelHiAt < kEndC)
+        {
+            if (c == kRelHiAt)
+            {
+                tcgen05BeforeThreadSync();
+                bar_o_free_hi.arrive();
+            }
+        }
+        if (c + 1 < kEndC)
+        {
+            tmemLoad32dp32b32x((c + 1) * 32, nxt);
+        }
+        float2 x[16];
+        CUTE_UNROLL
+        for (int e = 0; e < 16; ++e)
+        {
+            float2 const v = {__uint_as_float(cur[2 * e]), __uint_as_float(cur[2 * e + 1])};
+            x[e] = bf16PairToFloat2(float2ToBf16x2(float2Mul(v, o_scale2)));
+        }
+        if constexpr (kEndC > 6)
+        {
+            if (hpart == 1 && half == 1 && j >= 2)
+            {
+                CUTE_UNROLL
+                for (int e = 0; e < 16; e += 4)
+                {
+                    float4 const cc = rs[((j - 2) * 16 + e) / 4];
+                    float4 const sn = rs[(32 + (j - 2) * 16 + e) / 4];
+                    x[e] = inverseRopePair(x[e], cc.x, sn.x);
+                    x[e + 1] = inverseRopePair(x[e + 1], cc.y, sn.y);
+                    x[e + 2] = inverseRopePair(x[e + 2], cc.z, sn.z);
+                    x[e + 3] = inverseRopePair(x[e + 3], cc.w, sn.w);
+                }
+            }
+        }
+        float amax = 0.F;
+        CUTE_UNROLL
+        for (int e = 0; e < 16; ++e)
+        {
+            amax = fmax3f(amax, fabsf(x[e].x), fabsf(x[e].y));
+        }
+        float factor;
+        uint32_t const exp = mxfp8Exponent(amax, factor);
+        float2 const factor2 = {factor, factor};
+        uint32_t q[8];
+        CUTE_UNROLL
+        for (int i = 0; i < 8; ++i)
+        {
+            float2 a, b;
+            asm("mul.ftz.f32x2 %0, %1, %2;\n"
+                : "=l"(reinterpret_cast<uint64_t&>(a))
+                : "l"(reinterpret_cast<uint64_t const&>(x[2 * i])), "l"(reinterpret_cast<uint64_t const&>(factor2)));
+            asm("mul.ftz.f32x2 %0, %1, %2;\n"
+                : "=l"(reinterpret_cast<uint64_t&>(b))
+                : "l"(reinterpret_cast<uint64_t const&>(x[2 * i + 1])),
+                "l"(reinterpret_cast<uint64_t const&>(factor2)));
+            q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
+        }
+        uint8_t* const dst = dst_base + 256 * hpart + 32 * j;
+        if constexpr (kStNa)
+        {
+            asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst),
+                         "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                         : "memory");
+        }
+        else
+        {
+            asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst), "r"(q[0]), "r"(q[1]),
+                         "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                         : "memory");
+        }
+        if constexpr (kByteScale)
+        {
+            params.out_scale[scaleWordOffset(
+                                 group, token, (head % kHeadsPerGroup) * 4 + 2 * hpart + half, params.num_tokens)
+                + j]
+                = static_cast<uint8_t>(exp);
+        }
+        else
+        {
+            exponents |= exp << (8 * j);
+            if (j == 3)
+            {
+                if constexpr (kStNa)
+                {
+                    asm volatile("st.global.L1::no_allocate.b32 [%0], %1;" ::"l"(
+                                     params.out_scale
+                                     + scaleWordOffset(group, token, (head % kHeadsPerGroup) * 4 + 2 * hpart + half,
+                                         params.num_tokens)),
+                                 "r"(exponents)
+                                 : "memory");
+                }
+                else
+                {
+                    *reinterpret_cast<uint32_t*>(params.out_scale
+                        + scaleWordOffset(
+                            group, token, (head % kHeadsPerGroup) * 4 + 2 * hpart + half, params.num_tokens))
+                        = exponents;
+                }
+                exponents = 0;
+            }
+        }
+    }
+}
+
+template <int kNumKvBufs, int kEpiMode, bool kStNa>
+struct Csa2KernelSwa128T
+{
+    static constexpr int D_Q = kHeadDim;
+    static constexpr int D_K = kHeadDim;
+    static constexpr int D_V = kHeadDim;
+    static constexpr int B_H = kNumHeads;
+    static constexpr int B_TOPK = 64;
+    static constexpr int NUM_KV_BUFS = kNumKvBufs;
+    static_assert(NUM_KV_BUFS == 2 || NUM_KV_BUFS == 4);
+    static_assert(kEpiMode >= 1 && kEpiMode <= 3);
+    static constexpr int NUM_INDEX_BUFS = 8;
+    static constexpr int NUM_THREADS = 128 * 4;
+    static constexpr float MAX_INIT_VAL = -1e30f;
+
+    static constexpr int SOFTMAX_REGS = 176;
+    static constexpr int PRODUCER_REGS = 48;
+    static constexpr int DEQUANT_REGS = (kEpiMode == 1) ? 120 : 144;
+    static constexpr int IO_REGS = (kEpiMode == 1) ? 168 : 144;
+    static_assert(SOFTMAX_REGS + PRODUCER_REGS + DEQUANT_REGS + IO_REGS == 512);
+
+    static constexpr int SWA_GROUP_PITCH = (4 * kSwaRowBytes + 127) / 128 * 128;
+    static constexpr int Q_BOX_BYTES = B_H * 128;
+    static constexpr int EPI_BYTES = (D_Q / 128) * Q_BOX_BYTES;
+
+    struct tmem_cols
+    {
+        static constexpr int O = 0;
+        static constexpr int Q = 256;
+        static constexpr int P = 384;
+        static constexpr int Q_SPARE = 512;
+    };
+    static constexpr int TMEM_COLS_SM107 = 576;
+
+    using SmemLayoutS
+        = decltype(tile_to_shape(UMMA::Layout_K_INTER_Atom<bf16>{}, Shape<Int<B_H>, Int<B_TOPK>>{}, Step<_1, _2>{}));
+
+    template <int NUM_TILES>
+    using SmemLayoutKTiles_SW128 = decltype(coalesce(
+        tile_to_shape(UMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<B_H>, Int<64 * NUM_TILES>>{}, Step<_1, _2>{}),
+        Shape<_1, _1>{}));
+
+    template <int NUM_TILES>
+    using SmemLayoutKTiles_DualGemm_SW128 = decltype(coalesce(
+        tile_to_shape(UMMA::Layout_K_SW128_Atom<bf16>{}, Shape<Int<B_H * 2>, Int<64 * NUM_TILES>>{}, Step<_1, _2>{}),
+        Shape<_1, _1>{}));
+
+    template <int NUM_TILES>
+    using SmemLayoutKTilesTransposed_SW128 = decltype(composition(SmemLayoutKTiles_SW128<NUM_TILES>{},
+        Layout<Shape<Int<64 * NUM_TILES>, Int<B_TOPK>>, Stride<Int<B_TOPK>, _1>>{}));
+
+    struct PlanS
+    {
+        array_aligned<bf16, cosize_v<SmemLayoutS>, 1024> s[2];
+    };
+
+    struct PlanKv
+    {
+        array_aligned<bf16, B_TOPK * D_K, 1024> kv[NUM_KV_BUFS];
+        array_aligned<uint8_t, EPI_BYTES, 1024> epi;
+    };
+
+    struct SharedMemoryPlan : PlanS, PlanKv
+    {
+        float rowwise_max_buf[2][128];
+        float rowwise_li_buf[128];
+        float stats_scale[2][B_H];
+        float4 rope[8][16];
+        char is_token_valid[NUM_INDEX_BUFS][B_TOPK / 8];
+        CUTE_ALIGNAS(16) int tma_coord[NUM_INDEX_BUFS][B_TOPK];
+        array_aligned<uint32_t, 1> tmem_start_addr;
+        canon_bar_t bar_index_ready[NUM_INDEX_BUFS], bar_index_free[NUM_INDEX_BUFS];
+        canon_bar_t bar_raw_ready[NUM_KV_BUFS];
+        canon_bar_t bar_kv_ready_lo[NUM_KV_BUFS], bar_kv_ready[NUM_KV_BUFS], bar_sv_done[NUM_KV_BUFS];
+        canon_bar_t bar_qk_done[2], bar_p_free[2];
+        canon_bar_t bar_qkhi_intra[4];
+        canon_bar_t bar_so_ready[2];
+        canon_bar_t bar_q_lo_ready[2], bar_q_hi_ready, bar_q_free;
+        canon_bar_t bar_qload;
+        canon_bar_t bar_o_full, bar_o_free_lo, bar_o_free_hi;
+        canon_bar_t bar_stats_ready[2], bar_stats_free[2];
+    };
+
+    static constexpr size_t SMEM_SIZE = sizeof(SharedMemoryPlan);
+    static_assert(SMEM_SIZE <= (NUM_KV_BUFS > 2 ? kMaxOversizedSmemBytes : kMaxSmemBytes),
+        "SWA128 shared memory plan exceeds limit");
+
+    using TiledMMA_P = decltype(make_tiled_mma(
+        MmaWsTsBf16NoElect<bf16, bf16, float, B_H, B_TOPK * 2, UMMA::Major::K, UMMA::Major::K>{}));
+    using TiledMMA_O
+        = decltype(make_tiled_mma(MmaWsSsBf16NoElect<bf16, bf16, float, B_H, 256, UMMA::Major::K, UMMA::Major::MN>{}));
+    using TmaParams = Csa2TmaParams;
+
+    static __device__ void devfunc(KernelParams const& params, TmaParams const& tma_params)
+    {
+#if defined(CSA2_SPARSE_DECODE_ARCH_SUPPORTED) && !defined(CSA2_SPARSE_DECODE_SM103)
+        int const warpgroup_idx = cutlass::canonical_warp_group_idx();
+        int const idx_in_warpgroup = threadIdx.x % 128;
+        int const warp_idx = cutlass::canonical_warp_idx_sync();
+        int const lane_idx = threadIdx.x % 32;
+
+        extern __shared__ __align__(1024) char wksp_buf[];
+        SharedMemoryPlan& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
+
+        if (warp_idx == 0)
+        {
+            if (elect_one_sync())
+            {
+                cute::prefetch_tma_descriptor(&tma_params.tensor_map_swa);
+                cute::prefetch_tma_descriptor(&tma_params.tensor_map_q);
+                for (int i = 0; i < NUM_INDEX_BUFS; ++i)
+                {
+                    plan.bar_index_ready[i].init(32);
+                    plan.bar_index_free[i].init(128 + 16);
+                }
+                for (int i = 0; i < NUM_KV_BUFS; ++i)
+                {
+                    plan.bar_raw_ready[i].init(1);
+                    plan.bar_kv_ready_lo[i].init(128);
+                    plan.bar_kv_ready[i].init(128);
+                    plan.bar_sv_done[i].init(1);
+                }
+                for (int i = 0; i < 4; ++i)
+                {
+                    plan.bar_qkhi_intra[i].init(1);
+                }
+                for (int i = 0; i < 2; ++i)
+                {
+                    plan.bar_qk_done[i].init(1);
+                    plan.bar_p_free[i].init(128);
+                    plan.bar_so_ready[i].init(128);
+                    plan.bar_stats_ready[i].init(128);
+                    plan.bar_stats_free[i].init(kEpiMode == 3 ? 256 : 128);
+                }
+                plan.bar_q_lo_ready[0].init(128);
+                plan.bar_q_lo_ready[1].init(128);
+                plan.bar_q_hi_ready.init(128);
+                plan.bar_q_free.init(1);
+                plan.bar_qload.init(1);
+                plan.bar_o_full.init(1);
+                plan.bar_o_free_lo.init(kEpiMode == 3 ? 256 : 128);
+                plan.bar_o_free_hi.init(kEpiMode == 3 ? 256 : 128);
+                cutlass::arch::fence_barrier_init();
+            }
+            asm volatile("tcgen05.alloc.exclusive.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n" ::"r"(
+                             cute::cast_smem_ptr_to_uint(plan.tmem_start_addr.data())),
+                         "n"(TMEM_COLS_SM107)
+                         : "memory");
+            if (plan.tmem_start_addr.data()[0] != 0)
+            {
+                asm volatile("trap;");
+            }
+            cute::TMEM::Allocator1Sm().release_allocation_lock();
+        }
+        __syncthreads();
+
+        int const nb = max((params.swa_topk + B_TOPK - 1) / B_TOPK, 1);
+        int const full_tokens = params.full_per_cta * (int) gridDim.y;
+        int const rem_tokens = params.num_tokens - full_tokens;
+        int const cta = blockIdx.y;
+        int const nrem = cta < rem_tokens ? 1 : 0;
+        int const num_items = nrem + params.full_per_cta;
+        bool const has_work = num_items > 0;
+
+        auto get_tok = [&](int k) -> int
+        {
+            if (k < nrem)
+            {
+                return full_tokens + cta;
+            }
+            int const fk = k - nrem;
+#if CSA2_SWA128_STRIPE == 1
+            return fk * (int) gridDim.y + cta;
+#else
+            return cta * params.full_per_cta + fk;
+#endif
+        };
+
+        if (warpgroup_idx == 0)
+        {
+            cutlass::arch::warpgroup_reg_alloc<SOFTMAX_REGS>();
+            cudaGridDependencySynchronize();
+            if (threadIdx.x == 0)
+            {
+                cudaTriggerProgrammaticLaunchCompletion();
+            }
+            float2 const scale = float2{params.sm_scale_log2, params.sm_scale_log2};
+            int const sS_off = lane_idx * 8 + (warp_idx & 1) * (B_H / 2) * 8 + (warp_idx / 2) * B_H * (B_TOPK / 2);
+            int const head = idx_in_warpgroup % 64;
+            int const half = idx_in_warpgroup / 64;
+            float const attn_sink = __ldg(params.attn_sink + head) * CUDART_L2E_F;
+
+            int g = 0;
+#pragma unroll 1
+            for (int k = 0; k < num_items; ++k)
+            {
+                int const tok = get_tok(k);
+                float mi = MAX_INIT_VAL;
+                float li = 0.0f;
+                float real_mi = -CUDART_INF_F;
+
+                CUTE_NO_UNROLL
+                for (int block_idx = 0; block_idx < nb; ++block_idx, ++g)
+                {
+                    int const ib = g % NUM_INDEX_BUFS;
+                    int const pb = g & 1;
+                    float4* xchg = reinterpret_cast<float4*>(plan.s[pb].data());
+                    plan.bar_index_ready[ib].wait((g / NUM_INDEX_BUFS) & 1);
+                    plan.bar_qk_done[pb].wait((g >> 1) & 1);
+                    tcgen05AfterThreadSync();
+
+                    float p[B_TOPK / 2], p_peer[B_TOPK / 2];
+                    int const pcol = tmem_cols::P + pb * 64;
+                    if (warp_idx < 2)
+                    {
+                        tmemLoad32dp32b32x(pcol, p);
+                        tmemLoad32dp32b32x(pcol + 32, p_peer);
+                    }
+                    else
+                    {
+                        tmemLoad32dp32b32x(pcol, p_peer);
+                        tmemLoad32dp32b32x(pcol + 32, p);
+                    }
+                    cutlass::arch::fence_view_async_tmem_load();
+                    tcgen05BeforeThreadSync();
+                    plan.bar_p_free[pb].arrive();
+
+                    if (g >= 2)
+                    {
+                        plan.bar_sv_done[(g - 2) % NUM_KV_BUFS].wait(((g - 2) / NUM_KV_BUFS) & 1);
+                    }
+                    CUTE_UNROLL
+                    for (int r = 0; r < 2; ++r)
+                    {
+                        if (r == 1)
+                        {
+                            NamedBarrier::arrive_and_wait(64, NamedBarriers::wg0_warp02_sync + (warp_idx & 1));
+                        }
+                        CUTE_UNROLL
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            xchg[(warp_idx ^ 2) * 128 + i * 32 + lane_idx] = *(float4*) (p_peer + (4 * r + i) * 4);
+                        }
+                        NamedBarrier::arrive_and_wait(64, NamedBarriers::wg0_warp02_sync + (warp_idx & 1));
+                        CUTE_UNROLL
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            float2 t2[2];
+                            *(float4*) t2 = xchg[warp_idx * 128 + i * 32 + lane_idx];
+                            float2* cur_p = (float2*) (p + (4 * r + i) * 4);
+                            cur_p[0] = float2Add(cur_p[0], t2[0]);
+                            cur_p[1] = float2Add(cur_p[1], t2[1]);
+                        }
+                    }
+
+                    uint32_t valid_mask = *((uint32_t*) plan.is_token_valid[ib] + half);
+                    if (valid_mask != 0xffffffffu)
+                    {
+                        CUTE_UNROLL
+                        for (int i = 0; i < B_TOPK / 2; i += 1)
+                        {
+                            if (!(valid_mask >> i & 1))
+                            {
+                                p[i] = -CUDART_INF_F;
+                            }
+                        }
+                    }
+
+                    float cur_pi_max = fmax3f(p[0], p[1], p[2]);
+                    CUTE_UNROLL
+                    for (int i = 3; i < (B_TOPK / 2) - 1; i += 2)
+                    {
+                        cur_pi_max = fmax3f(cur_pi_max, p[i], p[i + 1]);
+                    }
+                    cur_pi_max = max(cur_pi_max, p[B_TOPK / 2 - 1]);
+                    cur_pi_max *= params.sm_scale_log2;
+
+                    plan.rowwise_max_buf[pb][idx_in_warpgroup] = cur_pi_max;
+                    NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
+                    plan.bar_index_free[ib].arrive();
+                    cur_pi_max = max(cur_pi_max, plan.rowwise_max_buf[pb][idx_in_warpgroup ^ 64]);
+                    real_mi = max(real_mi, cur_pi_max);
+                    bool const should_scale_o = __any_sync(0xffffffff, cur_pi_max - mi > 6.0f);
+
+                    float new_max, scale_for_old;
+                    if (!should_scale_o)
+                    {
+                        scale_for_old = 1.0f;
+                        new_max = mi;
+                    }
+                    else
+                    {
+                        new_max = max(cur_pi_max, mi);
+                        scale_for_old = exp2f(mi - new_max);
+                    }
+                    mi = new_max;
+
+                    __nv_bfloat162 s[(B_TOPK / 2) / 2];
+                    float2 const neg_new_max = float2{-new_max, -new_max};
+                    float2 cur_sum = float2{0.0f, 0.0f};
+                    CUTE_UNROLL
+                    for (int i = 0; i < (B_TOPK / 2) / 2; i += 1)
+                    {
+                        float2 d = float2Fma(float2{p[i * 2], p[i * 2 + 1]}, scale, neg_new_max);
+                        d.x = exp2f(d.x);
+                        d.y = exp2f(d.y);
+                        cur_sum = float2Add(cur_sum, d);
+                        s[i] = __float22bfloat162_rn(d);
+                    }
+                    li = fma(li, scale_for_old, (cur_sum.x + cur_sum.y));
+
+                    bf16* sS_base = plan.s[pb].data() + sS_off;
+                    CUTE_UNROLL
+                    for (int i = 0; i < B_TOPK / 2 / 8; i += 1)
+                    {
+                        *(uint128_t*) (sS_base + B_H * 8 * i) = *(uint128_t*) (s + i * 4);
+                    }
+
+                    if (block_idx != 0 && should_scale_o)
+                    {
+                        plan.bar_sv_done[(g - 1) % NUM_KV_BUFS].wait(((g - 1) / NUM_KV_BUFS) & 1);
+                        tcgen05AfterThreadSync();
+                        float2 const scale_for_old_float2 = float2{scale_for_old, scale_for_old};
+                        static constexpr int CHUNK_SIZE = 32;
+                        float2 o[CHUNK_SIZE / 2];
+                        CUTE_UNROLL
+                        for (int chunk_idx = 0; chunk_idx < (D_V / 2) / CHUNK_SIZE; ++chunk_idx)
+                        {
+                            tmemLoad32dp32b32x(tmem_cols::O + chunk_idx * CHUNK_SIZE, o);
+                            cutlass::arch::fence_view_async_tmem_load();
+                            CUTE_UNROLL
+                            for (int i = 0; i < CHUNK_SIZE / 2; ++i)
+                            {
+                                o[i] = float2Mul(o[i], scale_for_old_float2);
+                            }
+                            tmemStore32dp32b32x(tmem_cols::O + chunk_idx * CHUNK_SIZE, o);
+                        }
+                        cutlass::arch::fence_view_async_tmem_store();
+                    }
+                    tcgen05BeforeThreadSync();
+                    fence_view_async_shared();
+                    plan.bar_so_ready[pb].arrive();
+                }
+
+                if (real_mi == -CUDART_INF_F)
+                {
+                    li = 0.0f;
+                    mi = -CUDART_INF_F;
+                }
+                plan.rowwise_li_buf[idx_in_warpgroup] = li;
+                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
+                li += plan.rowwise_li_buf[idx_in_warpgroup ^ 64];
+
+                int const sb = k & 1;
+                plan.bar_stats_free[sb].wait(((k >> 1) & 1) ^ 1);
+                float const my_o_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, li + exp2f(attn_sink - mi));
+                if (idx_in_warpgroup < B_H)
+                {
+                    plan.stats_scale[sb][idx_in_warpgroup] = my_o_scale;
+                }
+                plan.bar_stats_ready[sb].arrive();
+
+                plan.bar_o_full.wait(k & 1);
+                tcgen05AfterThreadSync();
+                if constexpr (kEpiMode == 3)
+                {
+                    storeFp8ChunksSwa<0, 2, 1, -1, true, kStNa>(
+                        params, tok, head, half, my_o_scale, nullptr, plan.bar_o_free_lo, plan.bar_o_free_hi);
+                }
+                else
+                {
+                    storeFp8ChunksSwa<0, 4, 3, -1, false, kStNa>(
+                        params, tok, head, half, my_o_scale, nullptr, plan.bar_o_free_lo, plan.bar_o_free_hi);
+                }
+            }
+        }
+        else if (warpgroup_idx == 1)
+        {
+            cutlass::arch::warpgroup_reg_dealloc<PRODUCER_REGS>();
+            if (warp_idx == 4 || warp_idx == 6)
+            {
+                if (elect_one_sync() && has_work)
+                {
+                    TiledMMA tiled_mma_P = TiledMMA_P{};
+                    TiledMMA tiled_mma_O = TiledMMA_O{};
+                    Tensor tP = partition_fragment_C(tiled_mma_P, Shape<Int<B_H>, _128>{});
+                    Tensor tO_lo = partition_fragment_C(tiled_mma_O, Shape<Int<B_H>, Int<D_V / 2>>{});
+                    Tensor tO_hi = partition_fragment_C(tiled_mma_O, Shape<Int<B_H>, Int<D_V / 2>>{});
+                    tO_lo.data().get() = tmem_cols::O;
+                    tO_hi.data().get() = tmem_cols::O + 128;
+                    Tensor tQ_lo = tiled_mma_P.get_slice(_0{}).make_fragment_A(
+                        partition_shape_A(tiled_mma_P, Shape<Int<B_H>, Int<D_Q / 4>>{}));
+                    Tensor tQ_hi = tiled_mma_P.get_slice(_0{}).make_fragment_A(
+                        partition_shape_A(tiled_mma_P, Shape<Int<B_H>, Int<D_Q / 4>>{}));
+                    tQ_lo.data().get() = tmem_cols::Q;
+                    tQ_hi.data().get() = tmem_cols::Q + 64;
+
+                    if (warp_idx == 4)
+                    {
+                        cudaGridDependencySynchronize();
+                        int g = 0;
+#pragma unroll 1
+                        for (int k = 0; k < num_items; ++k)
+                        {
+                            CUTE_NO_UNROLL
+                            for (int block_idx = 0; block_idx < nb; ++block_idx, ++g)
+                            {
+                                bool const first = block_idx == 0;
+                                bool const last = block_idx == nb - 1;
+                                int const pb = g & 1;
+                                int const kb = g % NUM_KV_BUFS;
+                                if (first)
+                                {
+                                    plan.bar_q_lo_ready[k & 1].wait((k >> 1) & 1);
+                                }
+                                tQ_lo.data().get() = (k & 1) ? tmem_cols::Q_SPARE : tmem_cols::Q;
+                                plan.bar_p_free[pb].wait(((g >> 1) & 1) ^ 1);
+                                plan.bar_kv_ready_lo[kb].wait((g / NUM_KV_BUFS) & 1);
+                                tcgen05AfterThreadSync();
+                                tP.data().get() = tmem_cols::P + pb * 64;
+                                {
+                                    Tensor sK = make_tensor(make_smem_ptr(plan.kv[kb].data()),
+                                        SmemLayoutKTiles_DualGemm_SW128<D_K / 64 / 4>{});
+                                    utcmmaTs(tiled_mma_P, tQ_lo, sK, tP, true);
+                                }
+                                if (first)
+                                {
+                                    plan.bar_q_hi_ready.wait(k & 1);
+                                }
+                                plan.bar_kv_ready[kb].wait((g / NUM_KV_BUFS) & 1);
+                                tcgen05AfterThreadSync();
+                                {
+                                    Tensor sK = make_tensor(make_smem_ptr(plan.kv[kb].data() + B_TOPK * (D_K / 2)),
+                                        SmemLayoutKTiles_DualGemm_SW128<D_K / 64 / 4>{});
+                                    utcmmaTs(tiled_mma_P, tQ_hi, sK, tP, false);
+                                }
+                                ummaArriveNoElect(plan.bar_qk_done[pb]);
+                                if (block_idx > 0)
+                                {
+                                    plan.bar_qkhi_intra[k & 3].arrive();
+                                }
+                                if (last)
+                                {
+                                    ummaArriveNoElect(plan.bar_q_free);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        int g = 0;
+#pragma unroll 1
+                        for (int k = 0; k < num_items; ++k)
+                        {
+                            CUTE_NO_UNROLL
+                            for (int block_idx = 0; block_idx < nb; ++block_idx, ++g)
+                            {
+                                bool const first = block_idx == 0;
+                                bool const last = block_idx == nb - 1;
+                                int const pb = g & 1;
+                                int const kb = g % NUM_KV_BUFS;
+                                plan.bar_so_ready[pb].wait((g >> 1) & 1);
+                                tcgen05AfterThreadSync();
+                                Tensor sS = make_tensor(make_smem_ptr(plan.s[pb].data()), SmemLayoutS{});
+                                bf16* v_base = plan.kv[kb].data();
+                                Tensor sV_lo = make_tensor(
+                                    make_smem_ptr(v_base), SmemLayoutKTilesTransposed_SW128<D_V / 64 / 2>{});
+                                if (first && k > 0)
+                                {
+                                    plan.bar_o_free_lo.wait((k - 1) & 1);
+                                    tcgen05AfterThreadSync();
+                                }
+                                utcmmaSs(tiled_mma_O, sS, sV_lo, tO_lo, first);
+                                if (!last)
+                                {
+                                    plan.bar_qkhi_intra[k & 3].wait((k >> 2) & 1);
+                                }
+                                if (first && k > 0)
+                                {
+                                    plan.bar_o_free_hi.wait((k - 1) & 1);
+                                    tcgen05AfterThreadSync();
+                                }
+                                Tensor sV_hi = make_tensor(make_smem_ptr(v_base + B_TOPK * (D_V / 2)),
+                                    SmemLayoutKTilesTransposed_SW128<D_V / 64 / 2>{});
+                                utcmmaSs(tiled_mma_O, sS, sV_hi, tO_hi, first);
+                                ummaArriveNoElect(plan.bar_sv_done[kb]);
+                                if (last)
+                                {
+                                    ummaArriveNoElect(plan.bar_o_full);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else if (warp_idx == 5)
+            {
+                cudaGridDependencySynchronize();
+                int g = 0;
+#pragma unroll 1
+                for (int k = 0; k < num_items; ++k)
+                {
+                    CUTE_NO_UNROLL
+                    for (int block_idx = 0; block_idx < nb; ++block_idx, ++g)
+                    {
+                        int const ib = g % NUM_INDEX_BUFS;
+                        int const kb = g % NUM_KV_BUFS;
+                        plan.bar_index_ready[ib].wait((g / NUM_INDEX_BUFS) & 1);
+                        if (g >= NUM_KV_BUFS)
+                        {
+                            plan.bar_sv_done[kb].wait(((g - NUM_KV_BUFS) / NUM_KV_BUFS) & 1);
+                        }
+                        uint8_t* const raw = reinterpret_cast<uint8_t*>(plan.kv[kb].data());
+                        if (lane_idx < 16)
+                        {
+                            int4 const coords = *(int4*) (plan.tma_coord[ib] + 4 * lane_idx);
+#if CSA2_SWA128_EVICT == 1
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_NORMAL;
+#elif CSA2_SWA128_EVICT == 2
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_FIRST;
+#else
+                            constexpr int64_t kSwaHint = (int64_t) TMA::CacheHintSm90::EVICT_LAST;
+#endif
+                            tmaGather4(&tma_params.tensor_map_swa, plan.bar_raw_ready[kb],
+                                raw + SWA_GROUP_PITCH * lane_idx, 0, coords, kSwaHint);
+                        }
+                        __syncwarp();
+                        if (lane_idx == 0)
+                        {
+                            plan.bar_raw_ready[kb].arrive_and_expect_tx(B_TOPK * kSwaRowBytes);
+                        }
+                        if (lane_idx < 16)
+                        {
+                            plan.bar_index_free[ib].arrive();
+                        }
+                    }
+                }
+            }
+            else if (warp_idx == 7)
+            {
+                cudaGridDependencySynchronize();
+                int g = 0;
+#pragma unroll 1
+                for (int k = 0; k < num_items; ++k)
+                {
+                    int const tok = get_tok(k);
+                    CUTE_NO_UNROLL
+                    for (int block_idx = 0; block_idx < nb; ++block_idx, ++g)
+                    {
+                        int const ib = g % NUM_INDEX_BUFS;
+                        int const abs_pos = block_idx * B_TOPK + lane_idx * 2;
+                        int64_t const* ptr = params.swa_indices + params.stride_swa_idx * tok + abs_pos;
+                        longlong2 v
+                            = abs_pos < params.swa_topk ? __ldg((longlong2 const*) ptr) : make_longlong2(-1, -1);
+                        int my_indices[2];
+                        my_indices[0] = (v.x < 0 || v.x >= params.swa_rows) ? -1 : (int) v.x;
+                        my_indices[1] = (v.y < 0 || v.y >= params.swa_rows) ? -1 : (int) v.y;
+                        int tma_coords[2];
+                        char valid_mask = 0;
+                        CUTE_UNROLL
+                        for (int i = 0; i < 2; ++i)
+                        {
+                            bool const is_valid
+                                = my_indices[i] >= 0 && my_indices[i] < params.swa_rows && (abs_pos + i < params.swa_topk);
+                            valid_mask |= is_valid << i;
+                            tma_coords[i] = is_valid ? my_indices[i] : -1;
+                        }
+                        valid_mask <<= (lane_idx % 4) * 2;
+                        valid_mask |= __shfl_xor_sync(0xFFFFFFFF, valid_mask, 0x1);
+                        valid_mask |= __shfl_xor_sync(0xFFFFFFFF, valid_mask, 0x2);
+                        plan.bar_index_free[ib].wait(((g / NUM_INDEX_BUFS) & 1) ^ 1);
+                        *(int2*) (plan.tma_coord[ib] + lane_idx * 2) = *(int2*) tma_coords;
+                        if (lane_idx % 4 == 0)
+                        {
+                            plan.is_token_valid[ib][lane_idx / 4] = valid_mask;
+                        }
+                        plan.bar_index_ready[ib].arrive();
+                    }
+                }
+            }
+        }
+        else if (warpgroup_idx == 2)
+        {
+            if constexpr (kEpiMode == 1)
+            {
+                cutlass::arch::warpgroup_reg_dealloc<DEQUANT_REGS>();
+            }
+            else
+            {
+                cutlass::arch::warpgroup_reg_alloc<DEQUANT_REGS>();
+            }
+            uint32_t const kv_raw0 = cute::cast_smem_ptr_to_uint(plan.kv[0].data());
+            uint32_t const kv_buf_stride
+                = cute::cast_smem_ptr_to_uint(plan.kv[1].data()) - cute::cast_smem_ptr_to_uint(plan.kv[0].data());
+            int const swa_w = idx_in_warpgroup / 32, swa_r2 = (idx_in_warpgroup / 16) % 2,
+                      swa_j = idx_in_warpgroup % 16;
+            uint32_t const swa_b = (swa_j / 2) % 4;
+            int const head = idx_in_warpgroup % 64;
+            int const half = idx_in_warpgroup / 64;
+
+            int g = 0;
+#pragma unroll 1
+            for (int k = 0; k < num_items; ++k)
+            {
+                int const tok = get_tok(k);
+                CUTE_NO_UNROLL
+                for (int block_idx = 0; block_idx < nb; ++block_idx, ++g)
+                {
+                    int const kb = g % NUM_KV_BUFS;
+                    plan.bar_raw_ready[kb].wait((g / NUM_KV_BUFS) & 1);
+                    uint32_t const dst_buf = kv_raw0 + kb * kv_buf_stride;
+                    uint8_t const* raw0 = reinterpret_cast<uint8_t const*>(plan.kv[kb].data());
+                    uint4 v[2][8];
+                    uint32_t sb[2][2];
+                    CUTE_UNROLL
+                    for (int khalf = 0; khalf < 2; ++khalf)
+                    {
+                        CUTE_UNROLL
+                        for (int sidx = 0; sidx < 8; ++sidx)
+                        {
+                            int const row = 16 * swa_w + 2 * sidx + swa_r2;
+                            uint8_t const* rowp = raw0 + (row >> 2) * SWA_GROUP_PITCH + (row & 3) * kSwaRowBytes;
+                            v[khalf][sidx] = *(uint4 const*) (rowp + 256 * khalf + 16 * swa_j);
+                            uint2 const sc = *(uint2 const*) (rowp + 512 + 8 * khalf);
+                            uint32_t const byte = __byte_perm(swa_j >= 8 ? sc.y : sc.x, 0, swa_b | 0x4440);
+                            sb[khalf][sidx / 4]
+                                = sidx % 4 == 0 ? byte : sb[khalf][sidx / 4] | (byte << (8 * (sidx % 4)));
+                        }
+                    }
+                    NamedBarrier::arrive_and_wait(128, NamedBarriers::dequant_sync);
+                    CUTE_UNROLL
+                    for (int khalf = 0; khalf < 2; ++khalf)
+                    {
+                        CUTE_UNROLL
+                        for (int sidx = 0; sidx < 8; ++sidx)
+                        {
+                            int const row = 16 * swa_w + 2 * sidx + swa_r2;
+                            uint4 const x = v[khalf][sidx];
+                            uint32_t const sc2 = ue8m0x2ToBf16x2(
+                                __byte_perm(sb[khalf][sidx / 4], 0, (sidx % 4) | ((sidx % 4) << 4)));
+                            uint4 o0, o1;
+                            o0.x = bf16x2Mul(e4m3x2ToBf16x2(x.x & 0xFFFF), sc2);
+                            o0.y = bf16x2Mul(e4m3x2ToBf16x2(x.x >> 16), sc2);
+                            o0.z = bf16x2Mul(e4m3x2ToBf16x2(x.y & 0xFFFF), sc2);
+                            o0.w = bf16x2Mul(e4m3x2ToBf16x2(x.y >> 16), sc2);
+                            o1.x = bf16x2Mul(e4m3x2ToBf16x2(x.z & 0xFFFF), sc2);
+                            o1.y = bf16x2Mul(e4m3x2ToBf16x2(x.z >> 16), sc2);
+                            o1.z = bf16x2Mul(e4m3x2ToBf16x2(x.w & 0xFFFF), sc2);
+                            o1.w = bf16x2Mul(e4m3x2ToBf16x2(x.w >> 16), sc2);
+                            uint32_t const tile = dst_buf + (4 * khalf + swa_j / 4) * (B_TOPK * 128) + row * 128;
+                            int const c0 = 2 * (swa_j % 4);
+                            stSharedV4(tile + (((c0) ^ (row & 7)) << 4), o0);
+                            stSharedV4(tile + (((c0 + 1) ^ (row & 7)) << 4), o1);
+                        }
+                        cutlass::arch::fence_view_async_shared();
+                        if (khalf == 0)
+                        {
+                            plan.bar_kv_ready_lo[kb].arrive();
+                        }
+                        else
+                        {
+                            plan.bar_kv_ready[kb].arrive();
+                        }
+                    }
+                }
+                if constexpr (kEpiMode == 2 || kEpiMode == 3)
+                {
+                    int const sb_idx = k & 1;
+                    plan.bar_stats_ready[sb_idx].wait((k >> 1) & 1);
+                    float const o_scale = plan.stats_scale[sb_idx][head];
+                    plan.bar_stats_free[sb_idx].arrive();
+                    plan.bar_o_full.wait(k & 1);
+                    tcgen05AfterThreadSync();
+                    if constexpr (kEpiMode == 2)
+                    {
+                        storeFp8ChunksSwa<4, 8, -1, 7, false, kStNa>(
+                            params, tok, head, half, o_scale, plan.rope[k & 7], plan.bar_o_free_lo, plan.bar_o_free_hi);
+                    }
+                    else
+                    {
+                        storeFp8ChunksSwa<2, 5, 3, 4, true, kStNa>(
+                            params, tok, head, half, o_scale, nullptr, plan.bar_o_free_lo, plan.bar_o_free_hi);
+                    }
+                }
+            }
+        }
+        else
+        {
+            cutlass::arch::warpgroup_reg_alloc<IO_REGS>();
+#if !R2DK_PDL_CONTROL
+            cudaGridDependencySynchronize();
+#endif
+            int const t = idx_in_warpgroup;
+            int const head = t % 64;
+            int const half = t / 64;
+            uint32_t const epi_base = cute::cast_smem_ptr_to_uint(plan.epi.data());
+            {
+                int const pad = (params.num_tokens + 127) / 128 * 128 - params.num_tokens;
+                for (int i = blockIdx.y * 128 + t; i < kOutputGroups * pad * 32; i += gridDim.y * 128)
+                {
+                    int const grp = i / (pad * 32);
+                    int const row = params.num_tokens + i / 32 % pad;
+                    if constexpr (kStNa)
+                    {
+                        stGlobalScaleU32(params.out_scale + scaleWordOffset(grp, row, i % 32, params.num_tokens), 0);
+                    }
+                    else
+                    {
+                        *reinterpret_cast<uint32_t*>(
+                            params.out_scale + scaleWordOffset(grp, row, i % 32, params.num_tokens))
+                            = 0;
+                    }
+                }
+            }
+            uint32_t qreg[128];
+            int qload_ctr = 0;
+
+            auto load_q = [&](int token_idx, int rope_k)
+            {
+                if (t == 0)
+                {
+                    CUTE_UNROLL
+                    for (int tile = 0; tile < 4; ++tile)
+                    {
+                        cute::SM90_TMA_LOAD_3D::copy(&tma_params.tensor_map_q, (uint64_t*) &plan.bar_qload,
+                            (uint64_t) TMA::CacheHintSm90::EVICT_FIRST, plan.epi.data() + tile * Q_BOX_BYTES, tile * 128,
+                            0, token_idx);
+                    }
+                    plan.bar_qload.arrive_and_expect_tx(4 * Q_BOX_BYTES);
+                }
+                if (t >= 32 && t < 48)
+                {
+                    int const pos = __ldg(params.positions + token_idx);
+                    plan.rope[rope_k & 7][t - 32]
+                        = __ldg(reinterpret_cast<float4 const*>(params.rope_cos_sin + (int64_t) pos * 64) + (t - 32));
+                }
+                plan.bar_qload.wait(qload_ctr & 1);
+                ++qload_ctr;
+                CUTE_UNROLL
+                for (int tile = 0; tile < 4; ++tile)
+                {
+                    uint32_t const row_base = epi_base + tile * Q_BOX_BYTES + head * 128;
+                    CUTE_UNROLL
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        uint4 v;
+                        asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n"
+                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                     : "r"(row_base + (((4 * half + c) ^ (head % 8)) << 4)));
+                        uint32_t const words[4] = {v.x, v.y, v.z, v.w};
+                        CUTE_UNROLL
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            qreg[tile * 32 + c * 8 + 2 * i] = e4m3x2ToBf16x2(words[i] & 0xFFFF);
+                            qreg[tile * 32 + c * 8 + 2 * i + 1] = e4m3x2ToBf16x2(words[i] >> 16);
+                        }
+                    }
+                }
+                fenceProxyAsyncSmem();
+                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg3_sync);
+            };
+            auto store_q_lo = [&](uint32_t col_lo, canon_bar_t& bar)
+            {
+                CUTE_UNROLL
+                for (int tile = 0; tile < 2; ++tile)
+                {
+                    tmemStore32dp32b32x(col_lo + tile * 32, qreg + tile * 32);
+                }
+                cutlass::arch::fence_view_async_tmem_store();
+                tcgen05BeforeThreadSync();
+                bar.arrive();
+            };
+            auto store_q_hi = [&]()
+            {
+                CUTE_UNROLL
+                for (int tile = 2; tile < 4; ++tile)
+                {
+                    tmemStore32dp32b32x(tmem_cols::Q + tile * 32, qreg + tile * 32);
+                }
+                cutlass::arch::fence_view_async_tmem_store();
+                tcgen05BeforeThreadSync();
+                plan.bar_q_hi_ready.arrive();
+            };
+            auto run_wg3_epi = [&](int tok, int ek)
+            {
+                int const sb_idx = ek & 1;
+                plan.bar_stats_ready[sb_idx].wait((ek >> 1) & 1);
+                float const o_scale = plan.stats_scale[sb_idx][head];
+                plan.bar_stats_free[sb_idx].arrive();
+                plan.bar_o_full.wait(ek & 1);
+                tcgen05AfterThreadSync();
+                if constexpr (kEpiMode == 1)
+                {
+                    storeFp8ChunksSwa<4, 8, -1, 7, false, kStNa>(
+                        params, tok, head, half, o_scale, plan.rope[ek & 7], plan.bar_o_free_lo, plan.bar_o_free_hi);
+                }
+                else if constexpr (kEpiMode == 3)
+                {
+                    storeFp8ChunksSwa<5, 8, -1, 7, true, kStNa>(
+                        params, tok, head, half, o_scale, plan.rope[ek & 7], plan.bar_o_free_lo, plan.bar_o_free_hi);
+                }
+            };
+
+            if (has_work)
+            {
+                int prev_tok = get_tok(0);
+                load_q(prev_tok, 0);
+                store_q_lo(tmem_cols::Q, plan.bar_q_lo_ready[0]);
+                store_q_hi();
+#pragma unroll 1
+                for (int k = 1; k < num_items; ++k)
+                {
+                    int const cur_tok = get_tok(k);
+                    load_q(cur_tok, k);
+                    store_q_lo((k & 1) ? tmem_cols::Q_SPARE : tmem_cols::Q, plan.bar_q_lo_ready[k & 1]);
+                    plan.bar_q_free.wait((k - 1) & 1);
+                    tcgen05AfterThreadSync();
+                    store_q_hi();
+                    if constexpr (kEpiMode == 1 || kEpiMode == 3)
+                    {
+                        run_wg3_epi(prev_tok, k - 1);
+                    }
+                    prev_tok = cur_tok;
+                }
+                if constexpr (kEpiMode == 1 || kEpiMode == 3)
+                {
+                    run_wg3_epi(prev_tok, num_items - 1);
+                }
+            }
+        }
+
+        __syncthreads();
+        if (warp_idx == 0)
+        {
+            asm volatile("tcgen05.dealloc.exclusive.cta_group::1.sync.aligned.b32 %0, %1;\n" ::"r"(0),
+                         "n"(TMEM_COLS_SM107)
+                         : "memory");
+        }
+#else
+        asm volatile("trap;");
+#endif
+    }
+};
+
+using Csa2KernelSwa128 = Csa2KernelSwa128T<CSA2_SWA128_KVBUFS, CSA2_SWA128_MODE, CSA2_SWA128_STNA != 0>;
+
+namespace swa128
+{
+
+__global__ void __launch_bounds__(Csa2KernelSwa128::NUM_THREADS, 1, 1) csa2SparseDecodeKernel(
+    __grid_constant__ KernelParams const params, __grid_constant__ Csa2TmaParams const tma_params)
+{
+#if defined(CSA2_SPARSE_DECODE_SM103)
+    asm volatile("trap;");
+#else
+    Csa2KernelSwa128::devfunc(params, tma_params);
+#endif
+}
+
+} // namespace swa128
 
 // ---------------------------------------------------------------------------------------------------------------
 // Split-KV combine: one CTA per (remainder token, kCombineHeadsPerCta heads), one warp per head at a time; lane owns
@@ -1781,6 +3925,13 @@ __global__ void __launch_bounds__(Csa2Kernel::NUM_THREADS, 1, 1) csa2SparseDecod
 __global__ void __launch_bounds__(256, 4) csa2SparseDecodeCombineKernel(__grid_constant__ KernelParams const params)
 {
 #if defined(CSA2_SPARSE_DECODE_ARCH_SUPPORTED)
+    if (params.combine_early != 0)
+    {
+                // (O-A) is launched and runs its prologue while the attention grid finishes, as it does behind an attention
+        // grid without split tokens. Its grid-dependency wait still waits for this grid, which completes only after
+        // the attention grid (cudaGridDependencySynchronize below), so it reads the same complete output.
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
     int const swa_blocks = max((params.swa_topk + 63) / 64, 1);
     int const nb = swa_blocks + (params.main_topk + 63) / 64;
     int const full_tokens = params.full_per_cta * params.num_ctas;
@@ -1923,16 +4074,16 @@ __global__ void __launch_bounds__(256, 4) csa2SparseDecodeCombineKernel(__grid_c
                 }
                 float factor;
                 uint32_t const exponent = mxfp8Exponent(amax, factor);
-                *reinterpret_cast<uint32_t*>(dst + i * 128)
-                    = toE4m3x2(a.x * factor, a.y * factor) | (toE4m3x2(b.x * factor, b.y * factor) << 16);
+                uint32_t const packed4 = toE4m3x2(a.x * factor, a.y * factor) | (toE4m3x2(b.x * factor, b.y * factor) << 16);
+                stGlobalScaleU32(dst + i * 128, packed4);
                 uint32_t const word = __shfl_sync(0xFFFFFFFFU, exponent, 0)
                     | (__shfl_sync(0xFFFFFFFFU, exponent, 8) << 8) | (__shfl_sync(0xFFFFFFFFU, exponent, 16) << 16)
                     | (__shfl_sync(0xFFFFFFFFU, exponent, 24) << 24);
                 if (lane == 0)
                 {
-                    *reinterpret_cast<uint32_t*>(
-                        params.out_scale + scaleWordOffset(group, tok, (h % kHeadsPerGroup) * 4 + i, params.num_tokens))
-                        = word;
+                    stGlobalScaleU32(
+                        params.out_scale + scaleWordOffset(group, tok, (h % kHeadsPerGroup) * 4 + i, params.num_tokens),
+                        word);
                 }
             }
         }

@@ -117,6 +117,30 @@ CUtensorMap makeHeadMap(void const* base, int64_t tokens, int64_t tokenStride, i
     return encodeTensorMap(3, dims, strides, box, base, dataType, swizzle, l2Promotion);
 }
 
+// Whether the device is SM107 (Rubin: 576 TMEM columns, oversized shared-memory mode); cached per device.
+bool isSm107(int device)
+{
+    static std::array<std::atomic<int>, kMaxDevices> cached{}; // 0 not queried yet, 1 SM107, 2 other
+    if (device < kMaxDevices)
+    {
+        int const known = cached[device].load(std::memory_order_acquire);
+        if (known != 0)
+        {
+            return known == 1;
+        }
+    }
+    int major = 0;
+    int minor = 0;
+    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    bool const sm107 = major == 10 && minor == 7;
+    if (device < kMaxDevices)
+    {
+        cached[device].store(sm107 ? 1 : 2, std::memory_order_release);
+    }
+    return sm107;
+}
+
 bool isAligned(void const* pointer, size_t alignment)
 {
     return reinterpret_cast<uintptr_t>(pointer) % alignment == 0;
@@ -185,26 +209,40 @@ void checkParams(Csa2SparseDecodeParams const& p, Csa2SparseDecodeSchedule const
         "CSA2 sparse decode workspace must be 256-B aligned");
 }
 
-// The kernel needs more than the default 48 KB of dynamic shared memory; the attribute is set once per device.
-void ensureSharedMemoryAttribute()
+// cudaFuncAttributeSharedMemoryMode and its oversized value: SM107 lets a CTA use up to kMaxOversizedSmemBytes of
+// shared memory (its L1 shrinks to 8 KB). In that mode the launch's dynamic shared memory size alone is checked against
+// the oversized limit; cudaFuncAttributeMaxDynamicSharedMemorySize rejects sizes above the normal opt-in.
+constexpr int kFuncAttributeSharedMemoryMode = 16;
+constexpr int kSharedMemoryModeOversized = 3;
+
+// A kernel instance needs more than the default 48 KB of dynamic shared memory; the attribute is set once per device.
+void ensureSharedMemoryAttribute(
+    void const* kernel, size_t smemBytes, std::array<std::atomic<bool>, kMaxDevices>& configured, int device)
 {
-    static std::array<std::atomic<bool>, kMaxDevices> configured{};
-    int const device = common::getDevice();
     if (device < kMaxDevices && configured[device].load(std::memory_order_acquire))
     {
         return;
     }
-    TLLM_CUDA_CHECK(cudaFuncSetAttribute(
-        csa2SparseDecodeKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Csa2Kernel::SMEM_SIZE)));
+    if (smemBytes > kMaxSmemBytes)
+    {
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(
+            kernel, static_cast<cudaFuncAttribute>(kFuncAttributeSharedMemoryMode), kSharedMemoryModeOversized));
+    }
+    else
+    {
+        TLLM_CUDA_CHECK(
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smemBytes)));
+    }
     if (device < kMaxDevices)
     {
         configured[device].store(true, std::memory_order_release);
     }
 }
 
-void launchAttention(Csa2SparseDecodeParams const& p, KernelParams const& kp, cudaStream_t stream)
+void launchAttention(
+    Csa2SparseDecodeParams const& p, KernelParams const& kp, bool sm107, bool hasSplit, int device, cudaStream_t stream)
 {
-    Csa2Kernel::TmaParams tma{};
+    Csa2TmaParams tma{};
     tma.tensor_map_swa = makeRowMap(p.swaPool, p.swaRows, kSwaRowBytes);
     tma.tensor_map_main = p.mainTopk > 0 ? makeRowMap(p.mainPool, p.mainRows, kMainRowBytes) : tma.tensor_map_swa;
     tma.tensor_map_q = p.qFp8
@@ -227,15 +265,104 @@ void launchAttention(Csa2SparseDecodeParams const& p, KernelParams const& kp, cu
         = makeHeadMap(kp.o_accum, int64_t{2} * kp.num_ctas, int64_t{kNumHeads} * kHeadDim, kHeadDim, 4, 32, 32,
             CU_TENSOR_MAP_DATA_TYPE_FLOAT32, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
 
-    auto const kernel = &csa2SparseDecodeKernel;
-    ensureSharedMemoryAttribute();
+    // SM107 with E4M3 Q: the 4-K/V-buffer instance in the oversized shared-memory mode. Never with BF16 Q, whose
+    // later tokens' Q is loaded through L1, which that mode shrinks to 8 KB. Grids in which every CTA holds exactly one
+    // whole token (no more rows than SMs, no split) take its mid-row variant (kv4mid::, Csa2KernelT's kMid).
+    bool const fourBuffers = sm107 && p.qFp8 && p.numTokens <= 384;
+    bool const oneTokenPerCta = p.numTokens > 0 && kp.num_ctas == p.numTokens
+        && (kp.full_per_cta == 1 || (kp.full_per_cta == 0 && kp.rem_ctas == p.numTokens));
+    bool const useSwa128 = CSA2_SWA128_ENABLE && fourBuffers && p.mainTopk == 0 && p.swaTopk <= 128 && !bf16Out
+        && !hasSplit && (CSA2_SWA128_USE_MID || !oneTokenPerCta);
+    bool const mid = !useSwa128 && fourBuffers && oneTokenPerCta;
+    using KernelFn = void (*)(KernelParams const, Csa2TmaParams const);
+    KernelFn kernel = nullptr;
+    size_t smemBytes = 0;
+    static std::array<std::atomic<bool>, kMaxDevices> configured{};
+    static std::array<std::atomic<bool>, kMaxDevices> configuredKv4{};
+    static std::array<std::atomic<bool>, kMaxDevices> configuredKv4Mid{};
+    static std::array<std::atomic<bool>, kMaxDevices> configuredSwa128{};
+    if (useSwa128)
+    {
+        kernel = &swa128::csa2SparseDecodeKernel;
+        smemBytes = Csa2KernelSwa128::SMEM_SIZE;
+        ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes, configuredSwa128, device);
+    }
+    else
+#if CSA2_OPT_SLIM
+    {
+        static std::array<std::atomic<bool>, kMaxDevices> configuredKv4MxNs{};
+        static std::array<std::atomic<bool>, kMaxDevices> configuredKv4MxSp{};
+        static std::array<std::atomic<bool>, kMaxDevices> configuredKv4MidMx{};
+        if (mid && !bf16Out)
+        {
+            kernel = &kv4mid::csa2SparseDecodeKernelMx;
+            smemBytes = Csa2KernelKv4MidMx::SMEM_SIZE;
+            ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes, configuredKv4MidMx, device);
+        }
+        else if (fourBuffers && !mid && !bf16Out && !hasSplit)
+        {
+            kernel = &kv4::csa2SparseDecodeKernelMxNs;
+            smemBytes = Csa2KernelKv4MxNs::SMEM_SIZE;
+            ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes, configuredKv4MxNs, device);
+        }
+        else if (fourBuffers && !mid && !bf16Out && hasSplit)
+        {
+            kernel = &kv4::csa2SparseDecodeKernelMxSp;
+            smemBytes = Csa2KernelKv4MxSp::SMEM_SIZE;
+            ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes, configuredKv4MxSp, device);
+        }
+        else
+        {
+            kernel = mid ? &kv4mid::csa2SparseDecodeKernel
+                : fourBuffers ? &kv4::csa2SparseDecodeKernel
+                              : &csa2SparseDecodeKernel;
+            smemBytes = mid ? Csa2KernelKv4Mid::SMEM_SIZE
+                : fourBuffers ? Csa2KernelKv4::SMEM_SIZE
+                              : Csa2Kernel::SMEM_SIZE;
+            ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes,
+                mid ? configuredKv4Mid : (fourBuffers ? configuredKv4 : configured), device);
+        }
+    }
+#elif CSA2_OPT_MID_SLIM
+    {
+        static std::array<std::atomic<bool>, kMaxDevices> configuredKv4MidMx{};
+        if (mid && !bf16Out)
+        {
+            kernel = &kv4mid::csa2SparseDecodeKernelMx;
+            smemBytes = Csa2KernelKv4MidMx::SMEM_SIZE;
+            ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes, configuredKv4MidMx, device);
+        }
+        else
+        {
+            kernel = mid ? &kv4mid::csa2SparseDecodeKernel
+                : fourBuffers ? &kv4::csa2SparseDecodeKernel
+                              : &csa2SparseDecodeKernel;
+            smemBytes = mid ? Csa2KernelKv4Mid::SMEM_SIZE
+                : fourBuffers ? Csa2KernelKv4::SMEM_SIZE
+                              : Csa2Kernel::SMEM_SIZE;
+            ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes,
+                mid ? configuredKv4Mid : (fourBuffers ? configuredKv4 : configured), device);
+        }
+    }
+#else
+    {
+        kernel = mid ? &kv4mid::csa2SparseDecodeKernel
+            : fourBuffers ? &kv4::csa2SparseDecodeKernel
+                          : &csa2SparseDecodeKernel;
+        smemBytes = mid ? Csa2KernelKv4Mid::SMEM_SIZE
+            : fourBuffers ? Csa2KernelKv4::SMEM_SIZE
+                          : Csa2Kernel::SMEM_SIZE;
+        ensureSharedMemoryAttribute(reinterpret_cast<void const*>(kernel), smemBytes,
+            mid ? configuredKv4Mid : (fourBuffers ? configuredKv4 : configured), device);
+    }
+#endif
     cudaLaunchAttribute attrs[1];
     attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[0].val.programmaticStreamSerializationAllowed = p.enablePdl ? 1 : 0;
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(1, kp.num_ctas, 1);
     config.blockDim = dim3(Csa2Kernel::NUM_THREADS, 1, 1);
-    config.dynamicSmemBytes = Csa2Kernel::SMEM_SIZE;
+    config.dynamicSmemBytes = smemBytes;
     config.stream = stream;
     config.attrs = attrs;
     config.numAttrs = 1;
@@ -281,7 +408,18 @@ Csa2SparseDecodeSchedule makeSchedule(int numTokens, int swaTopk, int mainTopk, 
     // overlaps their tail under PDL), plus 3 periods per CTA-wide wave of parts. Fitted to graph-replay measurements on
     // GB300; costs are scaled by numSms to stay integral. Ties keep fewer parts.
     int64_t bestCost = int64_t{numSms} * (full + 1) * nb;
-    for (int s = 2; s <= std::min(kMaxCombineSplits, nb) && int64_t{s} * rem <= numSms; ++s)
+#if CSA2_OPT_SCHED == 1
+    int const maxS = (full > 0) ? 1 : std::min(kMaxCombineSplits, nb);
+#elif CSA2_OPT_SCHED == 2
+    int const maxS = (full > 0) ? std::min(2, nb) : std::min(kMaxCombineSplits, nb);
+#elif CSA2_OPT_SCHED == 3
+    int const maxS = (full > 0) ? std::min(3, nb) : std::min(kMaxCombineSplits, nb);
+#else
+    int const maxS = std::min(kMaxCombineSplits, nb);
+#endif
+    int const pairSplitRem = 0;
+    int const sLimit = (pairSplitRem > 0 && full > 0 && rem >= pairSplitRem) ? std::min(maxS, 2) : maxS;
+    for (int s = 2; s <= sLimit && int64_t{s} * rem <= numSms; ++s)
     {
         int64_t const cost
             = int64_t{numSms} * (int64_t{full} * nb + (nb + s - 1) / s + (full > 0 ? 2 : 3)) + int64_t{3} * s * rem;
@@ -360,10 +498,12 @@ void run(Csa2SparseDecodeParams const& params, Csa2SparseDecodeSchedule const& s
     kp.stride_swa_idx = params.swaIndexStride;
     kp.swa_topk = params.swaTopk;
     kp.swa_rows = params.swaRows;
+    kp.swa_pool = static_cast<uint8_t const*>(params.swaPool);
     kp.main_indices = params.mainTopk > 0 ? params.mainIndices : nullptr;
     kp.stride_main_idx = params.mainIndexStride;
     kp.main_topk = params.mainTopk;
     kp.main_rows = params.mainTopk > 0 ? params.mainRows : 0;
+    kp.main_pool = params.mainTopk > 0 ? static_cast<uint8_t const*>(params.mainPool) : nullptr;
     bool const logical = params.mainTopk > 0 && params.mainPageTable != nullptr;
     kp.main_page_table = logical ? params.mainPageTable : nullptr;
     kp.main_page_table_stride = logical ? params.mainPageTableStride : 0;
@@ -400,9 +540,15 @@ void run(Csa2SparseDecodeParams const& params, Csa2SparseDecodeSchedule const& s
     kp.magic_rem_ctas = divisionMagic(remCtas);
     kp.magic_rem_blocks = divisionMagic(std::max<int64_t>(remBlocks, 1));
     kp.magic_nb = divisionMagic(nb);
+    int const device = common::getDevice();
+    bool const sm107 = isSm107(device);
+    kp.qlo_spare = sm107 ? 1 : 0;
 
-    launchAttention(params, kp, stream);
-    if (scheduleHasSplit(params.numTokens, schedule))
+    bool const earlyRelease = sm107;
+    kp.combine_early = earlyRelease ? 1 : 0;
+    bool const hasSplit = scheduleHasSplit(params.numTokens, schedule);
+    launchAttention(params, kp, sm107, hasSplit, device, stream);
+    if (hasSplit)
     {
         launchCombine(params, kp, stream);
     }
