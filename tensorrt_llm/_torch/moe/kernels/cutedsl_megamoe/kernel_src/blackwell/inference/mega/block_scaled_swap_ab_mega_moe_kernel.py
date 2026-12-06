@@ -266,6 +266,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # ring, which applies the router's limits with the settings the router gets.
         self.comm_stage_depths = tuple(impl_desc.get("comm_stage_depths", (1, 1)))
         self.skip_topk_reduce = impl_desc.get("skip_topk_reduce", False)
+        # False skips TopkReduce: the combine and shared expert rows stay in the workspaces.
+        self.launch_topk_reduce = True
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         self.ready_generation_from_device = impl_desc.get("ready_generation_from_device", False)
         if type(self.ready_generation_from_device) is not bool:
@@ -1192,6 +1194,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"{'_tailpar' if self.tail_parity else ''}"
             # Empty for the NVLink-domain component: the internode=False kernel carries no component token.
             + (f"_{self.token_comm.name_token}" if self.token_comm.name_token else "")
+            + ("" if self.launch_topk_reduce else "_noreduce")
             + "_dlb_v1"
             # The key has no effect, and no tag, with the local FC2 output in the ring workspace.
             + (
@@ -1910,10 +1913,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
         if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
             raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
-        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.combine_dedup):
+        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.combine_dedup and self.launch_topk_reduce):
             # Weights are already folded at FC1; sum the rank slots named by the valid-rank mask.
             self._topk_reduce(pre_reduced_activation, dedup_valid_rank_mask, output_activation, stream)
-        elif cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce):
+        elif cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce and self.launch_topk_reduce):
             reduce_scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
             shared_term = None
             if cutlass.const_expr(self.fuse_shared):
@@ -1953,6 +1956,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     local_rank=local_rank,
                     shared_term=shared_term,
                     **shared_bound_args,
+                    # Only for MoEs that apply the top-k weights at FC1.
+                    use_pdl=self.use_pdl and self.apply_topk_at_fc1,
                 )
 
     @cute.jit

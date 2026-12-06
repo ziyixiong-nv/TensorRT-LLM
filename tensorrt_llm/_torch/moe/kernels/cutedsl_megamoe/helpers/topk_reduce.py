@@ -506,6 +506,7 @@ class TopkReduce:
         # to the live rows of those only (helpers/live_rows.py), as the shared expert computed them. None: every row.
         shared_live_word: Optional[Int64] = None,
         shared_rows: Optional[Int32] = None,
+        use_pdl: cutlass.Constexpr[bool] = False,  # static reduce only
     ):
         """Launch the reduce.
 
@@ -615,8 +616,8 @@ class TopkReduce:
             ).launch(**launch_kwargs)
         else:
             self._reduce_static(
-                combine_quant, sf, topk_score, reduced_output, topk_indices, shared_term, shared_live_word, shared_rows
-            ).launch(**launch_kwargs)
+                combine_quant, sf, topk_score, reduced_output, topk_indices, shared_term, shared_live_word, shared_rows, use_pdl
+            ).launch(**launch_kwargs, use_pdl=use_pdl)
 
     # -- kernels --------------------------------------------------------------
 
@@ -631,9 +632,15 @@ class TopkReduce:
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, or None
         shared_live_word: Optional[Int64] = None,
         shared_rows: Optional[Int32] = None,
+        use_pdl: cutlass.Constexpr[bool] = False,
     ):
         """One thread per (token, hidden_tile) worker; the grid carries the
         token count. This is the default path."""
+        if cutlass.const_expr(use_pdl):
+            # The inputs come from the preceding kernel; the next kernel may stage its own inputs
+            # meanwhile and waits for this one before reading the output.
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
         worker_idx = cute.arch.block_idx()[0] * Int32(self._threads) + cute.arch.thread_idx()[0]
         shared_bound = None
         if cutlass.const_expr(shared_live_word is not None):
