@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int32, Int64, const_expr
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -170,6 +170,34 @@ def _asm(res, operands, text: str, constraints: str, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def _ldg_coherent_v4_u32(addr: Int64, *, loc=None, ip=None):
+    """Weak coherent 16B u32 load that stays ordered after ``griddepcontrol.wait``."""
+    words = _asm(
+        ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ldg_coherent_v4_f32(addr: Int64, *, loc=None, ip=None):
+    """Weak coherent 16B f32 load that stays ordered after ``griddepcontrol.wait``."""
+    words = _asm(
+        ir.Type.parse("!llvm.struct<(f32,f32,f32,f32)>"),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), words, [i], loc=loc, ip=ip)) for i in range(4))
 
 
 @dsl_user_op
@@ -950,16 +978,19 @@ class MhcPostCollapseNormKernel:
             base = gRes.iterator.toint() + (row + Int64(tidx + i * T) * VEC) * 2
             if const_expr(self.l2_residual and res_early):
                 return [ldg_v4_u32_l2(base + j * H * 2, policy) for j in range(HC)]
+            if const_expr(not res_early):
+                return [_ldg_coherent_v4_u32(base + j * H * 2) for j in range(HC)]
             return [ldg_v4_u32(base + j * H * 2) for j in range(HC)]
 
         def load_coefficients():
-            pre = ldg_v4_f32(gPre.iterator.toint() + Int64(tok) * 16)
+            pre = _ldg_coherent_v4_f32(gPre.iterator.toint() + Int64(tok) * 16)
             post = (Float32(0.0),) * 4
             comb = [(Float32(0.0),) * 4] * HC
             if const_expr(self.post_update):
-                post = ldg_v4_f32(gPost.iterator.toint() + Int64(tok) * 16)
+                post = _ldg_coherent_v4_f32(gPost.iterator.toint() + Int64(tok) * 16)
                 comb = [
-                    ldg_v4_f32(gComb.iterator.toint() + Int64(tok) * 64 + k * 16) for k in range(HC)
+                    _ldg_coherent_v4_f32(gComb.iterator.toint() + Int64(tok) * 64 + k * 16)
+                    for k in range(HC)
                 ]
             return pre, post, comb
 
@@ -1007,7 +1038,9 @@ class MhcPostCollapseNormKernel:
             x = [self._moe_x_words(tok, tidx + i * T, gX, rows_addr) for i in range(V)]
         elif const_expr(self.post_update):
             x = [
-                ldg_v4_u32(gX.iterator.toint() + (Int64(tok) * H + Int64(tidx + i * T) * VEC) * 2)
+                _ldg_coherent_v4_u32(
+                    gX.iterator.toint() + (Int64(tok) * H + Int64(tidx + i * T) * VEC) * 2
+                )
                 for i in range(V)
             ]
         if const_expr(self.moe_cells is None):
@@ -1121,8 +1154,8 @@ class MhcPostCollapseNormKernel:
         H = self.hidden
         # Ordered: the preceding MoE kernels wrote these, so no load may rise above the wait.
         base = rows_addr + (Int64(tok) * (self.moe_rows * H) + Int64(vi) * VEC) * 2
-        rows = [ldg_v4_u32_ordered(base + k * H * 2) for k in range(self.moe_rows)]
-        shared = ldg_v4_u32_ordered(gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2)
+        rows = [_ldg_coherent_v4_u32(base + k * H * 2) for k in range(self.moe_rows)]
+        shared = _ldg_coherent_v4_u32(gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2)
         words = []
         for p in cutlass.range_constexpr(VEC // 2):
             lo = Float32(0.0)
@@ -1159,7 +1192,7 @@ class MhcPostCollapseNormKernel:
             got[c, 2] = w2
             got[c, 3] = w3
         shared = [
-            ldg_v4_u32_ordered(gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2)
+            _ldg_coherent_v4_u32(gX.iterator.toint() + (Int64(tok) * H + Int64(vi) * VEC) * 2)
             for vi in vis
         ]
         # A warp holds one token: lane k reads slot k's route and one ballot is the slot mask.

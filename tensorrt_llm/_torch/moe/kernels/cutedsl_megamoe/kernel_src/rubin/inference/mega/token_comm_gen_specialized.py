@@ -69,6 +69,7 @@ from .....helpers.iket_compat import iket
 from .....helpers.ptx_helpers import (
     cp_async_bulk_s2g,
     exit,
+    nanosleep,
     red_add_relaxed_sys_s32,
     red_async_add_release_gpu_s32,
     tma_load_1d,
@@ -930,7 +931,7 @@ class GenphaseTokenComm(KernelComponent):
 
     def _register_local_regions(self, workspace: DeviceWorkspace) -> None:
         workspace.register(
-            self.call_sync_region, cutlass.Int32, (2,), buffer_space="local", byte_alignment=16, reset="zero_on_first_allocate"
+            self.call_sync_region, cutlass.Int32, (3,), buffer_space="local", byte_alignment=16, reset="zero_on_first_allocate"
         )
         workspace.register(
             self.expert_sizes_region, cutlass.Int32, (self.experts_per_rank,), buffer_space="local", reset="tail_reset"
@@ -1017,12 +1018,15 @@ class GenphaseTokenComm(KernelComponent):
         )
         for region_name in (
             self.sizes_ready_region,
-            self.prefix_ready_region,
             self.metadata_ready_region,
             self.refine_block_total_region,
             self.pushers_done_region,
         ):
             workspace.register(region_name, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset")
+        # Monotonic count (+1 per call) so a refine CTA arriving after the tail still observes its call's count.
+        workspace.register(
+            self.prefix_ready_region, cutlass.Int32, (1,), buffer_space="local", reset="zero_on_first_allocate"
+        )
         # Owned by the helper, not the tail reset: a refine group's last (losing) claim is ordered
         # after nothing the main kernel waits for, so a tail-time reset could race it; the helper
         # zeroes it before publishing prefix_ready, which every claim acquires first. This leaves
@@ -1405,13 +1409,7 @@ class GenphaseTokenComm(KernelComponent):
         # the time the next MoE call starts, so this normally costs one load. Released dependents
         # come after it, so the main kernel of this call is ordered after that tail too.
         if thread_idx == Int32(0):
-            calls_done = cute.arch.load(device_workspace.ptr(self.call_sync_region), Int32, sem="relaxed", scope="gpu")
-            spin_wait(
-                device_workspace.ptr(GenphaseTail.epoch_region),
-                lambda value: value == calls_done,
-                scope="gpu",
-                sleep_cycles=64,
-            )
+            self._wait_call_turn(device_workspace)
         cute.arch.sync_threads()
         cute.arch.griddepcontrol_launch_dependents()
 
@@ -1452,6 +1450,24 @@ class GenphaseTokenComm(KernelComponent):
         device_workspace.remove_device_members()
 
     @cute.jit
+    def _wait_call_turn(self, device_workspace: DeviceWorkspace) -> None:
+        """Order each CTA behind both the previous call's last leaver and its main-kernel tail."""
+        sync = device_workspace.ptr(self.call_sync_region)
+        entry = cute.arch.atomic_add(sync + Int32(2), Int32(1), sem="relaxed", scope="gpu")
+        calls_done = cute.arch.load(sync, Int32, sem="relaxed", scope="gpu")
+        epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
+        if (entry & Int32(0xFFFF)) == Int32(self.grid_cta_count - 1):
+            cute.arch.atomic_add(sync + Int32(2), Int32(0x10000 - self.grid_cta_count), sem="relaxed", scope="gpu")
+        call = (entry >> Int32(16)) & Int32(0xFFFF)
+        behind = ((calls_done & Int32(0xFFFF)) - call) | ((epoch & Int32(0xFFFF)) - call)
+        while behind != Int32(0):
+            nanosleep(64)
+            calls_done = cute.arch.load(sync, Int32, sem="relaxed", scope="gpu")
+            epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
+            behind = ((calls_done & Int32(0xFFFF)) - call) | ((epoch & Int32(0xFFFF)) - call)
+        cute.arch.fence_acq_rel_gpu()
+
+    @cute.jit
     def _leave(self, device_workspace: DeviceWorkspace, thread_idx: Int32) -> None:
         """Last of the ``grid_cta_count`` role CTAs to leave counts the call complete.
 
@@ -1465,6 +1481,7 @@ class GenphaseTokenComm(KernelComponent):
             if arrived == Int32(self.grid_cta_count - 1):
                 cute.arch.store(sync + Int32(1), Int32(0), sem="relaxed", scope="gpu")
                 calls_done = cute.arch.load(sync, Int32, sem="relaxed", scope="gpu")
+                cute.arch.fence_acq_rel_gpu()
                 cute.arch.store(sync, calls_done + Int32(1), sem="relaxed", scope="gpu")
 
     # ------------------------------------------------------------------
@@ -1635,15 +1652,18 @@ class GenphaseTokenComm(KernelComponent):
         iket.range_pop()
 
     @cute.jit
-    def _call_tag(self, device_workspace: DeviceWorkspace) -> Int32:
-        """Nonzero per-call LL tag: the kernel tail's epoch (calls completed so far) plus one.
+    def _call_index(self, device_workspace: DeviceWorkspace) -> Int32:
+        """Stable call index ([0] of call_sync), unchanged until this call's last CTA leaves."""
+        return cute.arch.load(device_workspace.ptr(self.call_sync_region), Int32, sem="relaxed", scope="gpu")
 
-        Every rank runs the same sequence of calls, so every rank derives the same tag;
-        the epoch only advances after this call's tail barrier, and the next call reads
-        it after the main kernel has completed.
-        """
-        epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
-        tag = epoch + Int32(1)
+    @cute.jit
+    def _call_tag(self, device_workspace: DeviceWorkspace) -> Int32:
+        """Nonzero per-call LL tag derived from the stable call index."""
+        return self._tag_for(self._call_index(device_workspace))
+
+    @cute.jit
+    def _tag_for(self, call_index: Int32) -> Int32:
+        tag = call_index + Int32(1)
         # A zero tag would make a never-written (zero-initialized) word look present. The 32-bit
         # epoch wraps after 2^32 calls (about two weeks of continuous decode), and the call at
         # the wrap needs another nonzero tag. Some inboxes (plain_sf_ll, refine_row_source_ll)
@@ -2145,7 +2165,7 @@ class GenphaseTokenComm(KernelComponent):
             # them for the previous call before this call's increments land.
             epoch = Int32(0)
             if cutlass.const_expr(self.ready_counters_never_reset):
-                epoch = self._tail.read_epoch(device_workspace)
+                epoch = self._call_index(device_workspace)
             else:
                 self._tail.wait_previous_done(device_workspace, previous_done)
             counter_address = device_workspace.ptr(self.token_data_ready_region).toint()
@@ -2184,7 +2204,7 @@ class GenphaseTokenComm(KernelComponent):
         if thread_idx < Int32(self.world_size):
             epoch = Int32(0)
             if cutlass.const_expr(self.ready_counters_never_reset):
-                epoch = self._tail.read_epoch(device_workspace)
+                epoch = self._call_index(device_workspace)
             else:
                 self._tail.wait_previous_done(device_workspace, previous_done)
             counter_address = device_workspace.ptr(region_name).toint()
@@ -2266,7 +2286,8 @@ class GenphaseTokenComm(KernelComponent):
 
         iket.range_push("sort.wait_prefix")
         if thread_idx == Int32(0):
-            spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
+            prefix_target = self._call_index(device_workspace) + Int32(1)
+            spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == prefix_target, scope="gpu")
         cute.arch.sync_threads()
         iket.range_pop()
 
@@ -2755,19 +2776,19 @@ class GenphaseTokenComm(KernelComponent):
         # staged word whose tag is stale is re-polled where it lands. The expert
         # table and the first claim depend only on the helper's prefix tables, so
         # they run ahead of the metadata; only the row sources wait for it.
-        sf_tag = self._call_tag(device_workspace)
+        call_index = self._call_index(device_workspace)
+        sf_tag = self._tag_for(call_index)
         iket.range_push("refine.wait_prefix")
         if thread_idx == Int32(0):
             if cutlass.const_expr(self.sf_plain_transport):
-                # Everything up to the first block's row sources depends only on the
-                # routing metadata, so it runs ahead of the scale-factor flag.
-                spin_wait(
-                    device_workspace.ptr(self.metadata_ready_region),
-                    lambda value: value == Int32(self.metadata_ready_target),
-                    scope="gpu",
+                self._wait_flag_unless_tail(
+                    device_workspace, self.metadata_ready_region, Int32(self.metadata_ready_target), call_index, "gpu"
                 )
             else:
-                spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
+                prefix_target = call_index + Int32(1)
+                spin_wait(
+                    device_workspace.ptr(self.prefix_ready_region), lambda value: value == prefix_target, scope="gpu"
+                )
         cute.arch.sync_threads()
         iket.range_pop()
 
@@ -2803,15 +2824,21 @@ class GenphaseTokenComm(KernelComponent):
             )
             iket.range_push("refine.wait_sf")
             if thread_idx == Int32(0):
-                epoch = Int32(0)
                 if cutlass.const_expr(self.ready_counters_never_reset):
-                    epoch = self._tail.read_epoch(device_workspace)
-                sf_target = self.ready_counter_target(epoch, self.sf_ready_target)
-                spin_wait(
-                    device_workspace.ptr(self.token_sf_plain_ready_region) + self.ready_counter_slot(epoch),
-                    lambda value: value == sf_target,
-                    scope="sys",
-                )
+                    sf_target = self.ready_counter_target(call_index, self.sf_ready_target)
+                    spin_wait(
+                        device_workspace.ptr(self.token_sf_plain_ready_region) + self.ready_counter_slot(call_index),
+                        lambda value: value == sf_target,
+                        scope="sys",
+                    )
+                else:
+                    self._wait_flag_unless_tail(
+                        device_workspace,
+                        self.token_sf_plain_ready_region,
+                        self.ready_counter_target(Int32(0), self.sf_ready_target),
+                        call_index,
+                        "sys",
+                    )
             cute.arch.sync_threads()
             iket.range_pop()
         else:
@@ -2874,6 +2901,23 @@ class GenphaseTokenComm(KernelComponent):
                     thread_in_group,
                     sf_tag,
                 )
+
+    @cute.jit
+    def _wait_flag_unless_tail(
+        self, device_workspace: DeviceWorkspace, flag_region: str, target: Int32, call_index: Int32, scope: str
+    ) -> None:
+        """Spin until a tail-reset flag reaches ``target`` or the main-kernel epoch moves past ``call_index``."""
+        flag = device_workspace.ptr(flag_region)
+        epoch_pointer = device_workspace.ptr(GenphaseTail.epoch_region)
+        pending = Int32(1)
+        while pending != Int32(0):
+            pending = Int32(0)
+            if cute.arch.load(flag, Int32, sem="acquire", scope=scope) != target:
+                pending = Int32(1)
+                if cute.arch.load(epoch_pointer, Int32, sem="acquire", scope="gpu") != call_index:
+                    pending = Int32(0)
+            if pending != Int32(0):
+                nanosleep(150)
 
     @cute.jit
     def _block_row_source(

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 from dataclasses import dataclass
 
 import torch
@@ -213,14 +214,38 @@ class LamportAllReduce:
         return self.table
 
 
-class MnnvlLamportAllReduce:
-    """The MNNVL (fabric memory) Lamport workspace of a TP group spanning trays.
+_BOUNDARY_WORKSPACES: dict = {}
+_BOUNDARY_RETIRED_WORKSPACES: dict = {}
+_BOUNDARY_PENDING_COMMS: dict = {}
+_BOUNDARY_WORKSPACE_LOCK = threading.Lock()
 
-    It is ``MNNVLAllReduce``'s workspace for the group, so this kernel and the library's MNNVL
-    all-reduce kernels advance the same triple buffer and flags. ``table`` holds the local
-    buffer, the multicast buffer and the flags; the kernel reads it at run time, so it stays
-    valid when the workspace is re-created at a larger size (between CUDA graph captures).
-    """
+
+def _boundary_mnnvl_workspace(mapping, nbytes: int):
+    """Allocate/grow a dedicated MNNVL Lamport workspace for mHC boundaries."""
+    from ...distributed import ops
+
+    cls = ops.MNNVLAllReduce
+    with _BOUNDARY_WORKSPACE_LOCK:
+        saved = (
+            cls.allreduce_mnnvl_workspaces,
+            cls.allreduce_mnnvl_retired_workspaces,
+            cls.allreduce_mnnvl_pending_comms,
+        )
+        cls.allreduce_mnnvl_workspaces = _BOUNDARY_WORKSPACES
+        cls.allreduce_mnnvl_retired_workspaces = _BOUNDARY_RETIRED_WORKSPACES
+        cls.allreduce_mnnvl_pending_comms = _BOUNDARY_PENDING_COMMS
+        try:
+            return ops.get_or_scale_allreduce_mnnvl_workspace(mapping, torch.bfloat16, nbytes or None)
+        finally:
+            (
+                cls.allreduce_mnnvl_workspaces,
+                cls.allreduce_mnnvl_retired_workspaces,
+                cls.allreduce_mnnvl_pending_comms,
+            ) = saved
+
+
+class MnnvlLamportAllReduce:
+    """Dedicated MNNVL Lamport workspace for mHC all-reduce boundaries across trays."""
 
     mnnvl = True
 
@@ -235,11 +260,7 @@ class MnnvlLamportAllReduce:
 
     def prepare(self, nbytes: int) -> torch.Tensor:
         """The table for a launch writing ``nbytes`` per rank buffer (grows the workspace)."""
-        from ...distributed.ops import get_or_scale_allreduce_mnnvl_workspace
-
-        workspace = get_or_scale_allreduce_mnnvl_workspace(
-            self.mapping, torch.bfloat16, nbytes or None
-        )
+        workspace = _boundary_mnnvl_workspace(self.mapping, nbytes)
         if workspace is not self._workspace:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("the MNNVL workspace changed during CUDA graph capture")
@@ -646,7 +667,7 @@ def mhc_allreduce_post_collapse_norm(
         mbar_exchange=is_sm_100f(),
         early_moe_rows=is_sm_100f(),
         early_clear=_early_clear(x_partial, allreduce, use_pdl, m),
-        own_slot=is_sm_100f(),
+        own_slot=False,
         handover_warp=is_sm_100f(),
         l2_prefetch=bool(l2_prefetch),
     )

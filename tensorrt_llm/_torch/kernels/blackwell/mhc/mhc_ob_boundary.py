@@ -324,7 +324,6 @@ class ObAllReduceBoundaryKernel(MhcAllReduceBoundaryKernel):
         own = Int64(0)
         peers = cute.make_rmem_tensor(cute.make_layout((nranks,)), Int64)
         if const_expr(self.mnnvl):
-            own = Int64(gWs[0])
             push_base = Int64(gWs[1])
         else:
             for p in cutlass.range_constexpr(nranks):
@@ -474,7 +473,6 @@ class ObAllReduceBoundaryKernel(MhcAllReduceBoundaryKernel):
                 w2 = _bf16x2_neg_zero_to_zero(w2)
                 w3 = _bf16x2_neg_zero_to_zero(w3)
                 _st_v4(push_base + data_off + slot, w0, w1, w2, w3)
-                _st_v4(own + data_off + slot, w0, w1, w2, w3)
             else:
                 if w0 == neg0:
                     w0 = Int32(0)
