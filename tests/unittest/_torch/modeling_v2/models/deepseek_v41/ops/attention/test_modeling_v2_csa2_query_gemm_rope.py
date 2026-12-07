@@ -34,8 +34,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="CuTe-DSL kernels, SM103",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="CuTe-DSL kernels, SM103/SM107",
 )
 
 

@@ -398,3 +398,130 @@ class Csa2OProjectionFp8In(OpWrapper):
 
 csa2_o_projection = Csa2OProjection()
 csa2_o_projection_fp8_in = Csa2OProjectionFp8In()
+
+
+class Csa2OAMxfp8(OpWrapper):
+    """Grouped MXFP8 O-A half of `csa2_o_projection`: returns `(o_lat E4M3 [M, G*R], o_lat_sf uint8)` for a
+    downstream fused O-B consumer (`ob_mhc_kplane`)."""
+
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    CELLS = (
+        Cell(
+            why="dep8 SM107 decode of 64 rows: token-major MXFP8 O-A latent for FP32 K-plane O-B",
+            spec=dict(m=64, g=8, r=1024, d=4096, token_major=True),
+        ),
+        Cell(
+            why="dep8 SM107 decode of 128 rows: BF16 O-A latent for FP32 K-plane O-B",
+            spec=dict(m=128, g=8, r=1024, d=4096),
+        ),
+    )
+    note = "Same O-A math as `csa2_o_projection`; gated via dequantized latent against its fp32 product."
+
+    def __call__(
+        self,
+        att,
+        pos,
+        cos_sin,
+        wo_a,
+        wo_a_scale,
+        wo_a_mx,
+        alpha,
+        att_mxfp8=None,
+        token_major=False,
+        ready=None,
+    ):
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+            grouped_output_mxfp8,
+        )
+
+        g, _, d = wo_a.shape
+        if att_mxfp8 is not None:
+            m = att_mxfp8[0].shape[0 if token_major else 1]
+            if att is None:
+                att = _nan_row(wo_a.device, g * d).expand(m, g * d)
+            got = grouped_output_mxfp8(
+                att,
+                pos,
+                cos_sin,
+                wo_a,
+                wo_a_mx,
+                alpha,
+                quantize_output=True,
+                prequantized=att_mxfp8,
+                token_major=token_major,
+                ready=ready,
+            )
+        else:
+            got = grouped_output_mxfp8(
+                att, pos, cos_sin, wo_a, wo_a_mx, alpha, quantize_output=True
+            )
+        if got is None:
+            raise RuntimeError(
+                "the grouped MXFP8 O-A GEMM must be compiled by an eager step before a graph capture"
+            )
+        return got
+
+    def reference(
+        self,
+        att,
+        pos,
+        cos_sin,
+        wo_a,
+        wo_a_scale,
+        wo_a_mx,
+        alpha,
+        att_mxfp8=None,
+        token_major=False,
+        ready=None,
+    ):
+        g, r, d = wo_a.shape
+        if att is None and att_mxfp8 is not None:
+            from .csa2_mega_decode import dequant_mxfp8
+
+            x = dequant_mxfp8(att_mxfp8[0], att_mxfp8[1], token_major)
+            m = x.shape[0]
+        else:
+            m = att.shape[0]
+            table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)
+            x = att.view(m, g * d // _HEAD_DIM, _HEAD_DIM)
+            x = csa2_rope_tail.reference(x, table, pos, 64, True).reshape(m, g, d).float()
+        wa = wo_a.float() * wo_a_scale.repeat_interleave(_BLOCK, 1).repeat_interleave(_BLOCK, 2)
+        return torch.einsum("mgd,grd->mgr", x, wa).reshape(m, g * r)
+
+    def is_valid(
+        self,
+        att,
+        pos,
+        cos_sin,
+        wo_a,
+        wo_a_scale,
+        wo_a_mx,
+        alpha,
+        att_mxfp8=None,
+        token_major=False,
+        ready=None,
+    ) -> None:
+        g, r, d = wo_a.shape
+        if att_mxfp8 is not None:
+            data, scales = att_mxfp8
+            assert data.dtype == torch.float8_e4m3fn and data.dim() == 3 and data.shape[2] == d
+            m, g_in = (data.shape[0], data.shape[1]) if token_major else (data.shape[1], data.shape[0])
+            assert g_in == g, f"expected {g} groups for token_major={token_major}, got shape {tuple(data.shape)}"
+            assert scales.dtype == torch.uint8 and scales.numel() == g * (-(-m // 128) * 128) * (d // 32)
+            if ready is not None:
+                assert token_major, "block-ready O-A requires token_major=True"
+                assert ready.projected[0].shape == (m, g * r)
+        else:
+            assert not token_major and ready is None, "token_major and ready require att_mxfp8"
+            assert att.dtype == torch.bfloat16 and att.stride(-1) == 1 and att.shape[1] == g * d
+            m = att.shape[0]
+        assert d % _HEAD_DIM == 0
+        assert pos.dtype == torch.int32 and pos.shape == (m,) and pos.is_contiguous()
+        assert cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.shape[1] == 64
+        assert wo_a.dtype == torch.float8_e4m3fn and wo_a.is_contiguous() and r % _BLOCK == 0 and d % _BLOCK == 0
+        assert wo_a_scale.dtype == torch.float32 and wo_a_scale.shape == (g, r // _BLOCK, d // _BLOCK)
+        assert wo_a_mx.dtype == torch.uint8 and wo_a_mx.numel() == g * r * d // 32
+        assert alpha.dtype == torch.float32
+
+
+csa2_o_a_mxfp8 = Csa2OAMxfp8()

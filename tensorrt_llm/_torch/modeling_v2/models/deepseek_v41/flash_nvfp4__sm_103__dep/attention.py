@@ -69,9 +69,14 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+    csa2_o_a_mxfp8,
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
     csa2_o_projection_fp8_in,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.residual.ob_mhc_kplane import (
+    OB_MHC_KPLANE_MAX_ROWS,
+    OB_MHC_KPLANE_MIN_ROWS,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_query_gemm_rope import (
     csa2_query_gemm_fp8,
@@ -717,6 +722,12 @@ class _Attention(nn.Module):
         self.mega_ready_counters = (
             csa2_mega_ready_counters(dev) if self.mega_ready_splits else None
         )
+        # SM107 FP32 K-plane O-B -> mHC fusion eligibility fixed once at prep
+        self.kplane_ob = (
+            torch.cuda.get_device_capability(dev) == (10, 7)
+            and self.dim == 5120
+            and self.gl * self.o_rank == 8192
+        )
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -843,10 +854,10 @@ class _Attention(nn.Module):
         ctx.topk = idx
 
     # ---- forward -----------------------------------------------------------------
-    def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, *, defer_ob: bool = False):
         """`x_mxfp8`: `x` already quantized by its producer (the mHC boundary), for the quantized q_a | kv GEMM. The
         engine's kernels only (all 64 heads on every rank under attention DP)."""
-        return self._forward_fused(x, ctx, x_mxfp8)
+        return self._forward_fused(x, ctx, x_mxfp8, defer_ob=defer_ob)
 
     def _compress(self, ctx, x, pos):
         """Owner layers: this step's pooled latent rows (normalised, not rotated), their index-key projection, the flat
@@ -915,7 +926,7 @@ class _Attention(nn.Module):
         )
         csa2_store_rows(None, main, index, None)
 
-    def _forward_fused(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def _forward_fused(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, *, defer_ob: bool = False):
         """The layer's math (the plain-torch oracle is the attention-context test's); cache rows are quantized and
         published by one fused launch, ropes run in place, attention and the
         indexer use the engine's kernels, o_a is one grouped bmm."""
@@ -1283,9 +1294,27 @@ class _Attention(nn.Module):
                 *slots,
                 q_rope=(pos, rope_q) if rope_in_decode else None,
             )
-        # inverse RoPE + grouped o_a + o_b over an MXFP8 latent (the engine's decode projection)
+        use_kplane = (
+            defer_ob
+            and self.kplane_ob
+            and OB_MHC_KPLANE_MIN_ROWS <= n <= OB_MHC_KPLANE_MAX_ROWS
+        )
+        # inverse RoPE + grouped o_a (+ o_b unless deferred to FP32 K-plane O-B -> mHC)
         if att is None:  # the combine's (or MegaAttention's token-major) MXFP8 O-A input
             try:
+                if use_kplane:
+                    return csa2_o_a_mxfp8(
+                        None,
+                        pos,
+                        rope_q,
+                        self.o_a_w,
+                        self.o_a_sf,
+                        self.o_a_mx,
+                        self.alpha,
+                        att_mxfp8=att_mx,
+                        token_major=mega,
+                        ready=ready,
+                    )
                 out = csa2_o_projection(
                     None,
                     pos,
@@ -1305,6 +1334,16 @@ class _Attention(nn.Module):
                     csa2_mega_drop_ready(ready)
                 raise
         else:
+            if use_kplane:
+                return csa2_o_a_mxfp8(
+                    att.view(n, -1),
+                    pos,
+                    rope_q,
+                    self.o_a_w,
+                    self.o_a_sf,
+                    self.o_a_mx,
+                    self.alpha,
+                )
             out = (
                 csa2_o_projection(
                     att.view(n, -1),

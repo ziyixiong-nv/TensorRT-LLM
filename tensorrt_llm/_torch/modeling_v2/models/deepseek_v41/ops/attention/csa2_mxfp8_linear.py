@@ -307,6 +307,12 @@ def _quantized_gemm(data, a_scale, weight, scale_sw, alpha, out=None, native_eag
             data, a_scale, weight, scale_sw, alpha, torch.bfloat16
         )
         return y if out is None else out.copy_(y)
+    if not native_eager:
+        from tensorrt_llm._torch.kernels.rubin.sm107_ctx_mxfp8_gemm import sm107_ctx_mxfp8_gemm
+
+        y = sm107_ctx_mxfp8_gemm(data, a_scale, weight, scale_sw, torch.bfloat16, out=out)
+        if y is not None:
+            return y
     if _dense(m, n, k, graph=graph) and (
         not capturing or dense_mxfp8_gemm_compiled(data.device, n, k, m)
     ):
@@ -360,7 +366,7 @@ class Csa2Mxfp8Linear(OpWrapper):
     works; the kernel is chosen by M (see the module docstring).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode: q_a | kv fused projection of six rows, split output",
@@ -420,6 +426,10 @@ class Csa2Mxfp8Linear(OpWrapper):
             spec=dict(m=1280, n=1792, k=5120, split_n=1280),
         ),
         Cell(why="dep8 step of 1280 rows: o_b over 8 groups", spec=dict(m=1280, n=5120, k=8192)),
+        Cell(why="dep8 SM107 decode of 204 rows: o_b over 8 groups", spec=dict(m=204, n=5120, k=8192)),
+        Cell(why="dep8 SM107 decode of 512 rows: q_a | kv split", spec=dict(m=512, n=1792, k=5120, split_n=1280)),
+        Cell(why="dep8 SM107 decode of 1536 rows: o_b over 8 groups", spec=dict(m=1536, n=5120, k=8192)),
+        Cell(why="dep2 SM107 context of 4096 rows: index q_b", spec=dict(m=4096, n=4096, k=1280)),
     )
     note = """
     Small decode-graph steps (cells with `graph`, run under `flashinfer_mxfp8_decode_graph_capture`) are exact

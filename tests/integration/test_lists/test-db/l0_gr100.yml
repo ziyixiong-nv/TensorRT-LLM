@@ -317,4 +317,7 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mega_decode.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_coefficients.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mxfp8_linear.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_query_gemm_rope.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/ops/residual/test_modeling_v2_ob_mhc_kplane.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_attention.py TIMEOUT (30)

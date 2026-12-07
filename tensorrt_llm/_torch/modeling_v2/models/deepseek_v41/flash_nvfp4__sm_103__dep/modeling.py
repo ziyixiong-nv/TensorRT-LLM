@@ -108,6 +108,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__de
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.residual.hc_lagged_coefficients import (  # noqa: E501
     hc_lagged_coefficients,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.residual.ob_mhc_kplane import (  # noqa: E501
+    OB_MHC_KPLANE_MAX_ROWS,
+    OB_MHC_KPLANE_MIN_ROWS,
+    ob_mhc_kplane,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_decoder_replay import (
     csa2_complete_encoder_replay,
     csa2_encoder_recovery,
@@ -954,21 +959,43 @@ class _Layer(nn.Module):
                 spec_metadata.maybe_capture_hidden_states(
                     self.layer_idx, residual.flatten(1), **rows
                 )
-        x_attn = self.attn(h, ctx, h_mx)  # this rank's partial sum
+        defer_ob = (
+            ffn_split
+            and lamport is None
+            and self.allreduce is None
+            and OB_MHC_KPLANE_MIN_ROWS <= residual.shape[0] <= OB_MHC_KPLANE_MAX_ROWS
+        )
+        x_attn = self.attn(h, ctx, h_mx, defer_ob=defer_ob)  # this rank's partial sum (or deferred O-A latent)
         if capture_done is not None:
             torch.cuda.current_stream().wait_event(capture_done)
         f_event = None
         if ffn_split:
             if a_event is not None:
                 torch.cuda.current_stream().wait_event(a_event)
-            if lamport is None:
-                x_attn = self._reduce(x_attn)
-            # After a single-pass attention entry (no coefficients joined from the side stream) the kernel reads the
-            # residual after its dependency wait, as the built-in split FFN boundary does.
-            residual, h, _ = self._split_boundary(
-                "ffn", x_attn, lamport is not None, residual, a_post, a_comb, a_pre,
-                residual_after_wait=not split,
-            )  # fmt: skip
+            if isinstance(x_attn, tuple):
+                residual, h = ob_mhc_kplane(
+                    x_attn[0],
+                    x_attn[1],
+                    self.attn.wo_b,
+                    self.attn.sw["o_b"],
+                    self.attn.alpha,
+                    residual,
+                    a_post,
+                    a_comb,
+                    a_pre,
+                    self.ffn_norm,
+                    self.norm_eps,
+                    residual_after_wait=not split,
+                )
+            else:
+                if lamport is None:
+                    x_attn = self._reduce(x_attn)
+                # After a single-pass attention entry (no coefficients joined from the side stream) the kernel reads the
+                # residual after its dependency wait, as the built-in split FFN boundary does.
+                residual, h, _ = self._split_boundary(
+                    "ffn", x_attn, lamport is not None, residual, a_post, a_comb, a_pre,
+                    residual_after_wait=not split,
+                )  # fmt: skip
             f_pre, f_post, f_comb, f_event = self._coefficients("ffn", residual)
         else:
             x_attn = self._reduce(x_attn)

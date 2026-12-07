@@ -31,7 +31,7 @@ class Csa2QueryGemmRope(OpWrapper):
     which another projection of the same latent (the index query) can read. M of at least one 128-row tile (stock runs
     it from 1024 rows)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep2 context step: 64-head q_b (N 32768, K 1280), 1024 rows of varying RMS",
@@ -123,7 +123,7 @@ class Csa2QueryGemmFp8(OpWrapper):
     `x` again. `amax` (int32 `[1]`, zero on entry): the GEMM also raises it to the FP32 bits of `amax(|q|)`, the word
     the `gen_fmha` staging caps its scale with (stock's `_FP8Query.word`)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep2 context step: 64-head q_b (N 32768, K 1280), 1024 rows of varying RMS",

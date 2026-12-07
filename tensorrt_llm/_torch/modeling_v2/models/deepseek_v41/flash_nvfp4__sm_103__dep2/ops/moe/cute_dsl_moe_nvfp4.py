@@ -113,16 +113,34 @@ def _moe_chain(
         )  # fmt: skip
         return out
     if rubin:
-        h, a_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin(
-            input=x_fp4.view(torch.float4_e2m1fn_x2), weight=fc1_w.view(torch.float4_e2m1fn_x2),
-            input_scale=x_sf.view(torch.uint8), weight_scale=fc1_s.view(torch.uint8), alpha=fc1_alpha,
-            tile_idx_to_group_idx=tile_to_expert, tile_idx_to_mn_limit=tile_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_to_expanded, num_non_exiting_tiles=num_tiles, global_sf=fc2_global,
-            num_experts=num_experts, top_k=top_k, num_local_experts=e_local, local_expert_offset=local_offset,
-            tile_size=tile_size, output_tensor=None, output_sf_tensor=None, swiglu_limit_scalar=float(swiglu_limit),
-        )  # fmt: skip
-        if not zeroed:
-            out.zero_()
+        can_zero = (
+            not zeroed
+            and out.is_contiguous()
+            and (out.numel() * out.element_size()) % 32 == 0
+            and out.data_ptr() % 32 == 0
+        )
+        if can_zero:
+            h, a_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_rubin(
+                input=x_fp4.view(torch.float4_e2m1fn_x2), weight=fc1_w.view(torch.float4_e2m1fn_x2),
+                input_scale=x_sf.view(torch.uint8), weight_scale=fc1_s.view(torch.uint8), alpha=fc1_alpha,
+                tile_idx_to_group_idx=tile_to_expert, tile_idx_to_mn_limit=tile_to_mn_limit,
+                permuted_idx_to_expanded_idx=permuted_to_expanded, num_non_exiting_tiles=num_tiles,
+                global_sf=fc2_global, num_experts=num_experts, top_k=top_k, num_local_experts=e_local,
+                local_expert_offset=local_offset, tile_size=tile_size, zero_out=out,
+                swiglu_limit_scalar=float(swiglu_limit),
+            )  # fmt: skip
+        else:
+            h, a_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin(
+                input=x_fp4.view(torch.float4_e2m1fn_x2), weight=fc1_w.view(torch.float4_e2m1fn_x2),
+                input_scale=x_sf.view(torch.uint8), weight_scale=fc1_s.view(torch.uint8), alpha=fc1_alpha,
+                tile_idx_to_group_idx=tile_to_expert, tile_idx_to_mn_limit=tile_to_mn_limit,
+                permuted_idx_to_expanded_idx=permuted_to_expanded, num_non_exiting_tiles=num_tiles,
+                global_sf=fc2_global, num_experts=num_experts, top_k=top_k, num_local_experts=e_local,
+                local_expert_offset=local_offset, tile_size=tile_size, output_tensor=None, output_sf_tensor=None,
+                swiglu_limit_scalar=float(swiglu_limit),
+            )  # fmt: skip
+            if not zeroed:
+                out.zero_()
         torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_rubin(
             input=h.view(torch.float4_e2m1fn_x2), weight=fc2_w.view(torch.float4_e2m1fn_x2),
             input_scale=a_sf.view(torch.uint8), weight_scale=fc2_s.view(torch.uint8), alpha=fc2_alpha, output=out,

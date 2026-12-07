@@ -31,6 +31,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (  # noqa: E501
+    csa2_o_a_mxfp8,
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
     csa2_o_projection_fp8_in,
@@ -162,3 +163,36 @@ def test_fp8_in_cells(cell, certifying):  # noqa: F811
     assert got.shape == ref.shape == (m, s["n"]) and got.dtype == torch.bfloat16
     print(f"csa2_o_projection_fp8_in rel RMS {cell.why}: {_rel(got, ref):.4f}")
     assert _rel(got, ref) < 3e-2, _rel(got, ref)
+
+
+@pytest.mark.parametrize("cell", csa2_o_a_mxfp8.CELLS, ids=[c.why[:48] for c in csa2_o_a_mxfp8.CELLS])
+def test_o_a_mxfp8_cells(cell, certifying):  # noqa: F811
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
+        _quantized_gemm,
+    )
+
+    certifying(csa2_o_a_mxfp8)
+    s, gen = cell.spec, gen_for(cell)
+    args, _ = _inputs(dict(m=s["m"], g=s["g"], r=s["r"], d=s["d"], n=5120), gen)
+    att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha = args
+    tm = s.get("token_major", False)
+    if tm:
+        att_mx = mxfp8_token_major(att.view(s["m"], s["g"], s["d"]).float())
+        with validating(csa2_o_a_mxfp8):
+            lat, lat_sf = csa2_o_a_mxfp8(
+                None, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, alpha, att_mxfp8=att_mx, token_major=True
+            )
+        ref = csa2_o_a_mxfp8.reference(
+            None, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, alpha, att_mxfp8=att_mx, token_major=True
+        )
+        full = csa2_o_projection(
+            None, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha, att_mxfp8=att_mx, token_major=True
+        )
+    else:
+        with validating(csa2_o_a_mxfp8):
+            lat, lat_sf = csa2_o_a_mxfp8(att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, alpha)
+        ref = csa2_o_a_mxfp8.reference(att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, alpha)
+        full = csa2_o_projection(att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha)
+    assert lat.shape == ref.shape == (s["m"], s["g"] * s["r"]) and lat.dtype == torch.float8_e4m3fn
+    got = _quantized_gemm(lat, lat_sf, wo_b, wo_b_sw, alpha)
+    assert torch.equal(got, full)
