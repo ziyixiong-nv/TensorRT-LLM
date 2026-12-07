@@ -18825,6 +18825,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 max_active_clusters = get_max_activate_clusters(
                     cluster_shape_mn[0] * cluster_shape_mn[1])
+                zero_args = getattr(self, "zero_args", None)
                 cache_key = (self.scaling_vector_size, self.sf_dtype,
                              self.tile_size, self.top_k, mma_tiler,
                              mma_inst_shape, cluster_shape_mn, raster_along_m,
@@ -18832,6 +18833,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              int(self.activation_type), self.situ_beta,
                              self.situ_linear_beta, self.swiglu_limit,
                              max_active_clusters)
+                if zero_args is not None:
+                    cache_key += ("zero_fill", )
                 if cache_key not in self.__class__.kernel_cache:
                     gemm = self.__class__.kernel_class(
                         sf_vec_size=self.scaling_vector_size,
@@ -18847,7 +18850,19 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         situ_beta=self.situ_beta,
                         situ_linear_beta=self.situ_linear_beta,
                         swiglu_limit=self.swiglu_limit,
+                        zero_fill=zero_args is not None,
                     )
+                    compile_kw = dict(
+                        tile_size=self.tile_size,
+                        scaling_vector_size=self.scaling_vector_size,
+                        max_active_clusters=max_active_clusters,
+                        stream=stream,
+                        c_stride_m=c_stride_m_val,
+                        c_sf_n_tile_offset=c_sf_n_tile_offset_val,
+                    )
+                    if zero_args is not None:
+                        compile_kw["zero_addr"] = cutlass.Int64(zero_args[0])
+                        compile_kw["zero_bytes"] = cutlass.Int64(zero_args[1])
                     compiled_gemm = cute.compile(
                         gemm.wrapper,
                         a_ptr,
@@ -18867,17 +18882,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         n,
                         k,
                         l,
-                        tile_size=self.tile_size,
-                        scaling_vector_size=self.scaling_vector_size,
-                        max_active_clusters=max_active_clusters,
-                        stream=stream,
-                        c_stride_m=c_stride_m_val,
-                        c_sf_n_tile_offset=c_sf_n_tile_offset_val,
+                        **compile_kw,
                     )
                     self.__class__.kernel_cache[cache_key] = compiled_gemm
                 else:
                     compiled_gemm = self.__class__.kernel_cache[cache_key]
 
+                call_kw = dict(
+                    stream=stream,
+                    c_stride_m=c_stride_m_val,
+                    c_sf_n_tile_offset=c_sf_n_tile_offset_val,
+                )
+                if zero_args is not None:
+                    call_kw["zero_addr"] = cutlass.Int64(zero_args[0])
+                    call_kw["zero_bytes"] = cutlass.Int64(zero_args[1])
                 compiled_gemm(
                     a_ptr,
                     b_ptr,
@@ -18896,9 +18914,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     n,
                     k,
                     l,
-                    stream=stream,
-                    c_stride_m=c_stride_m_val,
-                    c_sf_n_tile_offset=c_sf_n_tile_offset_val,
+                    **call_kw,
                 )
                 return c, c_sf
 
@@ -19075,6 +19091,115 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 assert output_tensor is not None
                 assert output_sf_tensor is not None
                 return None, None
+            output = torch.empty(m,
+                                 interm_size // 2,
+                                 dtype=input.dtype,
+                                 device=input.device)
+            output_scale = torch.empty(m * interm_size // scaling_vector_size,
+                                       dtype=input_scale.dtype,
+                                       device=input_scale.device)
+            return output, output_scale
+
+        @torch.library.custom_op(
+            "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_rubin",
+            mutates_args=("zero_out", ),
+            device_types="cuda")
+        def cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_rubin(
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            input_scale: torch.Tensor,
+            weight_scale: torch.Tensor,
+            alpha: torch.Tensor,
+            tile_idx_to_group_idx: torch.Tensor,
+            tile_idx_to_mn_limit: torch.Tensor,
+            permuted_idx_to_expanded_idx: torch.Tensor,
+            num_non_exiting_tiles: torch.Tensor,
+            global_sf: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            num_local_experts: int,
+            local_expert_offset: int,
+            tile_size: int,
+            zero_out: torch.Tensor,
+            scaling_vector_size: int = 16,
+            activation_type: int = int(ActivationType.Swiglu),
+            swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+            precomputed_tactic: Optional[str] = None,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            """Rubin FC1 gather grouped GEMM + SwiGLU while scheduler warps zero ``zero_out``."""
+            zbytes = zero_out.numel() * zero_out.element_size()
+            if not zero_out.is_contiguous() or zbytes % 32 != 0 or zero_out.data_ptr() % 32 != 0:
+                zero_out.zero_()
+                return _run_nvfp4_gather_grouped_gemm_act_fusion_rubin(
+                    input, weight, input_scale, weight_scale, alpha,
+                    tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                    permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf,
+                    num_experts, top_k, num_local_experts, local_expert_offset,
+                    tile_size, None, None, scaling_vector_size, -1,
+                    ActivationType(activation_type), SITU_BETA_DISABLED,
+                    SITU_BETA_DISABLED, swiglu_limit_scalar, precomputed_tactic,
+                    "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin")
+            tuner = AutoTuner.get()
+            runner = Sm107BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                tile_size,
+                scaling_vector_size,
+                activation_type=ActivationType(activation_type),
+                swiglu_limit_scalar=_canonicalize_swiglu_limit_scalar(
+                    swiglu_limit_scalar),
+            )
+            inputs = [
+                input, weight, input_scale, weight_scale, alpha,
+                tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf,
+                None, None,
+            ]
+            if precomputed_tactic is not None:
+                best_tactic = ast.literal_eval(precomputed_tactic)
+            else:
+                _, best_tactic = tuner.choose_one(
+                    "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin",
+                    [runner],
+                    runner.get_tuning_config(),
+                    inputs,
+                )
+            runner.zero_args = (zero_out.data_ptr(), zbytes)
+            try:
+                return runner.forward(inputs, tactic=best_tactic)
+            finally:
+                runner.zero_args = None
+
+        @torch.library.register_fake(
+            "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_rubin")
+        def _(
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            input_scale: torch.Tensor,
+            weight_scale: torch.Tensor,
+            alpha: torch.Tensor,
+            tile_idx_to_group_idx: torch.Tensor,
+            tile_idx_to_mn_limit: torch.Tensor,
+            permuted_idx_to_expanded_idx: torch.Tensor,
+            num_non_exiting_tiles: torch.Tensor,
+            global_sf: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            num_local_experts: int,
+            local_expert_offset: int,
+            tile_size: int,
+            zero_out: torch.Tensor,
+            scaling_vector_size: int = 16,
+            activation_type: int = int(ActivationType.Swiglu),
+            swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+            precomputed_tactic: Optional[str] = None,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            m = permuted_idx_to_expanded_idx.size(0)
+            n = weight.size(1)
+            is_gated = is_gated_activation(ActivationType(activation_type))
+            interm_size = n // 2 if is_gated else n
             output = torch.empty(m,
                                  interm_size // 2,
                                  dtype=input.dtype,

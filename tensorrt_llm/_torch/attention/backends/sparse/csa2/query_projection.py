@@ -400,7 +400,37 @@ def fp8_query_gemm(
         )
     ):
         raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
-    from tensorrt_llm._utils import get_sm_version
+    # SM107 TMEM-A v5 beats the stock K64 GEMM from 1024 rows (bitwise equal; slower below 1024).
+    if (
+        IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        and get_sm_version() == 107
+        and m >= 1024
+        and n == 32768
+        and k == 1280
+        and tile is None
+        and cluster is None
+        and amax is None
+    ):
+        from .qb_tmem_a_v5 import qb_tmem_a_v5_compiled, run_qb_tmem_a_v5, select_qb_tmem_a_v5_grid
+
+        v5_flat = m >= 4096
+        v5_cm, _, _, v5_strided = select_qb_tmem_a_v5_grid(
+            m, activation.device.index, flat_persistent=v5_flat
+        )
+        if not torch.cuda.is_current_stream_capturing() or qb_tmem_a_v5_compiled(
+            activation.device.index, v5_cm, v5_strided, flat_persistent=v5_flat
+        ):
+            r_tbl = cos_sin.index_select(0, positions.long()).view(m, 16, 4).permute(1, 0, 2).contiguous()
+            if run_qb_tmem_a_v5(
+                activation,
+                activation_scale,
+                weight,
+                weight_scale,
+                r_tbl,
+                quant_q,
+                flat_persistent=v5_flat,
+            ):
+                return True
 
     use_sm107_mma = get_sm_version() == 107 and 1024 <= m and n == 32768 and k == 1280
     tile = tile or ((256, 256) if use_sm107_mma else _fp8_query_tile(m, n))

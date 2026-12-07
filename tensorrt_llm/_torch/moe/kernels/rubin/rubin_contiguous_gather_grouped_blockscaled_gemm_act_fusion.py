@@ -231,6 +231,22 @@ def _sfa_k_tiles_per_copy(
     return max(1, 128 // (cta_tile_k // sf_vec_size * sf_dtype.width))
 
 
+@dsl_user_op
+def _st_global_zero_v8_l1na(addr, loc=None, ip=None):
+    z = cutlass.Uint32(0)
+    llvm.inline_asm(
+        None,
+        [addr.ir_value()] + [z.ir_value(loc=loc, ip=ip)] * 8,
+        "st.global.L1::no_allocate.v8.u32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
     """Rubin (SM107) FC1: contiguous grouped blockscaled GEMM with token
     gather on A/SFA and activation fusion in the epilogue.
@@ -294,8 +310,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swiglu_limit: float = float("inf"),
+        zero_fill: bool = False,
     ):
         self.a_path = a_path
+        self.zero_fill = zero_fill
         # locality domain half-GEMM: two partitions write their N-half into a shared
         # full-width C/SFC buffer at a column offset (see wrapper/__call__).
         self.locality_domain_half_gemm = locality_domain_half_gemm
@@ -856,6 +874,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        zero_addr: cutlass.Int64 = cutlass.Int64(0),
+        zero_bytes: cutlass.Int64 = cutlass.Int64(0),
     ):
         """Execute the contiguous grouped GEMM with gather operation and SwiGLU fusion.
 
@@ -1304,6 +1324,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             self.tile_sched_params,
             epilogue_op,
             c_sf_n_tile_offset,
+            zero_addr,
+            zero_bytes,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1395,6 +1417,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        zero_addr: cutlass.Int64 = cutlass.Int64(0),
+        zero_bytes: cutlass.Int64 = cutlass.Int64(0),
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -1783,6 +1807,18 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
 
             num_non_exiting_tiles_value = num_non_exiting_tiles[0]
 
+            if cutlass.const_expr(self.zero_fill):
+                zb_x, zb_y, zb_z = cute.arch.block_idx()
+                zg_x, zg_y, zg_z = cute.arch.grid_dim()
+                z_lin = cutlass.Int64(zb_x + zg_x * (zb_y + zg_y * zb_z))
+                z_nblk = cutlass.Int64(zg_x * zg_y * zg_z)
+                z_lane = cutlass.Int64(cute.arch.lane_idx())
+                z_chunk = (zero_bytes + z_nblk * 1024 - 1) // (z_nblk * 1024) * 1024
+                z_cur = z_lin * z_chunk
+                z_end = cutlass.min(z_cur + z_chunk, zero_bytes)
+                z_step = cutlass.Int64(131072)
+                z_tile_cnt = cutlass.Int32(0)
+
             if cutlass.const_expr(self.raster_along_m):
                 while work_tile.is_valid_tile:
                     cur_tile_coord = work_tile.tile_idx
@@ -1809,6 +1845,16 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                         self.sched_sync_barrier.arrive_and_wait()
                         tile_info_pipeline.producer_commit(tile_info_producer_state)
                         tile_info_producer_state.advance()
+                        if cutlass.const_expr(self.zero_fill):
+                            z_tile_cnt = z_tile_cnt + 1
+                            if z_tile_cnt > self.num_tile_stage and z_cur < z_end:
+                                z_stop = cutlass.min(z_cur + z_step, z_end)
+                                z_n = cutlass.Int32((z_stop - z_cur + 1023) // 1024)
+                                for z_i in cutlass.range(z_n, unroll=4):
+                                    z_off = z_cur + cutlass.Int64(z_i) * 1024 + z_lane * 32
+                                    if z_off < z_end:
+                                        _st_global_zero_v8_l1na(zero_addr + z_off)
+                                z_cur = z_stop
 
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
@@ -1839,6 +1885,16 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                         self.sched_sync_barrier.arrive_and_wait()
                         tile_info_pipeline.producer_commit(tile_info_producer_state)
                         tile_info_producer_state.advance()
+                        if cutlass.const_expr(self.zero_fill):
+                            z_tile_cnt = z_tile_cnt + 1
+                            if z_tile_cnt > self.num_tile_stage and z_cur < z_end:
+                                z_stop = cutlass.min(z_cur + z_step, z_end)
+                                z_n = cutlass.Int32((z_stop - z_cur + 1023) // 1024)
+                                for z_i in cutlass.range(z_n, unroll=4):
+                                    z_off = z_cur + cutlass.Int64(z_i) * 1024 + z_lane * 32
+                                    if z_off < z_end:
+                                        _st_global_zero_v8_l1na(zero_addr + z_off)
+                                z_cur = z_stop
                     else:
                         is_continue = cutlass.Boolean(0)
 
@@ -1859,6 +1915,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             self.sched_sync_barrier.arrive_and_wait()
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
+            if cutlass.const_expr(self.zero_fill):
+                if z_cur < z_end:
+                    z_n = cutlass.Int32((z_end - z_cur + 1023) // 1024)
+                    for z_i in cutlass.range(z_n, unroll=4):
+                        z_off = z_cur + cutlass.Int64(z_i) * 1024 + z_lane * 32
+                        if z_off < z_end:
+                            _st_global_zero_v8_l1na(zero_addr + z_off)
             tile_info_pipeline.producer_tail(tile_info_producer_state)
 
         # Gather A warps (warps 4-7). cpasync / tma bodies static-gated by
@@ -4341,6 +4404,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_stride_m: cutlass.Int64 = cutlass.Int64(0),
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        zero_addr: cutlass.Int64 = cutlass.Int64(0),
+        zero_bytes: cutlass.Int64 = cutlass.Int64(0),
     ):
         scale_k = k // scaling_vector_size
         interm_size = n // 2 if self.is_gated else n
@@ -4419,6 +4484,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             stream=stream,
             epilogue_op=epilogue_op,
             c_sf_n_tile_offset=c_sf_n_tile_offset,
+            zero_addr=zero_addr,
+            zero_bytes=zero_bytes,
         )
 
 

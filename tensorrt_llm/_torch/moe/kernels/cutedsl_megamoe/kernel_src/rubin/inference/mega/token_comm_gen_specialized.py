@@ -1643,11 +1643,13 @@ class GenphaseTokenComm(KernelComponent):
         for route_round in cutlass.range_constexpr(route_rounds):
             route = Int32(route_round * self.threads_per_cta) + thread_idx
             if route < Int32(self.routes_per_rank):
-                value = Int64(route_words[route_round]) & Int64(0xFFFFFFFF)
+                rw = route_words[route_round]
+                value = Int64(rw) & Int64(0xFFFFFFFF)
                 st_relaxed_sys_b64(index_slab_address + Int64(route) * Int64(8), tag_high | value)
                 if cutlass.const_expr(self.apply_topk_at_fc1):
-                    score_value = Int64(score_bits[route]) & Int64(0xFFFFFFFF)
-                    st_relaxed_sys_b64(score_slab_address + Int64(route) * Int64(8), tag_high | score_value)
+                    if rw != Int32(self.route_word_invalid):
+                        score_value = Int64(score_bits[route]) & Int64(0xFFFFFFFF)
+                        st_relaxed_sys_b64(score_slab_address + Int64(route) * Int64(8), tag_high | score_value)
         cute.arch.sync_threads()
         iket.range_pop()
 

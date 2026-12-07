@@ -652,6 +652,51 @@ def mhc_allreduce_post_collapse_norm(
     # Unfinalized MoE uses shared as x too; keep the alias to avoid a second copy.
     x = shared.view(m, hidden) if moe_key is not None else (x.clone() if x.data_ptr() % 16 else x)
     use_pdl = get_env_enable_pdl()
+    # SM107 5-CTA NVRTC MoE-finalize MNNVL all-reduce + mHC boundary for 8-rank M <= 12.
+    if (
+        moe_key is not None
+        and allreduce.mnnvl
+        and allreduce.nranks == 8
+        and m <= 12
+        and hidden == 5120
+        and quant is None
+        and not l2_prefetch
+        and scales.dtype in (torch.bfloat16, torch.float32)
+        and get_sm_version() == 107
+    ):
+        from ...kernels.blackwell.mhc.r2_ll_rsar_v5_sm107 import (
+            is_compiled as rsar_v5_compiled,
+            rsar_v5_sm107_forward,
+        )
+
+        scale_bf16 = scales.dtype == torch.bfloat16
+        dev_idx = res_flat.device.index if res_flat.device.index is not None else 0
+        if not torch.cuda.is_current_stream_capturing() or rsar_v5_compiled(
+            dev_idx, allreduce.nranks, perm.shape[1], scale_bf16, False, use_pdl
+        ):
+            rsar_v5_sm107_forward(
+                fc2,
+                scales,
+                perm,
+                shared,
+                res_flat,
+                post,
+                comb,
+                pre,
+                weight,
+                res_out,
+                out,
+                table,
+                float(norm_eps),
+                m,
+                allreduce.rank,
+                allreduce.nranks,
+                perm.shape[1],
+                scale_bf16,
+                False,
+                use_pdl,
+            )
+            return res_out.view(m, mult, hidden), out
     fn = _compiled_allreduce_boundary(
         m,
         hidden,

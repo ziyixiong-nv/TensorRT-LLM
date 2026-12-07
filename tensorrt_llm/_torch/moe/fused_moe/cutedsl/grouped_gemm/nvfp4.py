@@ -383,7 +383,6 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                 and self.use_fused_finalize
                 and enable_alltoall
                 and not self._is_fc1_zero_dense_layout(effective_top_k, compact_dispatch_output)
-                and get_sm_version() != 107
                 and not use_direct_expert_metadata
                 and self.activation_type == ActivationType.Swiglu
                 and moe_output.is_contiguous()
@@ -543,10 +542,16 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             and self.use_fused_finalize
             and enable_alltoall
             and self._is_fc1_zero_dense_layout(effective_top_k, compact_dispatch_output)
-            and not use_rubin
             and not use_count_native_expert_metadata
             and self.activation_type == ActivationType.Swiglu
             and moe_output.is_contiguous()
+            and (
+                not use_rubin
+                or (
+                    (moe_output.numel() * moe_output.element_size()) % 32 == 0
+                    and moe_output.data_ptr() % 32 == 0
+                )
+            )
         )
         has_aux_streams = self._has_moe_output_memset_aux_stream()
         if self.use_fused_finalize and has_aux_streams and not fc1_zero:
@@ -630,7 +635,12 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         # ran on the main stream in parallel with the quantization.
         self._join_pending_x_ready()
         if fc1_zero:
-            x, x_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell(
+            zero_op = (
+                torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_rubin
+                if use_rubin
+                else torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell
+            )
+            x, x_sf = zero_op(
                 **{
                     name: gather_act_kwargs[name]
                     for name in (
