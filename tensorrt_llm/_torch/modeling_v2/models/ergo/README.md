@@ -305,8 +305,14 @@ With `attention_dp_config.enable_kv_balanced_admission: true`, paged DP16
 generation workers can account for each request's maximum output length.
 This requires a fixed GPU-only pool with block reuse disabled. The planner
 reserves space for speculative steps and padding in its placement budget.
-It leaves requests queued when no rank can fit them. Set realistic output
-limits because large limits can reduce concurrency. If any request in the
+It admits requests in queue order. It places each request on the rank where
+the decode step cost increases least. A step waits for the rank with the most
+requests and for the rank with the most KV. The planner also places the
+benchmark disaggregated fill, with at most an equal share on each rank.
+If the reserved KV cannot hold the rest of a stage, the fill admits those
+requests without the planner, as for other models. The planner leaves
+requests queued when no rank can fit them. Set realistic output limits
+because large limits can reduce concurrency. If any request in the
 admission window specifies a rank or has multiple return sequences, the
 whole window uses the default routing path.
 
