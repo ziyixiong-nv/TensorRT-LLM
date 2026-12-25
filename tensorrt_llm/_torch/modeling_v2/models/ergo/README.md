@@ -307,10 +307,16 @@ generation workers can account for each request's maximum output length.
 This requires a fixed GPU-only pool with block reuse disabled. The planner
 reserves space for speculative steps, padding and the free pages required
 to resume a request. Setting `max_util_for_resume: 1.0` removes the resume
-reserve. When a placement would exceed the budget, the planner prefers ranks
-that keep the padded batch small.
-It leaves requests queued when no rank can fit them. Set realistic output
-limits because large limits can reduce concurrency. If any request in the
+reserve. It admits requests in queue order. It places each request on the
+rank where the decode step cost increases least. A step waits for the rank
+with the most requests and for the rank with the most KV. When that plan
+would exceed the budget, the planner places by load and prefers ranks that
+keep the padded batch small. The planner also places the benchmark
+disaggregated fill, with at most an equal share on each rank. If the
+reserved KV cannot hold the rest of a stage, the fill admits those
+requests without the planner, as for other models. The planner leaves
+requests queued when no rank can fit them. Set realistic output limits
+because large limits can reduce concurrency. If any request in the
 admission window specifies a rank or has multiple return sequences, the
 whole window uses the default routing path.
 

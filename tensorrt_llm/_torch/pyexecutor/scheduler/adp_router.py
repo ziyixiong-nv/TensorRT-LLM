@@ -328,6 +328,8 @@ class ADPRouter(ABC):
 
     # Whether routing reads prompt token ids; if not, ranks receive only the prompts they own.
     reads_prompt_tokens: bool = False
+    # Whether pop_requests also plans the ranks of the benchmark disaggregated fill.
+    plans_benchmark_fill: bool = False
 
     def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
         self.dist = dist
@@ -353,6 +355,7 @@ class ADPRouter(ABC):
         cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
         kv_connector_manager: Optional["KvCacheConnectorManager"] = None,
         prefer_cached_prefix: bool = False,
+        kv_balanced_benchmark_fill: bool = False,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -383,6 +386,9 @@ class ADPRouter(ABC):
                 conversation's earlier prompt is then restorable on any rank.
             prefer_cached_prefix: Give ranks with long prefix matches first access
                 to their free slots before balancing the remaining requests.
+            kv_balanced_benchmark_fill: Whether ``kv_balanced_admission_planner``
+                also places the benchmark disaggregated fill
+                (``RuntimeHooks.kv_balanced_benchmark_fill``).
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
@@ -520,6 +526,7 @@ class ADPRouter(ABC):
             kv_balanced_admission=enabled,
             kv_balanced_admission_planner=kv_balanced_admission_planner,
             cuda_graph_batch_sizes=cuda_graph_batch_sizes,
+            kv_balanced_benchmark_fill=kv_balanced_benchmark_fill,
         )
         router._request_tokens = request_tokens
         if bucket_routing_requested and not router._cuda_graph_batch_sizes:
@@ -870,7 +877,9 @@ class DefaultADPRouter(ADPRouter):
     ``pop_requests`` plans admission and placement together
     (``plan_kv_balanced_admission``, ordered by ``WaitingQueue.admission_groups``)
     and returns the planned ranks, which ``route_requests`` follows. A single
-    rank, warmup and the benchmark fill phase admit in queue order.
+    rank, warmup and the benchmark fill phase admit in queue order. A model's
+    planner that admits in queue order can also place the fill
+    (``plans_benchmark_fill``).
     """
 
     def __init__(
@@ -880,6 +889,7 @@ class DefaultADPRouter(ADPRouter):
         kv_balanced_admission: bool = False,
         kv_balanced_admission_planner=None,
         cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
+        kv_balanced_benchmark_fill: bool = False,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
@@ -887,6 +897,11 @@ class DefaultADPRouter(ADPRouter):
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
         self._kv_balanced_admission_planner = kv_balanced_admission_planner
+        self.plans_benchmark_fill = (
+            kv_balanced_admission
+            and kv_balanced_admission_planner is not None
+            and kv_balanced_benchmark_fill
+        )
         if kv_balanced_admission and kv_balanced_admission_planner is not None:
             logger.info(
                 "Attention DP: KV-balanced admission uses the model's planner "
@@ -927,7 +942,7 @@ class DefaultADPRouter(ADPRouter):
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
         charge = self._request_tokens
         if charge is not None:
-            # Warmup, benchmark fill and mixed windows still route by prompt length.
+            # Warmup, mixed windows and an unplanned benchmark fill still route by prompt length.
             return _CompletionRankState(
                 rank=self.dist.tp_rank,
                 num_active_requests=len(active_requests),

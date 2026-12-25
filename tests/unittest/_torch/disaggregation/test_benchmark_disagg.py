@@ -974,7 +974,7 @@ class TestBenchmarkFillAdmissionFlowControl:
 
         ex.dist = Mock()
         ex.dist.tp_size = tp_size
-        ex.adp_router = Mock()
+        ex.adp_router = Mock(plans_benchmark_fill=False)
         return ex
 
     @staticmethod
@@ -1799,7 +1799,7 @@ class TestFillPhaseEndToEnd:
         # Phase 0: Fill-phase admission uses the real waiting-queue path and
         # pulls only tp_size requests per iteration, rather than the full
         # tp_size * max_batch_size queue.
-        ex.adp_router = Mock()
+        ex.adp_router = Mock(plans_benchmark_fill=False)
         ex._pop_from_waiting_queue(
             waiting_queue=Mock(),
             total_num_active_requests=0,
