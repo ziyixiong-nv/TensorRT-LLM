@@ -8852,6 +8852,13 @@ class KVCacheManagerV2(BaseResourceManager):
             isinstance(floor, dict) and bool(floor)
         )
 
+    def _can_retry_failed_allocation(self) -> bool:
+        """Whether deferred closes or optional disagg prealloc blocks can make room for a failed
+        allocation."""
+        if self._deferred_closes:
+            return True
+        return KVCacheManagerV2._has_reclaimable_disagg_prealloc(self)
+
     def _retry_after_reclaiming_disagg_prealloc(
         self,
         op: Callable[[], bool],
@@ -8860,13 +8867,13 @@ class KVCacheManagerV2(BaseResourceManager):
         locality_domain_id: Optional[int] = None,
     ) -> bool:
         """Retry ``op`` after flushing deferred closes and releasing optional prealloc blocks."""
-        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
-            return False
         deferred_closes = getattr(self, "_deferred_closes", None)
         if isinstance(deferred_closes, deque) and deferred_closes:
             self.flush_deferred_closes()
             if op():
                 return True
+        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return False
         attempted: set[int] = set()
         while KVCacheManagerV2._reclaim_one_disagg_prealloc(
             self,
@@ -8885,7 +8892,8 @@ class KVCacheManagerV2(BaseResourceManager):
         capacity: Optional[int],
         history_length: Optional[int] = None,
     ) -> bool:
-        """Resize ``kv_cache``, reclaiming optional disagg preallocation blocks on failure."""
+        """Resize ``kv_cache``; on failure, run deferred closes and reclaim optional disagg
+        preallocation blocks."""
         ok = (
             kv_cache.resize(capacity, history_length)
             if history_length is not None
@@ -8893,7 +8901,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         if ok:
             return True
-        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+        if not KVCacheManagerV2._can_retry_failed_allocation(self):
             return False
         return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
             self,
@@ -8915,11 +8923,12 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         optional_reuse_endpoints=None,
     ) -> bool:
-        """Resume ``kv_cache``, reclaiming optional disagg preallocation blocks on failure."""
+        """Resume ``kv_cache``; on failure, run deferred closes and reclaim optional disagg
+        preallocation blocks."""
         if optional_reuse_groups is None and optional_reuse_endpoints is None:
             if kv_cache.resume(stream):
                 return True
-            if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            if not KVCacheManagerV2._can_retry_failed_allocation(self):
                 return False
             return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
                 self,
@@ -8932,7 +8941,7 @@ class KVCacheManagerV2(BaseResourceManager):
             optional_reuse_endpoints=optional_reuse_endpoints,
         ):
             return True
-        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+        if not KVCacheManagerV2._can_retry_failed_allocation(self):
             return False
         return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
             self,
@@ -10941,7 +10950,7 @@ class KVCacheManagerV2(BaseResourceManager):
             prealloc_added = 0
             capacity = max(pre_cap, base_target)
             success = kv_cache.resize(capacity, history_len)
-        if not success and KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+        if not success and KVCacheManagerV2._can_retry_failed_allocation(self):
             success = KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
                 self,
                 lambda: kv_cache.resize(capacity, history_len),
@@ -13711,6 +13720,9 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
             return False
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
+        if self.num_locality_domains > 1:
+            self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         if request_id not in self._early_freed_index_requests:
             self.release_index_slot(request_id)
         # Nothing of the id is left to free, so a new request with the same id takes the normal path.
