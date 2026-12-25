@@ -50,6 +50,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+import numpy as np
+
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.logger import logger
 
@@ -98,6 +100,11 @@ def _num_input_tokens(request) -> int:
     if isinstance(num_input_tokens, int):
         return num_input_tokens + trimmed
     return len(getattr(request, "input_token_ids", [])) + trimmed
+
+
+def _prompt_array(request) -> np.ndarray:
+    """The prompt as an int32 array: one memcpy, not the per-token list of ``input_token_ids``."""
+    return request.get_input_token_ids_array()
 
 
 def _item_num_input_tokens(req_item: RequestQueueItem) -> int:
@@ -1220,6 +1227,10 @@ class KVCacheAwareADPRouter(ADPRouter):
         # empty fetch cycles.
         self.account_for_in_transfer = account_for_in_transfer
         self.async_transfer_manager = async_transfer_manager
+        # The V2 manager probes int32 arrays natively; V1 takes token lists.
+        from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        self._probe_arrays = isinstance(kv_cache_manager, KVCacheManagerV2)
 
     def create_rank_state(
         self,
@@ -1268,8 +1279,11 @@ class KVCacheAwareADPRouter(ADPRouter):
             if req is None:
                 local_matches.extend([req_item.id, 0])
                 continue
-            input_tokens = getattr(req, "input_token_ids", None) or []
-            probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
+            if self._probe_arrays:
+                probe_tokens = _prompt_array(req)[:-1]
+            else:
+                input_tokens = getattr(req, "input_token_ids", None) or []
+                probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
             lora_config = getattr(req, "lora_config", None)
             lora_task_id = lora_config.task_id if lora_config is not None else None
             # cache_salt scopes block reuse on the backend; passing None for
@@ -1322,9 +1336,9 @@ class KVCacheAwareADPRouter(ADPRouter):
         conversation / prefix group and benefit from being routed to the
         same rank.
         """
-        if not token_ids:
+        if len(token_ids) == 0:
             return ()
-        return tuple(token_ids[:num_tokens])
+        return tuple(int(t) for t in token_ids[:num_tokens])
 
     def _match_len(self, rank: int, req_id: int) -> int:
         matches = self._all_ranks_prefix_matches
@@ -1413,7 +1427,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         # conversation see each other's load-tracker updates; longer ISL
         # first within a group.
         def _sort_key(req_item):
-            tokens = getattr(req_item.request, "input_token_ids", []) if req_item.request else []
+            tokens = _prompt_array(req_item.request) if req_item.request else ()
             return (self._prefix_fingerprint(tokens), -len(tokens))
 
         remaining_unscheduled = sorted(remaining_unscheduled, key=_sort_key)
