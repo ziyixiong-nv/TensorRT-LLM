@@ -182,6 +182,7 @@ class CollectiveResidualPlan:
         *,
         enable_pdl: bool = False,
         whole_rows: bool = False,
+        short_pdl: bool = False,
         fold_all: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
@@ -291,6 +292,7 @@ class CollectiveResidualPlan:
                         local_experts,
                         ranks,
                         enable_pdl=enable_pdl,
+                        short_pdl=short_pdl,
                     )
                     launchers[a.kind, a.two_shot, fold, quant] = cute.compile(kernel, *signature)
             if row_arena is not None:
@@ -350,6 +352,7 @@ class CollectiveResidualPlan:
                     offset,
                     local_experts,
                     enable_pdl=enable_pdl,
+                    short_pdl=short_pdl,
                     fold_all=fold_all,
                     comm=comm,
                 )
