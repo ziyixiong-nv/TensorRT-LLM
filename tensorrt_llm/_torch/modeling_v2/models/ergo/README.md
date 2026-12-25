@@ -352,7 +352,9 @@ verification. Batch sizes count requests per rank after graph padding.
 
 On DP16, uniform verification with 14 or 16 requests per rank can run a
 single cooperative kernel for routed experts. It reads MXFP4 weights and
-MXFP8 activations. Pairs of ranks exchange BF16 rows for the shared expert.
+MXFP8 activations. Pairs of ranks exchange BF16 rows for the shared expert
+through the same workspace and finish the shared expert before the
+cooperative kernel starts.
 The residual join sums the two BF16 contributions in FP32.
 
 This path requires the SM103a native library and the native PyTorch allocator.
