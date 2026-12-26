@@ -983,6 +983,17 @@ class LayerTarget:
         """The replica table and statistics row the balancers read under online replicas."""
         return () if self._replicas is None else self._replicas.rows(layer)
 
+    def _route_ready(
+        self, joint: SharedProjectionPlan, rows: int
+    ) -> tuple[torch.Tensor, int] | None:
+        """The ready count of a joint routing launch of `rows` rows, if `_moe_feed_forward` runs a
+        balanced slot assignment after it."""
+        if (self._balance_plan is not None and rows in self._balance_rows) or (
+            self._short_balance is not None and 0 < rows <= MAX_REPLICA_ROWS
+        ):
+            return joint.route_ready(rows)
+        return None
+
     def _bind_expert_step(
         self,
         rows: int,
@@ -1453,6 +1464,8 @@ class LayerTarget:
             side.wait_stream(main)
         routes = None
         shared = None
+        # The joint routing launch's ready count, which the balanced slot assignment must consume.
+        ready = None
         fused_prefill = self._tp16_prefill and num_tokens > 0
         # The native context exchange runs the shared expert inside its expert launch.
         if context_plan is None:
@@ -1483,6 +1496,7 @@ class LayerTarget:
                 if joint is not None:
                     # The joint projection activates the shared units. One launch then projects
                     # them down and routes the logits.
+                    ready = self._route_ready(joint, num_tokens)
                     shared, ids, weights = ergo_shared_route(
                         x,
                         up,
@@ -1491,6 +1505,7 @@ class LayerTarget:
                         L.router_bias,
                         cfg.moe_routed_scaling_factor,
                         joint,
+                        ready=ready is not None,
                     )
                     routes = (ids, weights)
                 elif group is not None:
@@ -1559,8 +1574,9 @@ class LayerTarget:
         if self._balance_plan is not None and captured and route_rows in self._balance_rows:
             assignment, plan = self._balance_plan
             ids = ergo_balanced_slots(
-                ids, self._expert_rank, assignment, *self._replica_rows(layer)
+                ids, self._expert_rank, assignment, *self._replica_rows(layer), ready=ready
             )
+            ready = None
             expert, ones = L.slots, self._slot_ones
             offset, local = 0, d.local_slots
         elif (
@@ -1570,10 +1586,18 @@ class LayerTarget:
         ):
             # Joint-routed short steps hand replicated experts over on the replica plan's 8-row tiles.
             ids = ergo_balanced_slots(
-                ids, self._expert_rank, self._short_balance, *self._replica_rows(layer), tile=8
+                ids,
+                self._expert_rank,
+                self._short_balance,
+                *self._replica_rows(layer),
+                tile=8,
+                ready=ready,
             )
+            ready = None
             expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
             offset, local = 0, d.local_slots
+        if ready is not None:
+            raise RuntimeError("A routing launch counted for a balancer that did not run")
         if expert is None:
             raise ValueError("A routed layer requires expert weights on every rank")
         if collective is not None:
