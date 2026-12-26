@@ -23,8 +23,9 @@ generation-only requests. A model opts in with
 variable overrides that either way. They receive their KV while the running batch
 decodes; the forward batch is still capped at ``max_batch_size`` by the
 scheduler's request budget (a request that is still receiving its KV is not
-counted in that budget and is not part of the forward batch, and a request
-whose KV has landed is ordered after the running decodes).
+counted in that budget and is not part of the forward batch). The scheduler
+orders a request whose KV has landed after the running decodes
+(``landed_generation_last``), so a late landing waits for a free slot.
 
 The extra requests need room in three pools, all widened by ``N``:
 
