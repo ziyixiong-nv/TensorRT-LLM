@@ -6565,6 +6565,8 @@ def create_py_executor_resources(
         kv_connector_config = getattr(llm_args, "kv_connector_config", None)
         admission = (kv_connector_config.admission_query
                      if kv_connector_config is not None else None)
+        # KV prefetch admits more generation requests than batch slots.
+        gen_kv_prefetch = model_engine.disagg_gen_prefetch_requests > 0
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6619,6 +6621,7 @@ def create_py_executor_resources(
                                     and _disagg_role(llm_args) == "context"
                                     and not mapping.enable_attention_dp),
             connector_admission=admission,
+            landed_generation_last=gen_kv_prefetch,
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):

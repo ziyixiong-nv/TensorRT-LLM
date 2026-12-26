@@ -1329,6 +1329,7 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
     )
     engine = SimpleNamespace(
         mm_encoder_item_scheduling_enabled=False,
+        disagg_gen_prefetch_requests=0,
         model=SimpleNamespace(
             model_config=SimpleNamespace(
                 pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
@@ -1404,6 +1405,7 @@ def test_v2_scheduler_wiring_admission_query(monkeypatch, connector_config):
     monkeypatch.setattr(util_module, "create_kv_cache_transceiver", Mock(return_value=None))
     engine = SimpleNamespace(
         mm_encoder_item_scheduling_enabled=False,
+        disagg_gen_prefetch_requests=0,
         model=SimpleNamespace(
             model_config=SimpleNamespace(
                 pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
