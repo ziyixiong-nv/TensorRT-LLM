@@ -322,6 +322,11 @@ class ModelEngine:
             self.model = model
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
+        self.spec_shard_max_bad_words = (
+            self.model.spec_shard_max_bad_words
+            if isinstance(self.model, (DecoderModelForCausalLM, MultimodalModelMixin))
+            else None
+        )
 
     def _init_from_model(self) -> None:
         """Copy the loaded model's facts onto the engine, rewriting the requested
@@ -644,6 +649,7 @@ class ModelEngine:
             ),
             spec_decode_fast_paths=self.spec_decode_fast_paths,
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
+            spec_shard_max_bad_words=self.spec_shard_max_bad_words,
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,
             is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
